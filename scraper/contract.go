@@ -24,7 +24,7 @@ import (
 //go:embed contract.json
 var schemaContractJSON []byte
 
-// SchemaContract defines the shared Go/Python schema contract loaded from
+// SchemaContract defines the shared scraper/runner schema contract loaded from
 // scraper/contract.json for NDJSON enums, system namespaces, and leaked
 // `kueue-optimizer` chamber runtime annotations.
 type SchemaContract struct {

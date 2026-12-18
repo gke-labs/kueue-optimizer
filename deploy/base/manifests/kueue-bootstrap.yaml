@@ -54,9 +54,9 @@ metadata:
     control-plane: controller-manager
   name: v1beta2.visibility.kueue.x-k8s.io
 spec:
+  caBundle: __KWOK_CA_BUNDLE__
   group: visibility.kueue.x-k8s.io
   groupPriorityMinimum: 100
-  insecureSkipTLSVerify: true
   service:
     name: kueue-visibility-server
     namespace: kueue-system

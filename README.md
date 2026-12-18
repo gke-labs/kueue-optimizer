@@ -74,7 +74,7 @@ For volatility thresholds, recommended chamber durations and `--speedup` targets
 
 ### 1. Prepare Your Tools
 
-- **`kubectl`**, **`python3` (3.12+)** with **`PyYAML`**, **`openssl`**, and **`go`** (to build `cluster-scraper`). See [`DETAILS.md#prerequisites`](DETAILS.md#prerequisites) for exact versions and optional tools (`docker`, `ruff`).
+- **`kubectl`** and **`go` (`1.27.3+`)** (to build the unified `./bin/kueue-optimizer` CLI and `cluster-scraper`; pure-Go PKI requires zero `openssl` and zero Python). See [`DETAILS.md#prerequisites`](DETAILS.md#prerequisites) for exact versions and optional tools (`docker`).
 - **An AI coding agent** — **Gemini CLI**, **Antigravity**, or **Claude Code**.
 
 ### 2. Clone the Repo & Scrape a Cluster Trace
@@ -85,7 +85,7 @@ Clone the repository, point `kubectl` at the cluster you want to analyze (read-o
 git clone <repo-url>
 cd kueue-optimizer
 
-make scraper-build
+make build-cli scraper-build
 
 # Run detached in the background so the capture survives SSH/terminal disconnects
 # (log and PID files stay outside --output-dir; increase --duration, e.g. 12h, for longer traces):
@@ -111,7 +111,7 @@ tail -f /tmp/cluster-scraper.log
 # kill -TERM "$(cat /tmp/cluster-scraper.pid)"
 
 # Once the scraper exits, generate the scenario summary README:
-python3 deploy/scripts/generate_scenario_readme.py ./my-scrapes/my-trace
+./bin/kueue-optimizer scenario-readme ./my-scrapes/my-trace
 ```
 
 > **Longer captures (`12h`–`7d`)?** Deploy `cluster-scraper` directly **inside** the target Kubernetes cluster writing to a persistent disk (`PersistentVolumeClaim`) using [`scraper/Dockerfile`](scraper/Dockerfile) and [`scraper/deploy/`](scraper/deploy/README.md).
@@ -146,14 +146,17 @@ Because both `my-scrapes/` and `my-experiments/<YYYYMMDD>-<slug>/` are gitignore
 
 ### Optional: Running Directly Without an Agent
 
-Every underlying script also works directly from the command line. For example:
+Every underlying subcommand also works directly from the command line via the unified Go CLI (`./bin/kueue-optimizer`). For example:
 
 ```bash
+# Build the unified Go CLI binary (./bin/kueue-optimizer):
+make build-cli
+
 # Offline structural check (no cluster needed):
-python3 deploy/scripts/testrunner.py testscenarios/demo --dry-run
+./bin/kueue-optimizer testrunner testscenarios/demo --dry-run
 
 # Deploy a chamber, replay at 2x speed, print Sections 5.1–5.4, and clean up:
-python3 deploy/scripts/testrunner.py testscenarios/demo --namespace kueue-optimizer-chamber-demo --port 16450 --speedup 2
+./bin/kueue-optimizer testrunner testscenarios/demo --namespace kueue-optimizer-chamber-demo --port 16450 --speedup 2
 ```
 
 See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefile-workflows) for custom Kueue builds, MultiKueue runs, live scraping, and test/drift-check commands.
@@ -165,7 +168,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | Document | Contents |
 | :--- | :--- |
 | [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
-| [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `testrunner.py` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
+| [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `kueue-optimizer testrunner` & `metrics` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
 | [`SPEEDUP.md`](SPEEDUP.md) | Volatility thresholds, recommended chamber durations and `--speedup` targets, trace-content sizing rules, host-cluster concurrency limits, and post-run sanity checks |
 | [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
 | [`scraper/deploy/README.md`](scraper/deploy/README.md) | Deploying `cluster-scraper` inside a running Kubernetes cluster writing to a persistent disk (`Job`, `Deployment`, `--full-anonymization`, `copy-pod.yaml`, and chamber verification) |

@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st15-preemption-badput-collapse-stress`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST15 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st15' (API port 16415, Prom port 19062):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 > /tmp/st15.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 > /tmp/st15.log 2>&1 &
 PID_ST15=$!
 
 # Simultaneously launch paired ST39 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st39' (API port 16439, Prom port 19086):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st39-t0-late-preemption-badput-accounting --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st39 --port 16439 > /tmp/st39.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st39-t0-late-preemption-badput-accounting --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st39 --port 16439 > /tmp/st39.log 2>&1 &
 PID_ST39=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST15 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st15' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 | tee /tmp/st15.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 | tee /tmp/st15.log
 
 # 2. Run paired ST39 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st39':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st39-t0-late-preemption-badput-accounting --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st39 --port 16439 | tee /tmp/st39.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st39-t0-late-preemption-badput-accounting --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st39 --port 16439 | tee /tmp/st39.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st15`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st15`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st15-preemption-badput-collapse-stress` (`kueue-optimizer-chamber-st15`) ↔ [`st39-t0-late-preemption-badput-accounting`](../st39-t0-late-preemption-badput-accounting/AGENTS.md) (`kueue-optimizer-chamber-st39`) — Scheduled Late-Preemption Badput (`st15`) vs. `t0` `PodGroup` Late-Preemption Badput (`st39`) Pair
 
 - **Controlled Variable Changed**: `st15` kills 8 scheduled `t=0s` batch JobSets at `t=26s`, whereas `st39` kills 8 bootstrapped `t0` `PodGroup`s at `t=24s` (triggering GC + resubmission).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st39-t0-late-preemption-badput-accounting --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st39 --port 16439`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st39-t0-late-preemption-badput-accounting --no-skip-initial-offset --duration 38s --namespace kueue-optimizer-chamber-st39 --port 16439`
 - **Cross-Examination Assertion**: Both runs expose `~55–60pp` badput gap (`Sec 5.1 ≈ 93%–99%` vs. `Sec 5.4 ≈ 32%–41%`), `8` evictions, and `Excluded: 8` (`Unadmitted: 0`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `93%–99% (raw occupancy)` (`st15`) vs. `92%–99% (raw occupancy)` (`st39`)
@@ -104,7 +104,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

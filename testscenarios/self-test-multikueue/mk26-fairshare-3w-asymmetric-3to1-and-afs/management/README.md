@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk26-fairshare-3w-asymmetric-3to1-and-afs — management`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk26-fairshare-3w-asymmetric-3to1-and-afs/management/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -59,22 +59,22 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ### 5.0 Kueue Controller `Configuration` (`infra.json`)
 
-When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 admissionFairSharing:
-  usageHalfLifeTime: 20s
-  usageSamplingInterval: 1s
   resourceWeights:
     cpu: 0
-    memory: 0
     google.com/tpu: 1
+    memory: 0
+  usageHalfLifeTime: 20s
+  usageSamplingInterval: 1s
 fairSharing:
   preemptionStrategies:
-  - LessThanOrEqualToFinalShare
-  - LessThanInitialShare
+    - LessThanOrEqualToFinalShare
+    - LessThanInitialShare
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
@@ -128,7 +128,7 @@ fairSharing:
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:05Z` (offset `+5.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **3.0s** |
 | **Unadmitted Workload Submission Count** | **22** workloads (plus **12** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **440.00 workloads/min** (**26400.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **420.00 workloads/min** (**25200.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.14s`, `P90=0.00s`, `P99=2.40s`, `max=3.00s` |
 
 ```text
@@ -162,7 +162,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 3.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk05-greenfield-2w-best-effort-fifo-mixed-apis — management`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/management/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -95,7 +95,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:02Z` (offset `+2.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **2.0s** |
 | **Unadmitted Workload Submission Count** | **9** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **270.00 workloads/min** (**16200.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **240.00 workloads/min** (**14400.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.25s`, `P90=1.00s`, `P99=1.00s`, `max=1.00s` |
 
 ```text
@@ -129,7 +129,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 2.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -155,21 +157,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=9 | min=8s, p50=12s (0.2m), avg=10.7s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===
-  < 1m   (0-60s)       |     9 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-standard (value=100) | count=9 | min=8s, p50=12s (0.2m), avg=10.7s (0.2m), p90=12s (0.2m), p99=12s (0.2m), max=12s ===

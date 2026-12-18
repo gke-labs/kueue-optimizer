@@ -15,7 +15,7 @@ At `t=4s`, `worker-01` preempts `2` MultiKueue `p-low` workloads (`InClusterQueu
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue
 ```
 
 ## Cluster Summaries

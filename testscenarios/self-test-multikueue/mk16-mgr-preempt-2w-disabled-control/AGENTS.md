@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk16-mgr-preempt-2w-disabled-control --namespace-prefix mk16 --base-port 16600
+  ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk16-mgr-preempt-2w-disabled-control --namespace-prefix mk16 --base-port 16600
   ```
 
 - **Paired Cross-Examination Counterpart:** [`mk17-mgr-preempt-2w-intra-cq-priority`](../mk17-mgr-preempt-2w-intra-cq-priority/AGENTS.md)

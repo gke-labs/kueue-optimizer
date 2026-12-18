@@ -1,0 +1,601 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package chamber
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+)
+
+// KnownKueueFeatureGates lists known Kueue feature gates (synced with sigs.k8s.io/kueue v0.21.0)
+// used to strip unrecognized or graduated/removed gates scraped from older clusters.
+var KnownKueueFeatureGates = map[string]bool{
+	"AdmissionFairSharing":                                             true,
+	"AdmissionFairSharingAnchorAtQuotaReservation":                     true,
+	"AdmissionGatedBy":                                                 true,
+	"AllowAddingPodTemplateTolerations":                                true,
+	"AllowMutatingContainersWhenEffectiveRequestsDontChange":           true,
+	"AnnotationKeysToCopy":                                             true,
+	"AssignQueueLabelsForPods":                                         true,
+	"CapacityBufferACC":                                                true,
+	"ClassicalPreemptionCandidateOrderCache":                           true,
+	"CleanupProvisioningRequestsOnEviction":                            true,
+	"ConcurrentAdmission":                                              true,
+	"ConfigurableInadmissibleWorkloadRequeuer":                         true,
+	"ConfigurablePreemptionLimits":                                     true,
+	"ConfigurablePreemptions":                                          true,
+	"CustomMetricLabels":                                               true,
+	"DQOLocalCapacityProvider":                                         true,
+	"DQOMultiKueueCapacityProvider":                                    true,
+	"DeclareWorkloadFailureOnUnretriablePodGroups":                     true,
+	"DeferRayServiceFinalizationForRedisCleanup":                       true,
+	"DeploymentJobUIDLabel":                                            true,
+	"DisableStatefulSetWorkloadNameFallback":                           true,
+	"DisableWaitForPodsReady":                                          true,
+	"DisaggregatedSetIntegration":                                      true,
+	"DynamicQuotaOrchestration":                                        true,
+	"ElasticJobsViaWorkloadSlices":                                     true,
+	"ElasticJobsViaWorkloadSlicesFlavorChangeFromZero":                 true,
+	"ElasticJobsViaWorkloadSlicesForProvisioningRequests":              true,
+	"ElasticJobsViaWorkloadSlicesForSparkApplication":                  true,
+	"ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp":            true,
+	"ElasticJobsViaWorkloadSlicesWithTAS":                              true,
+	"EnforceProvisioningPodTemplateContents":                           true,
+	"FailureRecoveryPolicy":                                            true,
+	"FairSharingPreemptWithinClusterQueueFallback":                     true,
+	"FairSharingPreemptWithinNominal":                                  true,
+	"FairSharingPrioritizeNonBorrowing":                                true,
+	"FairSharingReevaluatePreemptionCandidates":                        true,
+	"FairSharingRefill":                                                true,
+	"FairSharingVerifyFinalTargets":                                    true,
+	"FastQuotaReleaseInPodIntegration":                                 true,
+	"FinalizeTerminatingPodGroups":                                     true,
+	"FinishOrphanedWorkloads":                                          true,
+	"FlavorFungibility":                                                true,
+	"FlavorFungibilityPreserveScanProgress":                            true,
+	"HighMaxParallelismWithinReconcile":                                true,
+	"KubeRayEvictOnInconsistentTopologyRequest":                        true,
+	"KubeRayServiceUsingTopLevelSuspend":                               true,
+	"KueueDRADeviceFeasibility":                                        true,
+	"KueueDRAExcludeDeviceClasses":                                     true,
+	"KueueDRAIntegration":                                              true,
+	"KueueDRAIntegrationConsumableCapacity":                            true,
+	"KueueDRAIntegrationDeviceTaints":                                  true,
+	"KueueDRAIntegrationExtendedResource":                              true,
+	"KueueDRAIntegrationPartitionableDevices":                          true,
+	"KueueDRAIntegrationPrioritizedList":                               true,
+	"KueueDRARejectWorkloadsWhenDRADisabled":                           true,
+	"LWSImmutableGroupSize":                                            true,
+	"LeaderWorkerSetRejectGroupIdentityHash":                           true,
+	"LocalQueueMetrics":                                                true,
+	"MetricForWorkloadCreationLatency":                                 true,
+	"MetricsAccessControl":                                             true,
+	"MetricsForCohorts":                                                true,
+	"MultiKueue":                                                       true,
+	"MultiKueueAdaptersForCustomJobs":                                  true,
+	"MultiKueueBatchJobClearingTTLSecondsAfterFinishedOnWorkerCluster": true,
+	"MultiKueueClusterProfile":                                         true,
+	"MultiKueueIncrementalDispatcherConfig":                            true,
+	"MultiKueueIncrementalDispatcherRespectConfigOrder":                true,
+	"MultiKueueJobSuspendedWorkaroundDisabled":                         true,
+	"MultiKueueKubeConfigPathValidation":                               true,
+	"MultiKueueOrchestratedPreemption":                                 true,
+	"MultiKueueRayInTreeAutoscaling":                                   true,
+	"MultiKueueRemoteSpecSync":                                         true,
+	"MultiKueueReuseClientConnectionConfigForWorkers":                  true,
+	"PartialAdmission":                                                 true,
+	"PartialPreemption":                                                true,
+	"PodGroupSchedulingShapeOrdering":                                  true,
+	"PodGroupValidateTotalCountAnnotation":                             true,
+	"PodIntegrationCountSucceededPodsAsReady":                          true,
+	"PodIntegrationValidateGroupOwner":                                 true,
+	"PodIntegrationVerifyRoleRequests":                                 true,
+	"PrioritizePreemptorWorkloads":                                     true,
+	"PriorityBoost":                                                    true,
+	"PrioritySortingWithinCohort":                                      true,
+	"QuotaCheckStrategy":                                               true,
+	"RayClusterHeadPodReady":                                           true,
+	"RayServiceValidateUpgradeStrategy":                                true,
+	"ReclaimablePods":                                                  true,
+	"RecomputeAssignmentUponPreemptionTargetsOverlap":                  true,
+	"RejectUpdatesToCQWithInvalidOnFlavors":                            true,
+	"RemoveFinalizersWithStrictPatch":                                  true,
+	"ReservedResourceNameValidation":                                   true,
+	"SchedulerLibraryDeepIntegration":                                  true,
+	"SchedulerLibraryIntegration":                                      true,
+	"SchedulingEquivalenceHashing":                                     true,
+	"SchedulingEquivalenceHashingIgnorePodSetName":                     true,
+	"ShortWorkloadNames":                                               true,
+	"SkipAncestorCheckForDeletedWorkloads":                             true,
+	"SkipChildJobSuspension":                                           true,
+	"SkipReassignmentForPodOwnedWorkloads":                             true,
+	"SparkApplicationIntegration":                                      true,
+	"TASAncestorCapacityTieBreak":                                      true,
+	"TASAssignmentsEncodingByHostnamePrefix":                           true,
+	"TASBalancedPlacement":                                             true,
+	"TASCacheNodeMatchResults":                                         true,
+	"TASCacheTopologyTree":                                             true,
+	"TASCachingRemainingResources":                                     true,
+	"TASFailedNodeReplacement":                                         true,
+	"TASFailedNodeReplacementFailFast":                                 true,
+	"TASGroupedPodSetSlicing":                                          true,
+	"TASHandleOverlappingFlavors":                                      true,
+	"TASLeaderPodSetFeasibility":                                       true,
+	"TASMultiLayerTopology":                                            true,
+	"TASNodeFeasibilityForAllLevels":                                   true,
+	"TASNodeReplacementDeferFailFastWhenUsefulInflightEvictions":       true,
+	"TASPartialSlices":                                                 true,
+	"TASProfileMixed":                                                  true,
+	"TASRecomputeAssignmentWithinSchedulingCycle":                      true,
+	"TASRejectFalseUnconstrainedTopology":                              true,
+	"TASRejectInvalidPodIndexLabel":                                    true,
+	"TASReplaceMultipleFailedNodes":                                    true,
+	"TASReplaceNodeOnNodeTaints":                                       true,
+	"TASReplaceNodeOnPodTermination":                                   true,
+	"TASResidualPodAccounting":                                         true,
+	"TASRespectNodeAffinityPreferred":                                  true,
+	"TASTopologySpreading":                                             true,
+	"TASValidateWorkloadSliceSize":                                     true,
+	"TLSOptions":                                                       true,
+	"TopologyAwareScheduling":                                          true,
+	"UnadmittedWorkloadsExplicitStatus":                                true,
+	"UnadmittedWorkloadsObservability":                                 true,
+	"ValidateRayAndSparkJobUpdates":                                    true,
+	"VectorizedResourceRequests":                                       true,
+	"VisibilityOnDemand":                                               true,
+	"WaitForPodsReadyMaxNotReady":                                      true,
+	"WaitForPodsReadyUnscheduledTimeout":                               true,
+	"WorkloadIdentifierAnnotations":                                    true,
+	"WorkloadLevelWaitForPodsReady":                                    true,
+	"WorkloadPriorityClassDefaulting":                                  true,
+	"WorkloadPriorityClassWatchesWorkloads":                            true,
+	"WorkloadRequestUseMergePatch":                                     true,
+	"WorkloadValidateResourcesAreNonNegative":                          true,
+	"WorkloadValidateUniquePodSetUpdates":                              true,
+	"WorkloadValidationForPodSetMetadata":                              true,
+}
+
+// LockedGAKueueFeatureGates lists GA feature gates locked to their defaults in Kueue.
+var LockedGAKueueFeatureGates = map[string]bool{
+	"AssignQueueLabelsForPods":         true,
+	"MetricForWorkloadCreationLatency": true,
+	"RemoveFinalizersWithStrictPatch":  true,
+	"TASHandleOverlappingFlavors":      true,
+	"TASProfileMixed":                  true,
+	"TASValidateWorkloadSliceSize":     true,
+	"TLSOptions":                       true,
+	"ValidateRayAndSparkJobUpdates":    true,
+}
+
+// DeprecatedKueueFeatureGates lists deprecated sunset feature gates slated for removal.
+// DisableWaitForPodsReady is intentionally omitted even though Kueue v0.21.0 marks it
+// Deprecated, because ParseKueueConfigurationPayload and --no-wait-for-pods-ready emit
+// DisableWaitForPodsReady=true to represent waitForPodsReady.enable=false.
+var DeprecatedKueueFeatureGates = map[string]bool{
+	"DeferRayServiceFinalizationForRedisCleanup": false,
+}
+
+// DefaultOffKueueFeatureGates lists default-off gates used to auto-satisfy parent dependencies.
+// DisableWaitForPodsReady remains here because it is default-off and intentionally excluded
+// from DeprecatedKueueFeatureGates above.
+var DefaultOffKueueFeatureGates = map[string]bool{
+	"CapacityBufferACC":                                                true,
+	"ConcurrentAdmission":                                              true,
+	"ConfigurablePreemptionLimits":                                     true,
+	"ConfigurablePreemptions":                                          true,
+	"DQOLocalCapacityProvider":                                         true,
+	"DQOMultiKueueCapacityProvider":                                    true,
+	"DisableWaitForPodsReady":                                          true,
+	"DisaggregatedSetIntegration":                                      true,
+	"DynamicQuotaOrchestration":                                        true,
+	"ElasticJobsViaWorkloadSlicesFlavorChangeFromZero":                 true,
+	"ElasticJobsViaWorkloadSlicesForProvisioningRequests":              true,
+	"ElasticJobsViaWorkloadSlicesForSparkApplication":                  true,
+	"ElasticJobsViaWorkloadSlicesWithPartialReplicaScaleUp":            true,
+	"ElasticJobsViaWorkloadSlicesWithTAS":                              true,
+	"FailureRecoveryPolicy":                                            true,
+	"FairSharingRefill":                                                true,
+	"FastQuotaReleaseInPodIntegration":                                 true,
+	"KubeRayEvictOnInconsistentTopologyRequest":                        true,
+	"KueueDRADeviceFeasibility":                                        true,
+	"KueueDRAExcludeDeviceClasses":                                     true,
+	"KueueDRAIntegrationDeviceTaints":                                  true,
+	"MetricsAccessControl":                                             true,
+	"MultiKueueBatchJobClearingTTLSecondsAfterFinishedOnWorkerCluster": true,
+	"MultiKueueJobSuspendedWorkaroundDisabled":                         true,
+	"MultiKueueRayInTreeAutoscaling":                                   true,
+	"PartialPreemption":                                                true,
+	"PrioritizePreemptorWorkloads":                                     true,
+	"PriorityBoost":                                                    true,
+	"SchedulerLibraryDeepIntegration":                                  true,
+	"SchedulerLibraryIntegration":                                      true,
+	"ShortWorkloadNames":                                               true,
+	"SkipChildJobSuspension":                                           true,
+	"SparkApplicationIntegration":                                      true,
+	"TASBalancedPlacement":                                             true,
+	"TASRejectFalseUnconstrainedTopology":                              true,
+	"TASReplaceMultipleFailedNodes":                                    true,
+	"TASRespectNodeAffinityPreferred":                                  true,
+	"TASTopologySpreading":                                             true,
+	"UnadmittedWorkloadsExplicitStatus":                                true,
+	"WaitForPodsReadyMaxNotReady":                                      true,
+	"WaitForPodsReadyUnscheduledTimeout":                               true,
+	"WorkloadLevelWaitForPodsReady":                                    true,
+	"WorkloadRequestUseMergePatch":                                     true,
+}
+
+// KueueFeatureGateDependencies maps child feature gates to their required parent gates.
+var KueueFeatureGateDependencies = map[string][]string{
+	"AdmissionFairSharingAnchorAtQuotaReservation":        {"AdmissionFairSharing"},
+	"ConfigurablePreemptionLimits":                        {"ConfigurablePreemptions"},
+	"DQOLocalCapacityProvider":                            {"DynamicQuotaOrchestration"},
+	"DQOMultiKueueCapacityProvider":                       {"DynamicQuotaOrchestration", "MultiKueue"},
+	"ElasticJobsViaWorkloadSlicesFlavorChangeFromZero":    {"ElasticJobsViaWorkloadSlices"},
+	"ElasticJobsViaWorkloadSlicesForProvisioningRequests": {"ElasticJobsViaWorkloadSlices"},
+	"ElasticJobsViaWorkloadSlicesForSparkApplication":     {"ElasticJobsViaWorkloadSlices", "SparkApplicationIntegration"},
+	"ElasticJobsViaWorkloadSlicesWithTAS":                 {"ElasticJobsViaWorkloadSlices", "TopologyAwareScheduling"},
+	"FairSharingPreemptWithinClusterQueueFallback":        {"FairSharingVerifyFinalTargets"},
+	"FlavorFungibilityPreserveScanProgress":               {"FlavorFungibility"},
+	"KueueDRADeviceFeasibility":                           {"KueueDRAIntegration", "TopologyAwareScheduling", "TASNodeFeasibilityForAllLevels"},
+	"KueueDRAExcludeDeviceClasses":                        {"KueueDRAIntegration"},
+	"KueueDRAIntegrationConsumableCapacity":               {"KueueDRAIntegration"},
+	"KueueDRAIntegrationDeviceTaints":                     {"KueueDRADeviceFeasibility"},
+	"KueueDRAIntegrationExtendedResource":                 {"KueueDRAIntegration"},
+	"KueueDRAIntegrationPartitionableDevices":             {"KueueDRAIntegration"},
+	"KueueDRAIntegrationPrioritizedList":                  {"KueueDRAIntegration"},
+	"MultiKueueRayInTreeAutoscaling":                      {"MultiKueue", "ElasticJobsViaWorkloadSlices", "SkipChildJobSuspension"},
+	"MultiKueueReuseClientConnectionConfigForWorkers":     {"MultiKueue"},
+	"SchedulerLibraryDeepIntegration":                     {"SchedulerLibraryIntegration"},
+	"SchedulerLibraryIntegration":                         {"TopologyAwareScheduling"},
+	"SchedulingEquivalenceHashingIgnorePodSetName":        {"SchedulingEquivalenceHashing"},
+	"TASBalancedPlacement":                                {"TopologyAwareScheduling"},
+	"TASFailedNodeReplacement":                            {"TopologyAwareScheduling"},
+	"TASFailedNodeReplacementFailFast":                    {"TopologyAwareScheduling", "TASFailedNodeReplacement"},
+	"TASGroupedPodSetSlicing":                             {"TopologyAwareScheduling"},
+	"TASLeaderPodSetFeasibility":                          {"TopologyAwareScheduling"},
+	"TASMultiLayerTopology":                               {"TopologyAwareScheduling"},
+	"TASNodeFeasibilityForAllLevels":                      {"TopologyAwareScheduling"},
+	"TASPartialSlices":                                    {"TopologyAwareScheduling"},
+	"TASRecomputeAssignmentWithinSchedulingCycle":         {"TopologyAwareScheduling"},
+	"TASRejectFalseUnconstrainedTopology":                 {"TopologyAwareScheduling"},
+	"TASReplaceMultipleFailedNodes":                       {"TopologyAwareScheduling", "TASFailedNodeReplacement"},
+	"TASReplaceNodeOnNodeTaints":                          {"TopologyAwareScheduling"},
+	"TASReplaceNodeOnPodTermination":                      {"TopologyAwareScheduling", "TASFailedNodeReplacement"},
+	"TASResidualPodAccounting":                            {"TopologyAwareScheduling"},
+	"TASRespectNodeAffinityPreferred":                     {"TopologyAwareScheduling"},
+	"TASTopologySpreading":                                {"TopologyAwareScheduling"},
+	"UnadmittedWorkloadsExplicitStatus":                   {"UnadmittedWorkloadsObservability"},
+}
+
+// DiscoveredFeatureGates holds feature gate metadata parsed from a local Kueue source checkout.
+type DiscoveredFeatureGates struct {
+	Known      map[string]bool
+	Locked     map[string]bool
+	Deprecated map[string]bool
+	DefaultOff map[string]bool
+}
+
+// DiscoverKueueFeatureGatesFromSource parses `<kueueBuildDir>/pkg/features/kube_features.go`
+// via go/parser + go/ast when building from a custom Kueue source checkout.
+func DiscoverKueueFeatureGatesFromSource(kueueBuildDir string) (*DiscoveredFeatureGates, bool) {
+	if strings.TrimSpace(kueueBuildDir) == "" {
+		return nil, false
+	}
+	fgPath := filepath.Join(kueueBuildDir, "pkg", "features", "kube_features.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, fgPath, nil, 0)
+	if err != nil {
+		return nil, false
+	}
+
+	consts := make(map[string]string)
+	known := make(map[string]bool)
+	locked := make(map[string]bool)
+	deprecated := make(map[string]bool)
+	defaultOff := make(map[string]bool)
+
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || !isFeatureGateFeatureType(vs.Type) {
+				continue
+			}
+			for i, name := range vs.Names {
+				if i >= len(vs.Values) {
+					continue
+				}
+				lit, ok := vs.Values[i].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, uErr := strconv.Unquote(lit.Value)
+				if uErr != nil || val == "" {
+					continue
+				}
+				consts[name.Name] = val
+				known[val] = true
+			}
+		}
+	}
+	if len(consts) == 0 {
+		return nil, false
+	}
+
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			for i, name := range vs.Names {
+				if name.Name != "defaultVersionedFeatureGates" || i >= len(vs.Values) {
+					continue
+				}
+				cl, ok := vs.Values[i].(*ast.CompositeLit)
+				if !ok {
+					continue
+				}
+				for _, elt := range cl.Elts {
+					kv, ok := elt.(*ast.KeyValueExpr)
+					if !ok {
+						continue
+					}
+					gname := resolveGateKey(kv.Key, consts)
+					if gname == "" {
+						continue
+					}
+					known[gname] = true
+					specList, ok := kv.Value.(*ast.CompositeLit)
+					if !ok || len(specList.Elts) == 0 {
+						continue
+					}
+					lastSpec, ok := specList.Elts[len(specList.Elts)-1].(*ast.CompositeLit)
+					if !ok {
+						continue
+					}
+					defBool, preRel, lockToDef, hasSpec := parseVersionedFeatureSpec(lastSpec)
+					if !hasSpec {
+						continue
+					}
+					if lockToDef || preRel == "GA" {
+						locked[gname] = defBool
+					} else if preRel == "Deprecated" {
+						deprecated[gname] = defBool
+					} else if !defBool {
+						defaultOff[gname] = true
+					}
+				}
+			}
+		}
+	}
+
+	return &DiscoveredFeatureGates{
+		Known:      known,
+		Locked:     locked,
+		Deprecated: deprecated,
+		DefaultOff: defaultOff,
+	}, true
+}
+
+func isFeatureGateFeatureType(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && id.Name == "featuregate" && sel.Sel.Name == "Feature"
+}
+
+func resolveGateKey(expr ast.Expr, consts map[string]string) string {
+	switch k := expr.(type) {
+	case *ast.Ident:
+		if v, ok := consts[k.Name]; ok {
+			return v
+		}
+		return k.Name
+	case *ast.BasicLit:
+		if k.Kind == token.STRING {
+			if v, err := strconv.Unquote(k.Value); err == nil {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func parseVersionedFeatureSpec(spec *ast.CompositeLit) (defBool bool, preRel string, lockToDef bool, ok bool) {
+	var hasDefault, hasPreRel bool
+	for _, elt := range spec.Elts {
+		kv, isKV := elt.(*ast.KeyValueExpr)
+		if !isKV {
+			continue
+		}
+		key, isIdent := kv.Key.(*ast.Ident)
+		if !isIdent {
+			continue
+		}
+		switch key.Name {
+		case "Default":
+			if val, isID := kv.Value.(*ast.Ident); isID {
+				defBool = val.Name == "true"
+				hasDefault = true
+			}
+		case "PreRelease":
+			if sel, isSel := kv.Value.(*ast.SelectorExpr); isSel {
+				preRel = sel.Sel.Name
+				hasPreRel = true
+			}
+		case "LockToDefault":
+			if val, isID := kv.Value.(*ast.Ident); isID {
+				lockToDef = val.Name == "true"
+			}
+		}
+	}
+	return defBool, preRel, lockToDef, hasDefault && hasPreRel
+}
+
+func allFeatureGateAncestors(gate string) []string {
+	var seen []string
+	seenSet := make(map[string]bool)
+	queue := append([]string(nil), KueueFeatureGateDependencies[gate]...)
+	for len(queue) > 0 {
+		parent := queue[0]
+		queue = queue[1:]
+		if seenSet[parent] {
+			continue
+		}
+		seenSet[parent] = true
+		seen = append(seen, parent)
+		queue = append(queue, KueueFeatureGateDependencies[parent]...)
+	}
+	return seen
+}
+
+// SanitizeKueueFeatureGates filters unrecognized/graduated, GA-locked, deprecated,
+// and dependency-conflicting Kueue featureGates, and auto-enables missing default-off
+// transitive ancestor dependencies.
+func SanitizeKueueFeatureGates(
+	featureGates map[string]bool,
+	kueueBuildDir string,
+	allowUnknown bool,
+) (map[string]bool, []string) {
+	if len(featureGates) == 0 {
+		return map[string]bool{}, nil
+	}
+
+	knownGates := KnownKueueFeatureGates
+	lockedGates := LockedGAKueueFeatureGates
+	deprecatedGates := DeprecatedKueueFeatureGates
+	defaultOffGates := DefaultOffKueueFeatureGates
+
+	if disc, ok := DiscoverKueueFeatureGatesFromSource(kueueBuildDir); ok {
+		knownGates = disc.Known
+		lockedGates = disc.Locked
+		deprecatedGates = disc.Deprecated
+		defaultOffGates = disc.DefaultOff
+	}
+
+	cleaned := make(map[string]bool)
+	var warnings []string
+
+	for _, rawK := range schema.SortedKeys(featureGates) {
+		k := strings.TrimSpace(rawK)
+		if k == "" {
+			continue
+		}
+		v := featureGates[rawK]
+		if lockedVal, isLocked := lockedGates[k]; isLocked {
+			if v != lockedVal {
+				warnings = append(warnings, fmt.Sprintf(
+					"Dropping GA-locked Kueue featureGate '%s=%t' (locked to %t in Kueue)", k, v, lockedVal,
+				))
+			} else {
+				warnings = append(warnings, fmt.Sprintf(
+					"Omitting graduated GA Kueue featureGate '%s=%t' (already locked to %t by default)", k, v, lockedVal,
+				))
+			}
+			continue
+		}
+		if depVal, isDep := deprecatedGates[k]; isDep {
+			warnings = append(warnings, fmt.Sprintf(
+				"Dropping deprecated Kueue featureGate '%s=%t' (sunset default=%t) for forward compatibility", k, v, depVal,
+			))
+			continue
+		}
+		if !allowUnknown && !knownGates[k] {
+			warnings = append(warnings, fmt.Sprintf(
+				"Dropping unrecognized or graduated Kueue featureGate '%s=%t' not supported by chamber Kueue", k, v,
+			))
+			continue
+		}
+		cleaned[k] = v
+	}
+
+	// Enforce transitive parent feature-gate dependencies.
+	for _, gate := range schema.SortedKeys(cleaned) {
+		if !cleaned[gate] {
+			continue
+		}
+		ancestors := allFeatureGateAncestors(gate)
+		disabledAnc := ""
+		for _, anc := range ancestors {
+			if val, present := cleaned[anc]; present && !val {
+				disabledAnc = anc
+				break
+			}
+		}
+		if disabledAnc != "" {
+			delete(cleaned, gate)
+			warnings = append(warnings, fmt.Sprintf(
+				"Dropping Kueue featureGate '%s=true' because parent dependency %s=false is disabled", gate, disabledAnc,
+			))
+			continue
+		}
+		for _, anc := range ancestors {
+			if _, present := cleaned[anc]; !present && defaultOffGates[anc] && (allowUnknown || knownGates[anc]) {
+				cleaned[anc] = true
+			}
+		}
+	}
+
+	return cleaned, warnings
+}
+
+// ParseFeatureGatesArg parses comma-separated "GateA=true,GateB=false" overrides into map[string]bool.
+func ParseFeatureGatesArg(raw string) (map[string]bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return map[string]bool{}, nil
+	}
+	out := make(map[string]bool)
+	for _, item := range strings.Split(trimmed, ",") {
+		tok := strings.TrimSpace(item)
+		if tok == "" {
+			continue
+		}
+		k, v, hasEq := strings.Cut(tok, "=")
+		if !hasEq {
+			return nil, fmt.Errorf("invalid --kueue-feature-gates entry %q: expected FeatureName=true|false", tok)
+		}
+		kClean := strings.TrimSpace(k)
+		if kClean == "" {
+			return nil, fmt.Errorf("invalid --kueue-feature-gates entry %q: empty feature gate name", tok)
+		}
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "true", "1", "yes":
+			out[kClean] = true
+		case "false", "0", "no":
+			out[kClean] = false
+		default:
+			return nil, fmt.Errorf("invalid boolean in --kueue-feature-gates entry %q: expected true|false", tok)
+		}
+	}
+	return out, nil
+}

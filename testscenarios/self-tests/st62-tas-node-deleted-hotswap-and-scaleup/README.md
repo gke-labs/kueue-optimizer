@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st62-tas-node-deleted-hotswap-and-scaleup`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/infra.json`](./infra.json), [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/infra.json`](./infra.json), [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
@@ -14,7 +14,7 @@
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st62 --port 16462`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st62 --port 16462`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -34,7 +34,7 @@
 | **Execution Duration Quantiles** | `min=10s`, `P50=12s`, `AVG=12s`, `P90=14s`, `P99=14s`, `max=14s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **227.78%** · `cpu`: **113.89%** · `memory`: **113.89%** *(over $T_{\text{test}} = 9.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.09%** · `cpu`: **0.05%** · `memory`: **0.05%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.068 --duration 5m` · **10m (`600s`)**: `--speedup 0.034 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 20.5s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 20.5s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -69,45 +69,45 @@ metadata:
   name: st-node-00
   uid: 16751fe1-f5c4-cfa8-517e-0eb6a9ba0d70
   labels:
-    type: kwok
+    cloud.google.com/gce-topology-block: st-block-00
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
+    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
+    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
+    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
+    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
     kubernetes.io/arch: amd64
+    kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
     kueue-optimizer.gke.io/node-role: agent
-    kubernetes.io/hostname: st-node-00
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
-    cloud.google.com/gce-topology-block: st-block-00
-    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
-    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
-    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
-    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
-    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
 ```
 
 ---
@@ -126,13 +126,13 @@ metadata:
   uid: 0cd5b908-2180-912b-496d-01327038d8c0
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `st-slice-topology` Hierarchy Levels
@@ -211,7 +211,7 @@ Cluster Total: 8 nodes
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-06-01T00:00:09Z` (offset `+9.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **9.0s** |
 | **Unadmitted Workload Submission Count** | **4** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **26.67 workloads/min** (**1600.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **20.00 workloads/min** (**1200.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=3.00s`, `P90=7.20s`, `P99=8.82s`, `max=9.00s` |
 
 ```text
@@ -248,20 +248,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.36` core-h | `10.2s` | 113.89% | 0.05% |
 | `memory` | 512 GiB | `1.46` GiB-h | `10.2s` | 113.89% | 0.05% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.068`** | **`--duration 5m`** | `131.7s` | All arrivals submit within `131.7s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.034`** | **`--duration 10m`** | `263.4s` | All arrivals submit within `263.4s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.068 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.034 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 20.5s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -287,21 +276,7 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-dele
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=4 | min=10s, p50=12s (0.2m), avg=12.0s (0.2m), p90=14s (0.2m), p99=14s (0.2m), max=14s ===
-  < 1m   (0-60s)       |     4 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-standard (value=100) | count=4 | min=10s, p50=12s (0.2m), avg=12.0s (0.2m), p90=14s (0.2m), p99=14s (0.2m), max=14s ===

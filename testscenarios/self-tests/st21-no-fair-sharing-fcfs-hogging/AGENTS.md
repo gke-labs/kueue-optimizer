@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st21-no-fair-sharing-fcfs-hogging`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --speedup 0.5 --namespace kueue-optimizer-chamber-st21 --port 16421`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --speedup 0.5 --namespace kueue-optimizer-chamber-st21 --port 16421`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,11 +47,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST21 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st21' (API port 16421, Prom port 19068):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --no-fair-sharing --namespace kueue-optimizer-chamber-st21 --port 16421 > /tmp/st21.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --no-fair-sharing --namespace kueue-optimizer-chamber-st21 --port 16421 > /tmp/st21.log 2>&1 &
 PID_ST21=$!
 
 # Simultaneously launch paired ST22 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st22' (API port 16422, Prom port 19069):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 > /tmp/st22.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 > /tmp/st22.log 2>&1 &
 PID_ST22=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -64,25 +64,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST21 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st21' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --no-fair-sharing --namespace kueue-optimizer-chamber-st21 --port 16421 | tee /tmp/st21.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --no-fair-sharing --namespace kueue-optimizer-chamber-st21 --port 16421 | tee /tmp/st21.log
 
 # 2. Run paired ST22 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st22':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 | tee /tmp/st22.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422 | tee /tmp/st22.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st21-no-fair-sharing-fcfs-hogging --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st21`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st21`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st21-no-fair-sharing-fcfs-hogging` (`kueue-optimizer-chamber-st21`) ↔ [`st22-equal-fair-sharing-50-50-split`](../st22-equal-fair-sharing-50-50-split/AGENTS.md) (`kueue-optimizer-chamber-st22`) — No Fair Sharing (`st21`, `--no-fair-sharing`) vs. Equal `1:1` Fair Sharing (`st22`) Pair
 
 - **Controlled Variable Changed**: Global Fair Sharing disabled via declarative `Configuration` + `--no-fair-sharing` (`reclaimWithinCohort: Never` in `st21`) vs. global Fair Sharing enabled with `fairSharing: {weight: '1'}` and `reclaimWithinCohort: Any` on both CQs (`st22`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --namespace kueue-optimizer-chamber-st22 --port 16422`
 - **Cross-Examination Assertion**: In `st21`, first-mover `cq-hog` monopolizes `32/32` TPUs while `cq-victim` waits `~24s`; in `st22`, both teams split the `32`-TPU pool `50/50` (`16` vs. `16` TPUs) across every wave.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~75%–80% (80.4% ceiling)` (`st21`) vs. `Cohort 92%–100% (50/50 split)` (`st22`)
@@ -95,7 +95,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ## 4. Scenario Mechanics & Expected Live Metrics
 
 - **Setup**: 8-node (`32`-TPU) cluster with global Fair Sharing disabled (`kind: Configuration` omitting `fairSharing` + `--no-fair-sharing`). All `32` TPUs live on `Cohort: cohort-nofs`; both `cq-hog` and `cq-victim` have `nominalQuota: 0` and `reclaimWithinCohort: Never`. `cq-hog` submits 8 jobs (`32` TPUs, `28s`) at `t=0s`; `cq-victim` submits 4 jobs (`16` TPUs, `18s`) at `t=4s`.
-- **Expected Runtime Behavior**: `testrunner.py` deploys `kueue-controller-manager` with Fair Sharing disabled. `cq-hog` grabs 100% of the shared `32`-TPU cohort pool at `t=0s`. When `cq-victim` arrives at `t=4s`, both disabled Fair Sharing and `reclaimWithinCohort: Never` prevent cohort preemption, so `cq-victim` waits (`0` TPUs) for `24s` until `cq-hog` finishes at `t=28s`.
+- **Expected Runtime Behavior**: `kueue-optimizer testrunner` deploys `kueue-controller-manager` with Fair Sharing disabled. `cq-hog` grabs 100% of the shared `32`-TPU cohort pool at `t=0s`. When `cq-victim` arrives at `t=4s`, both disabled Fair Sharing and `reclaimWithinCohort: Never` prevent cohort preemption, so `cq-victim` waits (`0` TPUs) for `24s` until `cq-hog` finishes at `t=28s`.
 
 ### Target Metric Scorecard
 
@@ -120,7 +120,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

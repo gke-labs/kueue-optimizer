@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st100-label-key-hashing-tas-topology-and-annotations`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST100 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st100' (API port 16500, Prom port 19147):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 > /tmp/st100.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 > /tmp/st100.log 2>&1 &
 PID_ST100=$!
 
 # Simultaneously launch paired ST97 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st97' (API port 16497, Prom port 19144):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 > /tmp/st97.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 > /tmp/st97.log 2>&1 &
 PID_ST97=$!
 
 # Simultaneously launch paired ST99 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st99' (API port 16499, Prom port 19146):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 > /tmp/st99.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 > /tmp/st99.log 2>&1 &
 PID_ST99=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST100 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st100' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 | tee /tmp/st100.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --no-skip-initial-offset --namespace kueue-optimizer-chamber-st100 --port 16500 | tee /tmp/st100.log
 
 # 2. Run paired ST97 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st97':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 | tee /tmp/st97.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 | tee /tmp/st97.log
 
 # 3. Run paired ST99 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st99':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 | tee /tmp/st99.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 | tee /tmp/st99.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st100`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st100`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st100-label-key-hashing-tas-topology-and-annotations` (`kueue-optimizer-chamber-st100`) ↔ [`st97-full-anonymization-dual-flavor-tas-t0`](../st97-full-anonymization-dual-flavor-tas-t0/AGENTS.md) (`kueue-optimizer-chamber-st97`) — Custom TAS `Topology` Key Hashing (`st100`, `--hash-label-keys`) vs. Plain-Key 7-Level TAS (`st97`, `--full-anonymization`)
 
 - **Controlled Variable Changed**: Replaces default plain-key 7-level TAS (`st97`) with custom `corp.internal/*` TAS levels hashed to `k-<32-hex>` across `Node`, `Topology`, `TopologyAssignment`, and `JobSet` annotations (`st100`) while keeping lowest-level `kubernetes.io/hostname` key plain.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497`
 - **Cross-Examination Assertion**: Both `st100` Chamber A and anonymized Chamber B bootstrap `1` `t0` TAS `PodGroup` (`2` pods), hold `js-rack-03` for `~11s–13s`, and finish `6/6` workloads with `0` evictions.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-corp-tas 100% (1.4s..13s) -> 50% (15s..25s)` (`st100`) vs. `cq-vision 16/16 (1s..14s) -> 8/16; cq-cpu 96/96 (2.4s..14s)` (`st97`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st100-label-key-hashing-tas-topology-and-annotations` (`kueue-optimizer-chamber-st100`) ↔ [`st99-label-allowlist-hnc-and-selector-key-hashing`](../st99-label-allowlist-hnc-and-selector-key-hashing/AGENTS.md) (`kueue-optimizer-chamber-st99`) — Explicit Subdomain Allowlist (`*.public.example.com/*`, `st100`) vs. Exact-Domain Allowlist (`hnc.x-k8s.io/*`, `st99`)
 
 - **Controlled Variable Changed**: `st100` tests subdomain-only allowlisting (`*.public.example.com/*`) + TAS `Topology`/annotation key rewriting, complementing `st99`'s exact-domain allowlisting + selector/taint/spread key rewriting.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499`
 - **Cross-Examination Assertion**: Apex `public.example.com/internal-fleet` is hashed in `st100` while subdomain `tier1.public.example.com/hw-class` stays plain, mirroring `st99`'s exact-domain isolation.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-corp-tas 100% (1.4s..13s) -> 50% (15s..25s)` (`st100`) vs. `cq-hnc-alpha ~85%–100% (2 waves); cq-hnc-beta ~45%–55%` (`st99`)
@@ -130,7 +130,7 @@ Run Chamber A with `--no-skip-initial-offset --scrape-full-anonymization --scrap
 ```bash
 # 1. Run Original Chamber A and scrape with subdomain allowlist + label-key hashing:
 rm -rf /tmp/st100-anon /tmp/st100-dict.txt
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st100-label-key-hashing-tas-topology-and-annotations \
   --no-skip-initial-offset \
   --namespace kueue-optimizer-chamber-st100 \
   --port 16500 \
@@ -141,45 +141,33 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st100-label-key-ha
   --scrape-dictionary-file /tmp/st100-dict.txt | tee /tmp/st100-orig.log
 
 # 2. Verify zero leaks, subdomain vs apex allowlist, Topology & TAS annotation key consistency:
-python3 - <<'PY'
-import json
-from pathlib import Path
-
-dict_path = Path("/tmp/st100-dict.txt")
-assert oct(dict_path.stat().st_mode & 0o777) == "0o600"
-infra_txt = Path("/tmp/st100-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st100-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st100-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-
-leaked = [
-    "corp.internal/fabric-block", "corp.internal/rack-slice",
-    "public.example.com/internal-fleet", "secret-fleet-9",
-    "blk-0", "blk-1", "rack-0", "rack-1", "rack-2", "rack-3",
-    "topo-corp-fabric", "rf-corp-tas", "cq-corp-tas", "ns-corp-tas",
-]
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext leak(s) found: {found}"
-assert '"tier1.public.example.com/hw-class":"tpu-v7x"' in infra_txt, "Subdomain allowlist label must stay plain"
-
-dict_map = dict(line.split(" ", 1) for line in dict_path.read_text(encoding="utf-8").splitlines() if " " in line)
-inv = {v: k for k, v in dict_map.items()}
-k_fabric = inv["corp.internal/fabric-block"]
-k_rack = inv["corp.internal/rack-slice"]
-assert k_fabric.startswith("k-") and k_rack.startswith("k-")
-
-infra_recs = [json.loads(ln) for ln in infra_txt.splitlines() if ln.strip()]
-topos = [r["payload"] for r in infra_recs if r.get("eventType") == "New" and r.get("payload", {}).get("kind") == "Topology"]
-assert len(topos) == 1
-assert [lv["nodeLabel"] for lv in topos[0]["spec"]["levels"]] == [k_fabric, k_rack, "kubernetes.io/hostname"]
-assert f'"kueue.x-k8s.io/podset-required-topology":"{k_rack}"' in wf_txt
-assert f'"kueue.x-k8s.io/podset-preferred-topology":"{k_fabric}"' in wf_txt
-print(f"OK: 0 leaks; TAS Topology ({k_fabric}, {k_rack}, kubernetes.io/hostname) & subdomain allowlist verified.")
-PY
+( set -euo pipefail
+  mode=$(stat -c '%a' /tmp/st100-dict.txt 2>/dev/null || stat -f '%Lp' /tmp/st100-dict.txt)
+  [ "$mode" = "600" ] || { echo "ERROR: expected mode 600, got $mode" >&2; exit 1; }
+  for tok in corp.internal/fabric-block corp.internal/rack-slice \
+    public.example.com/internal-fleet secret-fleet-9 blk-0 blk-1 \
+    rack-0 rack-1 rack-2 rack-3 topo-corp-fabric rf-corp-tas cq-corp-tas ns-corp-tas; do
+    if grep -Fq "$tok" /tmp/st100-anon/infra.json /tmp/st100-anon/workflows.json /tmp/st100-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  grep -Fq '"tier1.public.example.com/hw-class":"tpu-v7x"' /tmp/st100-anon/infra.json
+  k_fabric=$(awk '$2 == "corp.internal/fabric-block" { print $1; exit }' /tmp/st100-dict.txt)
+  k_rack=$(awk '$2 == "corp.internal/rack-slice" { print $1; exit }' /tmp/st100-dict.txt)
+  case "$k_fabric:$k_rack" in k-*:k-*) ;; *) echo "ERROR: missing k- mappings ($k_fabric, $k_rack)" >&2; exit 1 ;; esac
+  jq -se --arg kf "$k_fabric" --arg kr "$k_rack" '
+    [.[] | select(.eventType=="New" and .payload.kind=="Topology") | .payload] as $topos |
+    ($topos | length) == 1 and
+    ([$topos[0].spec.levels[].nodeLabel] == [$kf, $kr, "kubernetes.io/hostname"])
+  ' /tmp/st100-anon/infra.json > /dev/null
+  grep -Fq "\"kueue.x-k8s.io/podset-required-topology\":\"$k_rack\"" /tmp/st100-anon/workflows.json
+  grep -Fq "\"kueue.x-k8s.io/podset-preferred-topology\":\"$k_fabric\"" /tmp/st100-anon/workflows.json
+  echo "OK: 0 leaks; TAS Topology ($k_fabric, $k_rack, kubernetes.io/hostname) & subdomain allowlist verified."
+)
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
-python3 deploy/scripts/testrunner.py /tmp/st100-anon --no-skip-initial-offset --dry-run
-python3 deploy/scripts/testrunner.py /tmp/st100-anon \
+./bin/kueue-optimizer testrunner /tmp/st100-anon --no-skip-initial-offset --dry-run
+./bin/kueue-optimizer testrunner /tmp/st100-anon \
   --no-skip-initial-offset \
   --namespace kueue-optimizer-chamber-st100-anon \
   --port 16600 | tee /tmp/st100-anon.log
@@ -192,7 +180,7 @@ kubectl get ns -l kueue-optimizer.gke.io/chamber=true
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

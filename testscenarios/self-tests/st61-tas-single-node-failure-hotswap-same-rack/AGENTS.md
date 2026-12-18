@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st61-tas-single-node-failure-hotswap-same-rack`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -20,7 +20,7 @@
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st61 --port 16461`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st61 --port 16461`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -48,15 +48,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST61 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st61' (API port 16461, Prom port 19108):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 > /tmp/st61.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 > /tmp/st61.log 2>&1 &
 PID_ST61=$!
 
 # Simultaneously launch paired ST63 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st63' (API port 16463, Prom port 19110):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463 > /tmp/st63.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463 > /tmp/st63.log 2>&1 &
 PID_ST63=$!
 
 # Simultaneously launch paired ST62 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st62' (API port 16462, Prom port 19109):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462 > /tmp/st62.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462 > /tmp/st62.log 2>&1 &
 PID_ST62=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -69,28 +69,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST61 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st61' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 | tee /tmp/st61.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --namespace kueue-optimizer-chamber-st61 --port 16461 | tee /tmp/st61.log
 
 # 2. Run paired ST63 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st63':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463 | tee /tmp/st63.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463 | tee /tmp/st63.log
 
 # 3. Run paired ST62 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st62':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462 | tee /tmp/st62.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462 | tee /tmp/st62.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st61`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st61`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st61-tas-single-node-failure-hotswap-same-rack` (`kueue-optimizer-chamber-st61`) ↔ [`st63-tas-node-failure-no-spare-failfast-evict`](../st63-tas-node-failure-no-spare-failfast-evict/AGENTS.md) (`kueue-optimizer-chamber-st63`) — Exact TAS Rack Node-Failure A/B Twin (`1` Spare Node Hot-Swap `st61` vs. `0` Spare Nodes FailFast Eviction `st63`)
 
 - **Controlled Variable Changed**: `3`-pod (`12`-TPU) rack `Job`s leaving `st-node-03` spare in `p224-0` (`st61`) vs. `4`-pod (`16`-TPU) full-rack `Job`s leaving `0` spare nodes (`st63`) when `st-node-00` fails at `t=6s`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st63-tas-node-failure-no-spare-failfast-evict --namespace kueue-optimizer-chamber-st63 --port 16463`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from **`0` (`st61`, in-place TAS hot-swap)** to **`1` (`st63`, `NodeFailures` FailFast eviction)**, proving Kueue replaces failed TAS nodes without eviction iff a healthy spare exists in the required topology domain.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`) vs. `~60%–69% (62.9% theoretical)` (`st63`)
@@ -101,7 +101,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st61-tas-single-node-failure-hotswap-same-rack` (`kueue-optimizer-chamber-st61`) ↔ [`st62-tas-node-deleted-hotswap-and-scaleup`](../st62-tas-node-deleted-hotswap-and-scaleup/AGENTS.md) (`kueue-optimizer-chamber-st62`) — `Node` `NotReady` Hot-Swap (`st61`) vs. `Node` `Deleted` Hot-Swap + Scale-Up (`st62`)
 
 - **Controlled Variable Changed**: `Node` `Update` (`Ready=False`) in `st61` vs. `Node` `Deleted` (`!nodeExists`) + post-`t0` `Node` `New` (`st-node-08`) in `st62`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --namespace kueue-optimizer-chamber-st62 --port 16462`
 - **Cross-Examination Assertion**: Both `st61` and `st62` complete Wave 1 with **`0` Workload evictions** via TAS hot-swap, while `st62` additionally unblocks `4`-node full-rack Wave-2 `JobSet`s once `st-node-08` joins.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` (`st61`) vs. `~75%–88%` (`st62`)
@@ -141,7 +141,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

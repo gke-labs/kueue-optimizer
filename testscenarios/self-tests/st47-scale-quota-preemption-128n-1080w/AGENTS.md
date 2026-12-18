@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st47-scale-quota-preemption-128n-1080w`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST47 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st47' (API port 16447, Prom port 19094):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st47 --port 16447 > /tmp/st47.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st47 --port 16447 > /tmp/st47.log 2>&1 &
 PID_ST47=$!
 
 # Simultaneously launch paired ST46 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st46' (API port 16446, Prom port 19093):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446 > /tmp/st46.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446 > /tmp/st46.log 2>&1 &
 PID_ST46=$!
 
 # Simultaneously launch paired ST56 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st56' (API port 16456, Prom port 19103):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st56-scale-tas-preempt-within-cq-128n-1060w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st56 --port 16456 > /tmp/st56.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st56-scale-tas-preempt-within-cq-128n-1060w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st56 --port 16456 > /tmp/st56.log 2>&1 &
 PID_ST56=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST47 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st47' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st47 --port 16447 | tee /tmp/st47.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st47 --port 16447 | tee /tmp/st47.log
 
 # 2. Run paired ST46 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st46':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446 | tee /tmp/st46.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446 | tee /tmp/st46.log
 
 # 3. Run paired ST56 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st56':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st56-scale-tas-preempt-within-cq-128n-1060w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st56 --port 16456 | tee /tmp/st56.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st56-scale-tas-preempt-within-cq-128n-1060w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st56 --port 16456 | tee /tmp/st56.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st47-scale-quota-preemption-128n-1080w --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st47`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st47`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st47-scale-quota-preemption-128n-1080w` (`kueue-optimizer-chamber-st47`) ↔ [`st46-scale-quota-saturation-128n-1056w`](../st46-scale-quota-saturation-128n-1056w/AGENTS.md) (`kueue-optimizer-chamber-st46`) — 128-Node Intra-CQ Preemption vs. Non-Preemptive Baseline Pair
 
 - **Controlled Variable Changed**: `withinClusterQueue: LowerPriority` with `64` `t0` `p-low` victims (`st47`) vs. `withinClusterQueue: Never` (`st46`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st46-scale-quota-saturation-128n-1056w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st46 --port 16446`
 - **Cross-Examination Assertion**: `st47` records `>= 64` `InClusterQueue` evictions and gives zero credit to the `64` aborted `t0` `PodGroup` runs while their resubmitted `Job`s complete (`Excluded: 0`), whereas `st46` has `0` evictions and `0` excluded.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st46`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st47-scale-quota-preemption-128n-1080w` (`kueue-optimizer-chamber-st47`) ↔ [`st56-scale-tas-preempt-within-cq-128n-1060w`](../st56-scale-tas-preempt-within-cq-128n-1060w/AGENTS.md) (`kueue-optimizer-chamber-st56`) — Quota-Only vs. TAS 128-Node Intra-CQ Preemption Pair
 
 - **Controlled Variable Changed**: Quota-only preemption (`st47`) vs. 7-level TAS `2x2x2-id` node-pair preemption (`st56`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st56-scale-tas-preempt-within-cq-128n-1060w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st56 --port 16456`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st56-scale-tas-preempt-within-cq-128n-1060w --no-skip-initial-offset --namespace kueue-optimizer-chamber-st56 --port 16456`
 - **Cross-Examination Assertion**: Both evict `>= 64` `t0` `p-low` `PodGroup`s (`512` TPUs) and dynamically resubmit all `64` parent `Job`s to full completion.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Peak 100% (1,024/1,024 TPUs), AVG ~70%–92%` (`st47`) vs. `Peak 100% (1,024/1,024 TPUs), AVG ~68%–90%` (`st56`)
@@ -123,7 +123,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

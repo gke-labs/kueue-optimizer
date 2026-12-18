@@ -236,7 +236,7 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
 	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash in denylist mode when --hash-names or --full-anonymization is enabled (may be repeated; incompatible with --hash-all-labels/--allow-plain-labels/--hash-label-keys)")
 	fs.StringVar(&outputDir, "output-dir", ".", "Directory where infra.json, workflows.json, and execution-time.json are created")
-	fs.BoolVar(&sessionSubdir, "session-subdir", false, "Create a unique UTC timestamped subdirectory (scrape-YYYYMMDDTHHMMSSZ) inside --output-dir for each run so Pod restarts or repeated runs on a persistent volume never truncate earlier traces")
+	fs.BoolVar(&sessionSubdir, "session-subdir", false, "Create a unique UTC timestamped subdirectory (scrape-YYYYMMDDTHHMMSSZ) inside --output-dir (and suffix --dictionary-file with the session name) for each run so Pod restarts or repeated runs on persistent volumes never truncate earlier traces or dictionaries")
 	fs.StringVar(&checkReadyFile, "check-ready-file", "", "Probe whether the readiness marker file written via KUEUE_OPTIMIZER_READY_FILE exists and reports ready=true, then exit 0 (ready) or 1 (not ready); intended for Kubernetes readinessProbe on shell-less images")
 	fs.StringVar(&infraFile, "infra-file", "infra.json", "Path (or filename in --output-dir) for infrastructure & pod scrape events")
 	fs.StringVar(&workflowsFile, "workflows-file", "workflows.json", "Path (or filename in --output-dir) for workflow creation/update events")
@@ -327,7 +327,14 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	execTimePath := resolveOutputPath(outputDir, executionTimeFile)
 	resolvedDict := ""
 	if trimmedDict != "" {
-		resolvedDict = filepath.Clean(trimmedDict)
+		var err error
+		resolvedDict, err = validateDictionaryFilePath(trimmedDict)
+		if err != nil {
+			if errOut != nil {
+				_, _ = fmt.Fprintln(errOut, err.Error())
+			}
+			return Config{}, 0, 0, err
+		}
 		if isPathInsideDir(resolvedDict, effectiveOutputDir) ||
 			isPathInsideDir(resolvedDict, filepath.Dir(infraPath)) ||
 			isPathInsideDir(resolvedDict, filepath.Dir(workflowsPath)) ||
@@ -377,12 +384,48 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	return cfg, qps, burst, nil
 }
 
+// validateDictionaryFilePath verifies that a non-empty --dictionary-file argument names a file
+// path rather than a directory or special path segment (".", "..", "/", or trailing separator),
+// checking the raw value before filepath.Clean strips trailing separators or dot segments.
+func validateDictionaryFilePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	sep := string(os.PathSeparator)
+	if trimmed == "" ||
+		strings.HasSuffix(trimmed, sep) ||
+		strings.HasSuffix(trimmed, "/") ||
+		strings.HasSuffix(trimmed, sep+".") ||
+		strings.HasSuffix(trimmed, "/.") ||
+		strings.HasSuffix(trimmed, sep+"..") ||
+		strings.HasSuffix(trimmed, "/..") {
+		return "", fmt.Errorf("--dictionary-file (%s) must be a file path, not a directory", trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if cleaned == "/" || cleaned == sep || base == "" || base == "." || base == ".." || base == "/" || base == sep {
+		return "", fmt.Errorf("--dictionary-file (%s) must be a file path, not a directory", trimmed)
+	}
+	if info, err := os.Stat(cleaned); err == nil && info.IsDir() {
+		return "", fmt.Errorf("--dictionary-file (%s) must be a file path, not a directory", cleaned)
+	}
+	return cleaned, nil
+}
+
 // applySessionSubdir creates a unique UTC timestamped subdirectory inside cfg.OutputDir
-// when cfg.SessionSubdir is enabled and rebases trace output paths inside cfg.OutputDir
-// into that session directory so restarts never truncate earlier captures.
+// when cfg.SessionSubdir is enabled, rebases trace output paths inside cfg.OutputDir into
+// that session directory, and atomically reserves a session-suffixed cfg.DictionaryFile (when set)
+// so Pod restarts never truncate earlier traces or overwrite earlier per-session dictionaries.
 func applySessionSubdir(cfg *Config, now time.Time) error {
 	if cfg == nil || !cfg.SessionSubdir {
 		return nil
+	}
+	trimmedDict := strings.TrimSpace(cfg.DictionaryFile)
+	cleanedDict := ""
+	if trimmedDict != "" {
+		var err error
+		cleanedDict, err = validateDictionaryFilePath(trimmedDict)
+		if err != nil {
+			return err
+		}
 	}
 	baseDir := strings.TrimSpace(cfg.OutputDir)
 	if baseDir == "" {
@@ -393,6 +436,7 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 	}
 	prefix := "scrape-" + now.UTC().Format("20060102T150405Z")
 	var sessionDir string
+	var sessionName string
 	for attempt := 0; attempt < 1000; attempt++ {
 		name := prefix
 		if attempt > 0 {
@@ -402,6 +446,7 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 		err := os.Mkdir(cand, 0o755)
 		if err == nil {
 			sessionDir = cand
+			sessionName = name
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -421,9 +466,62 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 		}
 		return filepath.Join(sessionDir, rel)
 	}
-	cfg.InfraFile = rebase(cfg.InfraFile)
-	cfg.WorkflowsFile = rebase(cfg.WorkflowsFile)
-	cfg.ExecutionTimeFile = rebase(cfg.ExecutionTimeFile)
+	rebasedInfra := rebase(cfg.InfraFile)
+	rebasedWorkflows := rebase(cfg.WorkflowsFile)
+	rebasedExecTime := rebase(cfg.ExecutionTimeFile)
+	sessionDict := cfg.DictionaryFile
+	if cleanedDict != "" {
+		cleanupSessionDir := func() {
+			_ = os.Remove(sessionDir)
+		}
+		dictDir := filepath.Dir(cleanedDict)
+		if dictDir != "" && dictDir != "." {
+			if err := os.MkdirAll(dictDir, 0o755); err != nil {
+				cleanupSessionDir()
+				return fmt.Errorf("create dictionary directory %s: %w", dictDir, err)
+			}
+		} else {
+			dictDir = "."
+		}
+		dictBase := filepath.Base(cleanedDict)
+		ext := filepath.Ext(dictBase)
+		stem := strings.TrimSuffix(dictBase, ext)
+		if stem == "" {
+			stem = dictBase
+			ext = ""
+		}
+		var reservedDict string
+		for attempt := 0; attempt < 1000; attempt++ {
+			candName := fmt.Sprintf("%s-%s%s", stem, sessionName, ext)
+			if attempt > 0 {
+				candName = fmt.Sprintf("%s-%s-%d%s", stem, sessionName, attempt, ext)
+			}
+			cand := filepath.Join(dictDir, candName)
+			f, openErr := os.OpenFile(cand, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if openErr == nil {
+				if closeErr := f.Close(); closeErr != nil {
+					_ = os.Remove(cand)
+					cleanupSessionDir()
+					return fmt.Errorf("close reserved session dictionary file %s: %w", cand, closeErr)
+				}
+				reservedDict = cand
+				break
+			}
+			if !errors.Is(openErr, os.ErrExist) {
+				cleanupSessionDir()
+				return fmt.Errorf("reserve session dictionary path %s: %w", cand, openErr)
+			}
+		}
+		if reservedDict == "" {
+			cleanupSessionDir()
+			return fmt.Errorf("failed to allocate unique session dictionary file alongside %s", cleanedDict)
+		}
+		sessionDict = reservedDict
+	}
+	cfg.InfraFile = rebasedInfra
+	cfg.WorkflowsFile = rebasedWorkflows
+	cfg.ExecutionTimeFile = rebasedExecTime
+	cfg.DictionaryFile = sessionDict
 	cfg.OutputDir = sessionDir
 	return nil
 }
@@ -487,6 +585,83 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 		cfg.ReadyFile = readyFile
 	}
 	return nil
+}
+
+func newBannerPolicyProbeHasher(cfg Config) SensitiveDataHasher {
+	return NewSensitiveDataHasherWithOptions(HasherOptions{
+		Salt:               []byte("banner-policy-probe-salt-0000000"),
+		FullAnonymization:  cfg.FullAnonymization,
+		ExtraLabels:        cfg.ExtraHashLabels,
+		LabelAllowlistMode: cfg.HashAllLabels || len(cfg.AllowPlainLabels) > 0 || cfg.HashLabelKeys,
+		AllowPlainLabels:   cfg.AllowPlainLabels,
+		HashLabelKeys:      cfg.HashLabelKeys,
+	})
+}
+
+func joinEnglishList(items []string) string {
+	switch len(items) {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	case 2:
+		return items[0] + " and " + items[1]
+	default:
+		return strings.Join(items[:len(items)-1], ", ") + ", and " + items[len(items)-1]
+	}
+}
+
+func formatBannerTopologyPlaintextLine(cfg Config, probe SensitiveDataHasher) string {
+	hostnameHashed := cfg.FullAnonymization || probe.ShouldHashLabel("kubernetes.io/hostname")
+	nodepoolHashed := probe.ShouldHashLabel("cloud.google.com/gke-nodepool")
+	resvHashed := probe.ShouldHashLabel("cloud.google.com/reservation-name")
+	regionHashed := probe.ShouldHashLabel("topology.kubernetes.io/region")
+	zoneHashed := probe.ShouldHashLabel("topology.kubernetes.io/zone")
+
+	var plainFields []string
+	if !hostnameHashed {
+		plainFields = append(plainFields, "Node.metadata.name")
+	}
+	if !nodepoolHashed {
+		plainFields = append(plainFields, "cloud.google.com/gke-nodepool")
+	}
+	switch {
+	case !regionHashed && !zoneHashed:
+		plainFields = append(plainFields, "topology.kubernetes.io/{region,zone}")
+	case !regionHashed:
+		plainFields = append(plainFields, "topology.kubernetes.io/region")
+	case !zoneHashed:
+		plainFields = append(plainFields, "topology.kubernetes.io/zone")
+	}
+	plainFields = append(plainFields, "MultiKueueCluster.metadata.name")
+
+	var hashedFields []string
+	if hostnameHashed {
+		hashedFields = append(hashedFields, "Node names", "kubernetes.io/hostname")
+	}
+	if nodepoolHashed {
+		hashedFields = append(hashedFields, "cloud.google.com/gke-nodepool")
+	}
+	if resvHashed {
+		hashedFields = append(hashedFields, "cloud.google.com/reservation-name")
+	}
+	switch {
+	case regionHashed && zoneHashed:
+		hashedFields = append(hashedFields, "topology.kubernetes.io/{region,zone}")
+	case regionHashed:
+		hashedFields = append(hashedFields, "topology.kubernetes.io/region")
+	case zoneHashed:
+		hashedFields = append(hashedFields, "topology.kubernetes.io/zone")
+	}
+
+	verb := "stay plaintext"
+	if len(plainFields) == 1 {
+		verb = "stays plaintext"
+	}
+	if len(hashedFields) == 0 {
+		return fmt.Sprintf("  - Plaintext topology/infra fields    : %s %s (use --extra-hash-labels to hash additional labels)\n", joinEnglishList(plainFields), verb)
+	}
+	return fmt.Sprintf("  - Plaintext topology/infra fields    : %s %s; %s values are hashed (use --extra-hash-labels for additional labels)\n", joinEnglishList(plainFields), verb, joinEnglishList(hashedFields))
 }
 
 // PrintStartupBanner prints the exact scraping configuration, omitted fields,
@@ -590,21 +765,38 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	if cfg.DictionaryFile != "" {
 		b.WriteString(fmt.Sprintf("  - Deanonymization Dictionary         : %s (mode 0600; NOT printed to logs)\n", cfg.DictionaryFile))
 	}
-	if cfg.FullAnonymization {
-		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces (plus queue/namespace/node/topology labels & selectors)\n")
-		b.WriteString("  - Objects NEVER hashed (plain names) : WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
-		if allowlistMode {
-			b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext (Node names and kubernetes.io/hostname are always hashed)\n")
-		} else {
-			b.WriteString("  - Plaintext topology/infra fields    : topology.kubernetes.io/{region,zone} and MultiKueueCluster.metadata.name stay plaintext; Node names plus kubernetes.io/hostname, cloud.google.com/gke-nodepool, and cloud.google.com/reservation-name values are hashed (use --extra-hash-labels for additional labels)\n")
-		}
+	if !hashEnabled {
+		b.WriteString("  - Objects with SHA-256 hashed names  : (none — name replacement disabled; all object names stay plaintext)\n")
+		b.WriteString("  - Plaintext topology/infra fields    : All topology and infra fields stay plaintext (hashing disabled)\n")
 	} else {
-		b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
-		b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
-		if allowlistMode {
-			b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (including kubernetes.io, k8s.io, x-k8s.io)\n")
+		probeHasher := newBannerPolicyProbeHasher(cfg)
+		if cfg.FullAnonymization {
+			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces (plus queue/namespace/node/topology labels & selectors)\n")
+			b.WriteString("  - Objects NEVER hashed (plain names) : WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
+			if allowlistMode {
+				b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext (Node names and kubernetes.io/hostname are always hashed)\n")
+			} else {
+				b.WriteString(formatBannerTopologyPlaintextLine(cfg, probeHasher))
+			}
 		} else {
-			b.WriteString("  - Plaintext topology/infra fields    : Node.metadata.name, cloud.google.com/gke-nodepool, topology.kubernetes.io/{region,zone}, and MultiKueueCluster.metadata.name stay plaintext (use --extra-hash-labels to hash additional labels)\n")
+			nodesHashed := probeHasher.ShouldHashLabel("kubernetes.io/hostname")
+			if nodesHashed {
+				b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, Nodes\n")
+				b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+				if allowlistMode {
+					b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (Node names and kubernetes.io/hostname are hashed unless kubernetes.io/hostname is in --allow-plain-labels)\n")
+				} else {
+					b.WriteString(formatBannerTopologyPlaintextLine(cfg, probeHasher))
+				}
+			} else {
+				b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters\n")
+				b.WriteString("  - Objects NEVER hashed (plain names) : Namespaces, Nodes, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Topologies, WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters\n")
+				if allowlistMode {
+					b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext across every domain (including kubernetes.io, k8s.io, x-k8s.io)\n")
+				} else {
+					b.WriteString(formatBannerTopologyPlaintextLine(cfg, probeHasher))
+				}
+			}
 		}
 	}
 	if allowlistMode {

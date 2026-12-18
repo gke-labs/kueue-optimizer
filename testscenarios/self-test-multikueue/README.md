@@ -1,6 +1,6 @@
 # MultiKueue Self-Test Suite (`mk01`–`mk30`)
 
-Deterministic **30-scenario** multi-cluster benchmark & regression suite (`2–4` worker clusters + `1` management cluster each) generated from `testscenarios/self-test-multikueue/generate_multikueue_self_test_suite.py`.
+Deterministic **30-scenario** multi-cluster benchmark & regression suite (`2–4` worker clusters + `1` management cluster each) generated from `internal/scenariogen/multikueue/`.
 
 ## Regeneration & Drift Check
 

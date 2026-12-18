@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st97-full-anonymization-dual-flavor-tas-t0`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST97 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st97' (API port 16497, Prom port 19144):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 > /tmp/st97.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 > /tmp/st97.log 2>&1 &
 PID_ST97=$!
 
 # Simultaneously launch paired ST95 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st95' (API port 16495, Prom port 19142):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset --namespace kueue-optimizer-chamber-st95 --port 16495 > /tmp/st95.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset --namespace kueue-optimizer-chamber-st95 --port 16495 > /tmp/st95.log 2>&1 &
 PID_ST95=$!
 
 # Simultaneously launch paired ST93 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st93' (API port 16493, Prom port 19140):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493 > /tmp/st93.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493 > /tmp/st93.log 2>&1 &
 PID_ST93=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST97 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st97' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 | tee /tmp/st97.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --no-skip-initial-offset --namespace kueue-optimizer-chamber-st97 --port 16497 | tee /tmp/st97.log
 
 # 2. Run paired ST95 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st95':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset --namespace kueue-optimizer-chamber-st95 --port 16495 | tee /tmp/st95.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset --namespace kueue-optimizer-chamber-st95 --port 16495 | tee /tmp/st95.log
 
 # 3. Run paired ST93 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st93':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493 | tee /tmp/st93.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493 | tee /tmp/st93.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st97`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st97`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st97-full-anonymization-dual-flavor-tas-t0` (`kueue-optimizer-chamber-st97`) ↔ [`st95-hash-names-tas-podgroup-annotation-and-preemption`](../st95-hash-names-tas-podgroup-annotation-and-preemption/AGENTS.md) (`kueue-optimizer-chamber-st95`) — Full-Anonymization Dual-Flavor 7-Level TAS `t0` `PodGroup` (`st97`) vs. Workload-Only Hashed TAS `t0` `PodGroup` (`st95`)
 
 - **Controlled Variable Changed**: Dual heterogeneous `ResourceFlavor`s (`rf-tpu-tas` + `rf-cpu-gen4`) + preserved `infra-pods` pod for live `--scrape-full-anonymization` round-trip (`st97`) vs. pre-hashed single-flavor TAS preemption (`st95`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset --namespace kueue-optimizer-chamber-st95 --port 16495`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st95-hash-names-tas-podgroup-annotation-and-preemption --no-skip-initial-offset --namespace kueue-optimizer-chamber-st95 --port 16495`
 - **Cross-Examination Assertion**: Both `st97` Chamber A and its anonymized Chamber B bootstrap `1` TAS `t0` `PodGroup` (`2` pods) + `1` non-Kueue pod in plaintext `infra-pods`, holding `vis-train-1` for `~12s–13s` and `etl-batch-3` for `~10s–11s` with `0` evictions.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-vision 16/16 (1s..14s) -> 8/16; cq-cpu 96/96 (2.4s..14s)` (`st97`) vs. `~58%–64% (60.7% theoretical; P90 100% = 16/16 TAS TPUs)` (`st95`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st97-full-anonymization-dual-flavor-tas-t0` (`kueue-optimizer-chamber-st97`) ↔ [`st93-hash-names-t0-mixed-workloads-and-infra-pods`](../st93-hash-names-t0-mixed-workloads-and-infra-pods/AGENTS.md) (`kueue-optimizer-chamber-st93`) — Preserved `infra-pods` Under `--full-anonymization` (`st97`) vs. Hashed `t0` Hybrid `infra-pods` (`st93`)
 
 - **Controlled Variable Changed**: Verifies `infra-pods` stays plaintext with out-of-scope pod `bg-monitor-agent-0` aggregated into `unmanaged-pods-<hashed-node>` while tenant namespaces (`tenant-vision-tas`, `tenant-cpu-batch`), `Node`s, and `Topology` (`tas-7level-tree`) are anonymized under `--scrape-full-anonymization` (`st97`) vs. single-namespace `--hash-names` hybrid separation (`st93`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st93-hash-names-t0-mixed-workloads-and-infra-pods --no-skip-initial-offset --namespace kueue-optimizer-chamber-st93 --port 16493`
 - **Cross-Examination Assertion**: `Initial Infra Pods` stays exact `1` in both `st97` Chamber A and anonymized Chamber B (never leaked into Kueue `PodGroup`s and never re-namespaced away from `infra-pods`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-vision 16/16 (1s..14s) -> 8/16; cq-cpu 96/96 (2.4s..14s)` (`st97`) vs. `~75%–95% (12/12 CQ TPUs)` (`st93`)
@@ -131,7 +131,7 @@ Run Chamber A with `--no-skip-initial-offset`, `--scrape-full-anonymization`, an
 ```bash
 # 1. Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:
 rm -rf /tmp/st97-anon /tmp/st97-dict.txt
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st97-full-anonymization-dual-flavor-tas-t0 \
   --no-skip-initial-offset \
   --namespace kueue-optimizer-chamber-st97 \
   --port 16497 \
@@ -140,58 +140,32 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st97-full-anonymiz
   --scrape-dictionary-file /tmp/st97-dict.txt | tee /tmp/st97-orig.log
 
 # 2. Verify zero plaintext leaks, per-node unmanaged aggregate in 'infra-pods', anonymized flavors/nodes/topology, and dictionary:
-python3 - <<'PY'
-import json
-from pathlib import Path
-leaked_tokens = [
-    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
-    "lq-vision-jobs", "lq-etl-jobs", "tenant-vision-tas", "tenant-cpu-batch",
-    "tas-7level-tree", "kwok-node-",
-    "pg-t0-vision-0", "bg-monitor-agent-0", "vis-train-0", "vis-train-1",
-    "etl-batch-0", "rj-vit-trainer", "maya-vision", "vision-lab",
-    "foundation-vit-v3", "liam-data", "data-platform", "clickstream-etl",
-]
-infra_txt = Path("/tmp/st97-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st97-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st97-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-leaks = [t for t in leaked_tokens if t in all_txt]
-assert not leaks, f"Plaintext leak(s) found: {leaks}"
-infra_recs = [json.loads(line) for line in infra_txt.splitlines() if line.strip()]
-node_names = {
-    rec["payload"]["metadata"]["name"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New" and rec.get("payload", {}).get("kind") == "Node"
-}
-agg_pods = [
-    rec["payload"]
-    for rec in infra_recs
-    if rec.get("eventType") == "New"
-    and rec.get("payload", {}).get("kind") == "Pod"
-    and rec.get("payload", {}).get("namespace") == "infra-pods"
-    and str(rec.get("payload", {}).get("name", "")).startswith("unmanaged-pods-")
-]
-assert agg_pods, "Expected per-node unmanaged-pods-<hashed-node> aggregate in plaintext infra-pods!"
-assert any(
-    p.get("aggregatedPodCount") == 1
-    and p.get("placement") in node_names
-    and p.get("name") == f"unmanaged-pods-{p.get('placement')}"
-    for p in agg_pods
-), f"Unexpected unmanaged-pods aggregate payload(s): {agg_pods}"
-dict_lines = Path("/tmp/st97-dict.txt").read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "rf-tpu-tas", "rf-cpu-gen4", "cq-vision-tas", "cq-cpu-etl",
-    "tenant-vision-tas", "tas-7level-tree", "kwok-node-0", "kwok-node-7",
-} <= mapped
-assert "infra-pods" not in mapped, "Preserved system namespace infra-pods should not be anonymized"
-assert "bg-monitor-agent-0" not in mapped, "Out-of-scope infra-pods pod is aggregated per node, not hashed into dictionary"
-print(f"OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has {len(dict_lines)} mappings.")
-PY
+( set -euo pipefail
+  for tok in rf-tpu-tas rf-cpu-gen4 cq-vision-tas cq-cpu-etl \
+    lq-vision-jobs lq-etl-jobs tenant-vision-tas tenant-cpu-batch \
+    tas-7level-tree kwok-node- pg-t0-vision-0 bg-monitor-agent-0 \
+    vis-train-0 vis-train-1 etl-batch-0 rj-vit-trainer maya-vision \
+    vision-lab foundation-vit-v3 liam-data data-platform clickstream-etl; do
+    if grep -Fq "$tok" /tmp/st97-anon/infra.json /tmp/st97-anon/workflows.json /tmp/st97-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  jq -se '
+    ([.[] | select(.eventType=="New" and .payload.kind=="Node") | .payload.metadata.name]) as $nodes |
+    any(.[] | select(.eventType=="New" and .payload.kind=="Pod" and .payload.namespace=="infra-pods") | .payload;
+      .aggregatedPodCount == 1 and (.placement as $p | ($nodes | index($p)) != null) and .name == ("unmanaged-pods-" + .placement))
+  ' /tmp/st97-anon/infra.json > /dev/null
+  for orig in rf-tpu-tas rf-cpu-gen4 cq-vision-tas cq-cpu-etl \
+    tenant-vision-tas tas-7level-tree kwok-node-0 kwok-node-7; do
+    awk -v want="$orig" '$2 == want { found=1 } END { exit !found }' /tmp/st97-dict.txt
+  done
+  awk '$2 == "infra-pods" || $2 == "bg-monitor-agent-0" { bad=1 } END { exit bad }' /tmp/st97-dict.txt
+  echo "OK: 0 leaks; infra-pods unmanaged-pods-* aggregate verified; dictionary has $(wc -l < /tmp/st97-dict.txt) mappings."
+)
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
-python3 deploy/scripts/testrunner.py /tmp/st97-anon --no-skip-initial-offset --dry-run
-python3 deploy/scripts/testrunner.py /tmp/st97-anon \
+./bin/kueue-optimizer testrunner /tmp/st97-anon --no-skip-initial-offset --dry-run
+./bin/kueue-optimizer testrunner /tmp/st97-anon \
   --no-skip-initial-offset \
   --namespace kueue-optimizer-chamber-st97-anon \
   --port 16597 | tee /tmp/st97-anon.log
@@ -204,7 +178,7 @@ kubectl get ns -l kueue-optimizer.gke.io/chamber=true
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

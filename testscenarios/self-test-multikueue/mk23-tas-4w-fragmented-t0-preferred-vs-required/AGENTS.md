@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required --namespace-prefix mk23 --base-port 16670
+  ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk23-tas-4w-fragmented-t0-preferred-vs-required --namespace-prefix mk23 --base-port 16670
   ```
 
 ## Expected Metrics & Invariants

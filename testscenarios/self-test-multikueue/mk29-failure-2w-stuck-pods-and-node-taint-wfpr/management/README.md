@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk29-failure-2w-stuck-pods-and-node-taint-wfpr — management`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk29-failure-2w-stuck-pods-and-node-taint-wfpr/management/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -59,20 +59,20 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ### 5.0 Kueue Controller `Configuration` (`infra.json`)
 
-When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 waitForPodsReady:
-  enable: true
-  timeout: 28s
   blockAdmission: true
+  enable: true
   requeuingStrategy:
-    timestamp: Eviction
-    backoffLimitCount: 1
     backoffBaseSeconds: 2
+    backoffLimitCount: 1
     backoffMaxSeconds: 4
+    timestamp: Eviction
+  timeout: 28s
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
@@ -115,7 +115,7 @@ waitForPodsReady:
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-07-01T00:00:08Z` (offset `+8.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **8.0s** |
 | **Unadmitted Workload Submission Count** | **2** workloads (plus **1** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **15.00 workloads/min** (**900.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **7.50 workloads/min** (**450.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=8.00s`, `P50=8.00s`, `AVG=8.00s`, `P90=8.00s`, `P99=8.00s`, `max=8.00s` |
 
 ```text
@@ -149,7 +149,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 8.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -175,21 +177,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=2 | min=8s, p50=16s (0.3m), avg=16.0s (0.3m), p90=22s (0.4m), p99=24s (0.4m), max=24s ===
-  < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-std (value=100) | count=2 | min=8s, p50=16s (0.3m), avg=16.0s (0.3m), p90=22s (0.4m), p99=24s (0.4m), max=24s ===

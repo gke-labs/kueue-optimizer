@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st77-config-fair-sharing-disabled-globally`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/infra.json`](./infra.json), [`testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/infra.json`](./infra.json), [`testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -18,7 +18,7 @@
 | **Execution Duration Quantiles** | `min=20s`, `P50=20s`, `AVG=22s`, `P90=24s`, `P99=24s`, `max=24s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **680.00%** · `cpu`: **170.00%** · `memory`: **170.00%** *(over $T_{\text{test}} = 5.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.16%** · `cpu`: **0.04%** · `memory`: **0.04%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.113 --duration 5m` · **10m (`600s`)**: `--speedup 0.057 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 34.0s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 34.0s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -55,35 +55,35 @@ metadata:
   labels:
     beta.kubernetes.io/arch: amd64
     beta.kubernetes.io/os: linux
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
     kubernetes.io/arch: amd64
     kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
+    kueue-optimizer.gke.io/node-role: agent
     node-role.kubernetes.io/agent: ""
     type: kwok
-    kueue-optimizer.gke.io/node-role: agent
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
   annotations:
     kwok.x-k8s.io/node: fake
     node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kubelet is posting ready status"
+    - message: kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 ---
@@ -105,7 +105,7 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 
 ### 5.0 Kueue Controller `Configuration` (`infra.json`)
 
-When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
@@ -162,7 +162,7 @@ kind: Configuration
 | **Last Unadmitted Workload Arrival ($t_{\text{last}}$)** | `2026-06-01T00:00:05Z` (offset `+5.00s` from $t_0$) |
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **5.0s** |
 | **Unadmitted Workload Submission Count** | **7** workloads (plus **0** pre-admitted at $t_0$) |
-| **Mean Arrival Rate ($\lambda$)** | **84.00 workloads/min** (**5040.0 workloads/hour**) |
+| **Mean Arrival Rate ($\lambda$)** | **72.00 workloads/min** (**4320.0 workloads/hour**) |
 | **Inter-Arrival Time ($\Delta t_i$) Distribution** | `min=0.00s`, `P50=0.00s`, `AVG=0.83s`, `P90=2.50s`, `P99=4.75s`, `max=5.00s` |
 
 ```text
@@ -199,20 +199,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.30` core-h | `8.5s` | 170.00% | 0.04% |
 | `memory` | 512 GiB | `1.21` GiB-h | `8.5s` | 170.00% | 0.04% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.113`** | **`--duration 5m`** | `44.1s` | All arrivals submit within `44.1s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.057`** | **`--duration 10m`** | `88.2s` | All arrivals submit within `88.2s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --speedup 0.113 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st77-config-fair-sharing-disabled-globally --speedup 0.057 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 34.0s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 

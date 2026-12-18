@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st88-deployment-unpaused-immediate-rollout-control`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control/infra.json`](./infra.json), [`testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control/infra.json`](./infra.json), [`testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -54,35 +54,35 @@ metadata:
   labels:
     beta.kubernetes.io/arch: amd64
     beta.kubernetes.io/os: linux
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
     kubernetes.io/arch: amd64
     kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
+    kueue-optimizer.gke.io/node-role: agent
     node-role.kubernetes.io/agent: ""
     type: kwok
-    kueue-optimizer.gke.io/node-role: agent
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
   annotations:
     kwok.x-k8s.io/node: fake
     node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  phase: Running
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kubelet is posting ready status"
+    - message: kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
+  phase: Running
 ```
 
 ---
@@ -143,7 +143,6 @@ No `kueue.x-k8s.io/Topology` CRD is defined in `infra.json` (Topology-Aware Sche
 | **Active Test Arrival Duration ($T_{\text{test}} = t_{\text{last}} - t_{\text{first}}$)** | **11.0s** |
 | **Unadmitted Workload Submission Count** | **1** workloads (plus **0** pre-admitted at $t_0$) |
 | **Deployment Lifecycle Updates** | **1** `Update` event(s) (1 `Upgrade`) |
-| **Mean Arrival Rate ($\lambda$)** | **5.45 workloads/min** (**327.3 workloads/hour**) |
 
 ```text
 === Unadmitted Workload Arrival Distribution Across 12 Equal Time Windows (total=1, span=11.0s) ===
@@ -179,7 +178,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 64 cores | `0.00` core-h | `0s` | 0.00% | 0.00% |
 | `memory` | 256 GiB | `0.00` GiB-h | `0s` | 0.00% | 0.00% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -205,16 +206,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) (count=0) ===
-  (no workloads)
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-std (value=100) (count=0) ===

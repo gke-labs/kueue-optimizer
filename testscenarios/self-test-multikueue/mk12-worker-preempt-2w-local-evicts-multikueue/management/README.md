@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk12-worker-preempt-2w-local-evicts-multikueue — management`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk12-worker-preempt-2w-local-evicts-multikueue/management/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -117,7 +117,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -143,21 +145,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=8 | min=16s, p50=16s (0.3m), avg=16.0s (0.3m), p90=16s (0.3m), p99=16s (0.3m), max=16s ===
-  < 1m   (0-60s)       |     8 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-low (value=100) | count=8 | min=16s, p50=16s (0.3m), avg=16.0s (0.3m), p90=16s (0.3m), p99=16s (0.3m), max=16s ===

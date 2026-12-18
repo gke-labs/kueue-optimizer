@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st29-multi-role-heterogeneous-jobset`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST29 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st29' (API port 16429, Prom port 19076):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 > /tmp/st29.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 > /tmp/st29.log 2>&1 &
 PID_ST29=$!
 
 # Simultaneously launch paired ST34 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st34' (API port 16434, Prom port 19081):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st34-t0-multi-role-heterogeneous-podgroup --namespace kueue-optimizer-chamber-st34 --port 16434 > /tmp/st34.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st34-t0-multi-role-heterogeneous-podgroup --namespace kueue-optimizer-chamber-st34 --port 16434 > /tmp/st34.log 2>&1 &
 PID_ST34=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST29 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st29' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 | tee /tmp/st29.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --namespace kueue-optimizer-chamber-st29 --port 16429 | tee /tmp/st29.log
 
 # 2. Run paired ST34 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st34':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st34-t0-multi-role-heterogeneous-podgroup --namespace kueue-optimizer-chamber-st34 --port 16434 | tee /tmp/st34.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st34-t0-multi-role-heterogeneous-podgroup --namespace kueue-optimizer-chamber-st34 --port 16434 | tee /tmp/st34.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st29-multi-role-heterogeneous-jobset --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st29`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st29`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st29-multi-role-heterogeneous-jobset` (`kueue-optimizer-chamber-st29`) ↔ [`st34-t0-multi-role-heterogeneous-podgroup`](../st34-t0-multi-role-heterogeneous-podgroup/AGENTS.md) (`kueue-optimizer-chamber-st34`) — Scheduled Multi-Role `JobSet` (`st29`) vs. Pre-Admitted `t0` Multi-Role `PodGroup` (`st34`) Pair
 
 - **Controlled Variable Changed**: `st29` submits 2 multi-role JobSets (`coord` + `w`) as `NotAdmitted` at `t=0s`, whereas `st34` bootstraps them as pre-admitted `t0` `PodGroup`s and queues a 3rd multi-role arrival behind them.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st34-t0-multi-role-heterogeneous-podgroup --namespace kueue-optimizer-chamber-st34 --port 16434`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st34-t0-multi-role-heterogeneous-podgroup --namespace kueue-optimizer-chamber-st34 --port 16434`
 - **Cross-Examination Assertion**: Both scenarios preserve exact multi-PodSet resource totals (`16` TPUs + `20` CPUs across `5` pods per JobSet) without `WorkloadWebhook` errors.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `tpu ~93%–100%, cpu ~29%–31.25%` (`st29`) vs. `tpu ~75%–82% (100% w1, 50% w2)` (`st34`)
@@ -104,7 +104,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

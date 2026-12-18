@@ -1,6 +1,6 @@
 # Test Scenario Summary: `st64-tas-multi-node-failure-eviction-and-readmit`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/infra.json`](./infra.json), [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/infra.json`](./infra.json), [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/workflows.json`](./workflows.json), and [`testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../cmd/kueue-optimizer).
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
@@ -13,7 +13,7 @@
 > Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.125 --namespace kueue-optimizer-chamber-st64 --port 16464`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.125 --namespace kueue-optimizer-chamber-st64 --port 16464`
 >
 > Workload completion counts (`1/1`) did not depend on the chamber length in validation. Note on `Section 5.3`: slowing `st64` to `--speedup 0.125` stretches the `4s` gap between the `st-node-00` and `st-node-01` failures to `32s >> 10s` `Job` pod-failure back-off, so the first hot-swap completes before the second fault arrives and the longer run takes the `0`-eviction path (within the documented `0–1 evictions` range).
 <!-- chamber-length-warning:end -->
@@ -33,7 +33,7 @@
 | **Execution Duration Quantiles** | `min=13s`, `P50=13s`, `AVG=13s`, `P90=13s`, `P99=13s`, `max=13s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.03%** · `cpu`: **0.02%** · `memory`: **0.02%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup 0.022 --duration 5m` · **10m (`600s`)**: `--speedup 0.011 --duration 10m` *(bottleneck: `google.com/tpu`, $T_{100\%} = 6.5s$)* |
+| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 6.5s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -68,45 +68,45 @@ metadata:
   name: st-node-00
   uid: 16751fe1-f5c4-cfa8-517e-0eb6a9ba0d70
   labels:
-    type: kwok
+    cloud.google.com/gce-topology-block: st-block-00
+    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
+    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
+    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
+    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
+    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
     kubernetes.io/arch: amd64
+    kubernetes.io/hostname: st-node-00
     kubernetes.io/os: linux
     kubernetes.io/role: agent
-    node-role.kubernetes.io/agent: ""
     kueue-optimizer.gke.io/node-role: agent
-    kubernetes.io/hostname: st-node-00
-    cloud.google.com/gke-tpu-accelerator: tpu-v7x-st
-    cloud.google.com/gce-topology-block: st-block-00
-    cloud.google.com/gke-tpu-partition-4x4x4-id: b00-c00
-    cloud.google.com/gke-tpu-partition-2x4x4-id: b00-c00-p244-0
-    cloud.google.com/gke-tpu-partition-2x2x4-id: b00-c00-p224-0
-    cloud.google.com/gke-tpu-partition-2x2x2-id: b00-c00-p222-0
-    cloud.google.com/gke-tpu-partition-2x2x1-id: b00-c00-p221-00
+    node-role.kubernetes.io/agent: ""
+    type: kwok
   annotations:
-    kwok.x-k8s.io/node: fake
-    node.alpha.kubernetes.io/ttl: "0"
+    kueue-optimizer.gke.io/node-accel-count: "4"
+    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
     kueue-optimizer.gke.io/node-cpu: "16"
     kueue-optimizer.gke.io/node-memory: 64Gi
     kueue-optimizer.gke.io/node-pods: "110"
-    kueue-optimizer.gke.io/node-accel-resource: google.com/tpu
-    kueue-optimizer.gke.io/node-accel-count: "4"
+    kwok.x-k8s.io/node: fake
+    node.alpha.kubernetes.io/ttl: "0"
 spec: {}
 status:
-  capacity:
-    cpu: "16"
-    memory: 64Gi
-    pods: "110"
-    google.com/tpu: "4"
   allocatable:
     cpu: "16"
+    google.com/tpu: "4"
     memory: 64Gi
     pods: "110"
+  capacity:
+    cpu: "16"
     google.com/tpu: "4"
+    memory: 64Gi
+    pods: "110"
   conditions:
-  - type: Ready
-    status: "True"
-    reason: KubeletReady
-    message: "kwok kubelet is posting ready status"
+    - message: kwok kubelet is posting ready status
+      reason: KubeletReady
+      status: "True"
+      type: Ready
 ```
 
 ---
@@ -125,13 +125,13 @@ metadata:
   uid: 0cd5b908-2180-912b-496d-01327038d8c0
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `st-slice-topology` Hierarchy Levels
@@ -233,20 +233,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.12` core-h | `3.2s` | n/a ($T_{\text{test}}=0$) | 0.02% |
 | `memory` | 512 GiB | `0.46` GiB-h | `3.2s` | n/a ($T_{\text{test}}=0$) | 0.02% |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
 
-| Target Wall-Clock Window ($T_{\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\text{test}} / N_{100\%}$) | Execution & Drain Behavior |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`5m` (`300s`)** | `google.com/tpu` | **`--speedup 0.022`** | **`--duration 5m`** | `0.0s` | All arrivals submit within `0.0s` (≤ `300s`); `--duration 5m` captures `100%` of arrivals and `100.0%` full-cluster work in `5m`. |
-| **`10m` (`600s`)** | `google.com/tpu` | **`--speedup 0.011`** | **`--duration 10m`** | `0.0s` | All arrivals submit within `0.0s` (≤ `600s`); `--duration 10m` captures `100%` of arrivals and `100.0%` full-cluster work in `10m`. |
-
-```bash
-# Run at 100% offered google.com/tpu saturation in a 5-minute (300s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.022 --duration 5m
-
-# Run at 100% offered google.com/tpu saturation in a 10-minute (600s) wall-clock window:
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-node-failure-eviction-and-readmit --speedup 0.011 --duration 10m
-```
+*(Ideal `1.0x` full-cluster service time $T_{100\%} = 6.5s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -272,21 +261,7 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st64-tas-multi-nod
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=1 | min=13s, p50=13s (0.2m), avg=13.0s (0.2m), p90=13s (0.2m), p99=13s (0.2m), max=13s ===
-  < 1m   (0-60s)       |     1 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-standard (value=100) | count=1 | min=13s, p50=13s (0.2m), avg=13.0s (0.2m), p90=13s (0.2m), p99=13s (0.2m), max=13s ===

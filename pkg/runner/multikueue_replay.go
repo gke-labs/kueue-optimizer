@@ -1,0 +1,520 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package runner
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"math"
+	"time"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+)
+
+// MultiKueueReplayOptions configures RunMultiKueueScenarioReplay.
+type MultiKueueReplayOptions struct {
+	MaxRunSeconds             *float64
+	StatusIntervalSec         float64
+	WaitForCompletion         bool
+	FiniteInitialWorkloadKeys map[string]map[[2]string]bool
+	CachedSnapshots           map[string]*k8sclient.ClusterSnapshot
+	OfflineWorkers            map[string]bool
+	T0State                   *FederationT0State
+	WorkerOutageEpochs        map[string]float64
+	WorkerOutageIntervals     map[string][]metrics.OutageInterval
+	UnreachableWorkers        map[string]bool
+	Speedup                   float64
+	EnableWatchCache          bool
+	Out                       io.Writer
+	ErrOut                    io.Writer
+}
+
+func (s *multiKueueReplaySession) hasWallCap() bool {
+	return s.maxRunSeconds != nil && *s.maxRunSeconds > 0
+}
+
+func (s *multiKueueReplaySession) hasPendingCreates() bool {
+	for _, h := range s.createHeaps {
+		if h.Len() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *multiKueueReplaySession) hasActiveServingDeployments() bool {
+	if !s.hasServingDeployments {
+		return false
+	}
+	for key, b := range s.bundles {
+		prog := s.progress[key]
+		for _, idep := range replayedInitialDeployments(key, b) {
+			if idep.DesiredReplicas > 0 {
+				if _, ok := s.submittedNonCancelled[key][[2]string{idep.Namespace, idep.AppliedName}]; ok {
+					return true
+				}
+			}
+		}
+		for _, owner := range prog.SubmittedDeployments {
+			if !prog.Cancelled[owner] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type mkIncKey struct {
+	cluster string
+	owner   OwnerKey
+}
+
+func (s *multiKueueReplaySession) overdueCreateTSByKey(wallElapsed float64) map[mkIncKey]float64 {
+	out := make(map[mkIncKey]float64)
+	for key, h := range s.createHeaps {
+		addOverdueCreates(out, h.Items(), wallElapsed+1e-9, s.cancelledUnsubmitted[key], func(ok OwnerKey) mkIncKey {
+			return mkIncKey{cluster: key, owner: ok}
+		})
+	}
+	return out
+}
+
+func deleteHeldBehindMKCreate(key string, delEv ScheduledWorkflowDeletion, overdue map[mkIncKey]float64) bool {
+	if isInitialWorkloadDeletion(delEv) {
+		return false
+	}
+	fullK := mkIncKey{
+		cluster: key,
+		owner:   OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex},
+	}
+	return isEventHeldBehindCreate(fullK, delEv.TargetWallOffsetSec, true, overdue)
+}
+
+// RunMultiKueueScenarioReplay executes synchronized MultiKueue arrivals, failures, and completion polling.
+func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiKueueFederation, mkBundle *MultiKueueScenarioBundle, opts MultiKueueReplayOptions) (ReplayResult, map[string][]k8sclient.NodeCapacityPoint, error) {
+	opts.Out, opts.ErrOut = schema.NewSyncWriterPair(opts.Out, opts.ErrOut)
+	s, err := newMultiKueueReplaySession(federation, mkBundle, opts)
+	if err != nil {
+		return ReplayResult{}, nil, err
+	}
+	if opts.EnableWatchCache {
+		for _, mgr := range federation.AllManagers() {
+			if mgr == nil || mgr.WatchCache() != nil {
+				continue
+			}
+			cc := mgr.ChamberClient()
+			if cc == nil || cc.Clientset() == nil || cc.Dynamic() == nil {
+				continue
+			}
+			wc, wcErr := k8sclient.NewClusterWatchCache(cc, true)
+			if wcErr != nil {
+				continue
+			}
+			if wc.Start(ctx, 5*time.Second) == nil {
+				mgr.SetWatchCache(wc)
+			} else {
+				wc.Stop()
+			}
+		}
+		defer func() {
+			// Clear and stop every attached watch cache (including caches re-attached after worker outage recovery).
+			for _, mgr := range federation.AllManagers() {
+				if mgr != nil {
+					mgr.SetWatchCache(nil)
+				}
+			}
+		}()
+	}
+
+	s.outageCtx, s.outageCancel = context.WithCancel(ctx)
+	outagesJoined := false
+	joinOutages := func() {
+		if outagesJoined {
+			return
+		}
+		outagesJoined = true
+		s.stateMu.Lock()
+		s.loopExited = true
+		s.stateMu.Unlock()
+		s.outageCancel()
+		s.outageWG.Wait()
+	}
+	defer joinOutages()
+
+	finalizeOutageReport := func() *MultiKueueOutageReport {
+		// Cancel and join all background outage goroutines BEFORE building immutable snapshots
+		// so callers can read OutageReport and mirrored maps with zero race risk.
+		joinOutages()
+		report := s.health.Report()
+		if opts.OfflineWorkers != nil {
+			clear(opts.OfflineWorkers)
+			maps.Copy(opts.OfflineWorkers, report.OfflineWorkers)
+		}
+		if opts.UnreachableWorkers != nil {
+			clear(opts.UnreachableWorkers)
+			maps.Copy(opts.UnreachableWorkers, report.UnreachableWorkers)
+		}
+		if opts.WorkerOutageEpochs != nil {
+			clear(opts.WorkerOutageEpochs)
+			maps.Copy(opts.WorkerOutageEpochs, report.WorkerOutageEpochs)
+		}
+		if opts.WorkerOutageIntervals != nil {
+			clear(opts.WorkerOutageIntervals)
+			maps.Copy(opts.WorkerOutageIntervals, report.WorkerOutageIntervals)
+		}
+		if opts.CachedSnapshots != nil {
+			clear(opts.CachedSnapshots)
+			maps.Copy(opts.CachedSnapshots, report.CachedSnapshots)
+		}
+		return report
+	}
+	failResult := func(err error) (ReplayResult, map[string][]k8sclient.NodeCapacityPoint, error) {
+		return ReplayResult{
+			StartEpoch:     s.startEpoch,
+			EndEpoch:       float64(time.Now().UnixNano()) / 1e9,
+			SubmittedCount: s.submittedCount,
+			TotalPods:      s.totalPodsSubmitted,
+			OutageReport:   finalizeOutageReport(),
+		}, nil, err
+	}
+
+	sigGuard := newReplaySignalGuard(ctx, func(sigNum int, _ bool) {
+		s.stateMu.Lock()
+		s.stopRequested = true
+		if sigNum > 0 && s.receivedSig == 0 {
+			s.receivedSig = sigNum
+		}
+		s.stateMu.Unlock()
+	}, replayInterruptSignals...)
+	defer sigGuard.Stop()
+
+	checkSig := func() bool {
+		s.stateMu.Lock()
+		stopped := s.stopRequested
+		s.stateMu.Unlock()
+		return stopped || sigGuard.Poll()
+	}
+
+	isGracefulInterrupt := func(err error) bool {
+		if err == nil {
+			return false
+		}
+		if checkSig() || (ctx != nil && ctx.Err() != nil) {
+			s.stateMu.Lock()
+			s.stopRequested = true
+			s.stateMu.Unlock()
+			return true
+		}
+		return false
+	}
+
+	s.startEpoch = float64(time.Now().UnixNano()) / 1e9
+	s.t0Start = time.Now()
+	for key := range s.bundles {
+		s.recordNodeCapacitySnapshot(key, s.startEpoch)
+	}
+	nextPollAt := s.t0Start
+	nextStatusAt := s.t0Start
+
+	for !checkSig() {
+		if oErr := s.popOutageError(); oErr != nil {
+			if isGracefulInterrupt(oErr) {
+				break
+			}
+			return failResult(oErr)
+		}
+		wallElapsed := time.Since(s.t0Start).Seconds()
+		if s.hasWallCap() && wallElapsed >= *s.maxRunSeconds {
+			if err := s.observeProgress(ctx); err != nil {
+				if isGracefulInterrupt(err) {
+					break
+				}
+				return failResult(err)
+			}
+			s.printStatus(ctx, "run duration reached")
+			s.stopReason = StopReasonDurationReached
+			break
+		}
+
+		if s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
+			var deferredInfra []mkHeapEntry[ScheduledInfraEvent]
+			ranAny := false
+			interrupted := false
+			for !checkSig() && s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
+				ent := s.infraHeap.PopItem()
+				resched, err := s.executeInfraEvent(ctx, ent.ClusterKey, ent.Event, wallElapsed)
+				if err != nil {
+					if isGracefulInterrupt(err) {
+						interrupted = true
+						break
+					}
+					return failResult(err)
+				}
+				if resched != nil {
+					deferredInfra = append(deferredInfra, mkHeapEntry[ScheduledInfraEvent]{TargetWallOffsetSec: resched.TargetWallOffsetSec, ClusterKey: ent.ClusterKey, Seq: ent.Seq, Event: *resched})
+				} else {
+					ranAny = true
+				}
+			}
+			for _, d := range deferredInfra {
+				s.infraHeap.PushItem(d)
+			}
+			if interrupted {
+				break
+			}
+			if ranAny {
+				continue
+			}
+		}
+
+		drainedDef, err := s.drainDeferredOfflineDeletes(ctx, wallElapsed, "", nil)
+		if err != nil {
+			if isGracefulInterrupt(err) {
+				break
+			}
+			return failResult(err)
+		}
+		if drainedDef {
+			continue
+		}
+
+		if s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
+			var overdue map[mkIncKey]float64
+			if s.hasPendingCreates() {
+				overdue = s.overdueCreateTSByKey(wallElapsed)
+			}
+			var heldDels []mkHeapEntry[ScheduledWorkflowDeletion]
+			ranDel := false
+			interrupted := false
+			for !checkSig() && s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
+				ent := s.deleteHeap.PopItem()
+				if deleteHeldBehindMKCreate(ent.ClusterKey, ent.Event, overdue) {
+					heldDels = append(heldDels, ent)
+					continue
+				}
+				if err := s.executeDelete(ctx, ent.ClusterKey, ent.Event, wallElapsed, nil); err != nil {
+					if isGracefulInterrupt(err) {
+						interrupted = true
+						break
+					}
+					return failResult(err)
+				}
+				ranDel = true
+				break
+			}
+			for _, hd := range heldDels {
+				s.deleteHeap.PushItem(hd)
+			}
+			if interrupted {
+				break
+			}
+			if ranDel {
+				continue
+			}
+		}
+
+		earliestDelByCluster := make(map[string]float64)
+		for _, de := range s.deleteHeap.Items() {
+			if de.TargetWallOffsetSec <= wallElapsed+1e-9 {
+				if prev, ok := earliestDelByCluster[de.ClusterKey]; !ok || de.TargetWallOffsetSec < prev {
+					earliestDelByCluster[de.ClusterKey] = de.TargetWallOffsetSec
+				}
+			}
+		}
+
+		ranCreate := false
+		interruptedCreate := false
+		for _, key := range sortedMapKeys(s.createHeaps) {
+			h := s.createHeaps[key]
+			if h.Len() == 0 || wallElapsed < s.fifoGateByCluster[key] {
+				continue
+			}
+			delCutoff, hasDelCutoff := earliestDelByCluster[key]
+			cancelled := s.cancelledUnsubmitted[key]
+			var batch []ScheduledWorkflow
+			for h.Len() > 0 {
+				top := h.Peek().TargetWallOffsetSec
+				if hasDelCutoff {
+					if top >= delCutoff-1e-9 {
+						break
+					}
+				} else if top > wallElapsed+1e-9 {
+					break
+				}
+				item := h.PopItem()
+				if cancelled[OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}] {
+					continue
+				}
+				batch = append(batch, item)
+			}
+			if len(batch) > 0 {
+				if checkSig() {
+					break
+				}
+				if err := s.createBatch(ctx, key, batch, wallElapsed); err != nil {
+					if isGracefulInterrupt(err) {
+						interruptedCreate = true
+						break
+					}
+					return failResult(err)
+				}
+				ranCreate = true
+			}
+		}
+		if interruptedCreate {
+			break
+		}
+		if ranCreate {
+			continue
+		}
+
+		now := time.Now()
+		hasOnlineDefDel := s.hasOnlineDeferredDeletes()
+		allSubmitted := !s.hasPendingCreates() && s.deleteHeap.Len() == 0 && !hasOnlineDefDel
+		hasSubmittedAny := false
+		for _, prog := range s.progress {
+			if len(prog.Submitted) > 0 {
+				hasSubmittedAny = true
+				break
+			}
+		}
+		hasActiveWork := allSubmitted || s.anyFinite || hasOnlineDefDel || hasSubmittedAny
+		dueStatus := !now.Before(nextStatusAt)
+		duePoll := hasActiveWork && !now.Before(nextPollAt)
+		if dueStatus || duePoll {
+			if err := s.observeProgress(ctx); err != nil {
+				if isGracefulInterrupt(err) {
+					break
+				}
+				return failResult(err)
+			}
+			if dueStatus {
+				s.printStatus(ctx, "")
+				nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(s.statusIntervalSec*float64(time.Second)))
+			}
+			nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
+
+			if allSubmitted && !s.hasInFlightOutages() && !s.hasOnlineDeferredDeletes() &&
+				(!s.waitForCompletion || (s.infraHeap.Len() == 0 && s.allWorkloadsFinished())) {
+				if !s.waitForCompletion {
+					if !dueStatus {
+						s.printStatus(ctx, "")
+					}
+					if s.out != nil {
+						fmt.Fprintln(s.out, "==> All MultiKueue scenario workflows submitted (--no-wait-for-completion).")
+					}
+					break
+				}
+				hasActiveSrv := s.hasActiveServingDeployments()
+				if hasActiveSrv && !s.hasWallCap() {
+					if now.Sub(s.t0Start).Seconds() >= s.defaultServingSettleWallSec {
+						if !dueStatus {
+							s.printStatus(ctx, "")
+						}
+						if s.out != nil {
+							fmt.Fprintf(s.out, "==> All MultiKueue scheduled events replayed and serving Deployments settled (%.1fs window reached).\n", s.defaultServingSettleWallSec)
+						}
+						break
+					}
+				} else if !hasActiveSrv {
+					if !dueStatus {
+						s.printStatus(ctx, "")
+					}
+					if s.out != nil {
+						finiteT0 := 0
+						for _, prog := range s.progress {
+							finiteT0 += len(prog.FiniteInit)
+						}
+						fmt.Fprintf(s.out, "==> All MultiKueue federation workloads completed (%d submitted, %d finite t0).\n", s.submittedCount, finiteT0)
+					}
+					break
+				}
+			}
+		}
+		if s.hasOnlineDeferredDeletes() {
+			continue
+		}
+
+		now = time.Now()
+		wallElapsed = now.Sub(s.t0Start).Seconds()
+		wake := nextStatusAt.Sub(now).Seconds()
+		if hasActiveWork {
+			wake = math.Min(wake, nextPollAt.Sub(now).Seconds())
+		}
+		for key, h := range s.createHeaps {
+			if h.Len() > 0 {
+				wake = math.Min(wake, math.Max(h.Peek().TargetWallOffsetSec, s.fifoGateByCluster[key])-wallElapsed)
+			}
+		}
+		if s.infraHeap.Len() > 0 {
+			wake = math.Min(wake, s.infraHeap.Peek().TargetWallOffsetSec-wallElapsed)
+		}
+		if s.deleteHeap.Len() > 0 {
+			var overdue map[mkIncKey]float64
+			if s.hasPendingCreates() {
+				overdue = s.overdueCreateTSByKey(wallElapsed)
+			}
+			for _, de := range s.deleteHeap.Items() {
+				if !deleteHeldBehindMKCreate(de.ClusterKey, de.Event, overdue) {
+					wake = math.Min(wake, de.TargetWallOffsetSec-wallElapsed)
+				}
+			}
+		}
+		if s.hasWallCap() {
+			wake = math.Min(wake, *s.maxRunSeconds-wallElapsed)
+		} else if s.waitForCompletion && s.hasActiveServingDeployments() {
+			if rem := s.defaultServingSettleWallSec - wallElapsed; rem > 0 {
+				wake = math.Min(wake, rem)
+			}
+		}
+		sleepDur := time.Duration(math.Min(math.Max(0.01, wake), 1.0) * float64(time.Second))
+		sigGuard.Sleep(sleepDur)
+	}
+
+	report := finalizeOutageReport()
+
+	timelinesCopy := make(map[string][]k8sclient.NodeCapacityPoint, len(s.nodeTimelines))
+	for k, tl := range s.nodeTimelines {
+		timelinesCopy[k] = append([]k8sclient.NodeCapacityPoint(nil), tl...)
+	}
+
+	if s.skippedCount > 0 && s.out != nil {
+		fmt.Fprintf(s.out, "  ! %d workflow(s) were not created because their worker cluster was down.\n", s.skippedCount)
+	}
+	stopReason := s.stopReason
+	sigNum := 0
+	s.stateMu.Lock()
+	stopped := s.stopRequested
+	recSig := s.receivedSig
+	s.stateMu.Unlock()
+	if stopped {
+		stopReason = StopReasonInterrupted
+		sigNum = recSig
+	}
+	return ReplayResult{
+		StartEpoch:     s.startEpoch,
+		EndEpoch:       float64(time.Now().UnixNano()) / 1e9,
+		SubmittedCount: s.submittedCount,
+		TotalPods:      s.totalPodsSubmitted,
+		StopReason:     stopReason,
+		SignalNum:      sigNum,
+		OutageReport:   report,
+	}, timelinesCopy, nil
+}

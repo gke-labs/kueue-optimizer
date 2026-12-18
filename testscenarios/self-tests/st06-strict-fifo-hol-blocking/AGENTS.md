@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st06-strict-fifo-hol-blocking`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST06 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st06' (API port 16406, Prom port 19053):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st06-strict-fifo-hol-blocking --namespace kueue-optimizer-chamber-st06 --port 16406 > /tmp/st06.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st06-strict-fifo-hol-blocking --namespace kueue-optimizer-chamber-st06 --port 16406 > /tmp/st06.log 2>&1 &
 PID_ST06=$!
 
 # Simultaneously launch paired ST07 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st07' (API port 16407, Prom port 19054):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407 > /tmp/st07.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407 > /tmp/st07.log 2>&1 &
 PID_ST07=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST06 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st06' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st06-strict-fifo-hol-blocking --namespace kueue-optimizer-chamber-st06 --port 16406 | tee /tmp/st06.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st06-strict-fifo-hol-blocking --namespace kueue-optimizer-chamber-st06 --port 16406 | tee /tmp/st06.log
 
 # 2. Run paired ST07 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st07':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407 | tee /tmp/st07.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407 | tee /tmp/st07.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st06-strict-fifo-hol-blocking --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st06-strict-fifo-hol-blocking --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st06`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st06`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st06-strict-fifo-hol-blocking` (`kueue-optimizer-chamber-st06`) ↔ [`st07-best-effort-fifo-backfill`](../st07-best-effort-fifo-backfill/AGENTS.md) (`kueue-optimizer-chamber-st07`) — Exact A/B Twin (`StrictFIFO` vs. `BestEffortFIFO`)
 
 - **Controlled Variable Changed**: ONLY `ClusterQueue.spec.queueingStrategy` changes (`StrictFIFO` in `st06` vs. `BestEffortFIFO` in `st07`); nodes, job sizes, durations, and arrival times are 100% identical.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st07-best-effort-fifo-backfill --namespace kueue-optimizer-chamber-st07 --port 16407`
 - **Cross-Examination Assertion**: `st06` MUST show severe head-of-line blocking behind `js-blocker-7n`: total wall duration `~60s` (vs. `~45s` in `st07`), `Sec 5.4 EFFECTIVE SAT ≈ 49%–58%` (vs. `~66%–75%` in `st07`), and `Sec 5.2 AVG Wait Time ≈ 34s–37s` (vs. `< 6s` in `st07`; `P50` reads `33s–48s` vs. `< 2.0s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~49%–58% (HoL blocked)` (`st06`) vs. `~66%–75% (+16pp over st06)` (`st07`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

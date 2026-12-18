@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk03-greenfield-4w-dual-pool-isolation
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk03-greenfield-4w-dual-pool-isolation
 ```
 
 ## Cluster Summaries

@@ -15,7 +15,7 @@ Zero evictions occur on either management or workers; `p-high` waits `~12s` unti
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk16-mgr-preempt-2w-disabled-control
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk16-mgr-preempt-2w-disabled-control
 ```
 
 ## Cluster Summaries

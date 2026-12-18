@@ -58,7 +58,7 @@ spec:
       automountServiceAccountToken: false
       containers:
       - name: manager
-        image: us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main
+        image: us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main@sha256:92fdd953b31d7b4333f3668d5e36fab825f82013d0ce360fb14995b77c7d3744
         imagePullPolicy: IfNotPresent
         command:
         - /manager
@@ -131,7 +131,7 @@ spec:
       - name: tls-certs
         secret:
           secretName: kwok-pki
-          defaultMode: 0444
+          defaultMode: 0440
           items:
           - key: ca.crt
             path: ca.crt

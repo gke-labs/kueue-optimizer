@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st18-cohort-reclaim-on-lender-arrival`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST18 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st18' (API port 16418, Prom port 19065):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 > /tmp/st18.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 > /tmp/st18.log 2>&1 &
 PID_ST18=$!
 
 # Simultaneously launch paired ST19 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st19' (API port 16419, Prom port 19066):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419 > /tmp/st19.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419 > /tmp/st19.log 2>&1 &
 PID_ST19=$!
 
 # Simultaneously launch paired ST41 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st41' (API port 16441, Prom port 19088):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 > /tmp/st41.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 > /tmp/st41.log 2>&1 &
 PID_ST41=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST18 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st18' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 | tee /tmp/st18.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 | tee /tmp/st18.log
 
 # 2. Run paired ST19 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st19':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419 | tee /tmp/st19.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419 | tee /tmp/st19.log
 
 # 3. Run paired ST41 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st41':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 | tee /tmp/st41.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441 | tee /tmp/st41.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st18`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st18`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st18-cohort-reclaim-on-lender-arrival` (`kueue-optimizer-chamber-st18`) ↔ [`st19-cohort-reclaim-disabled-lender-waits`](../st19-cohort-reclaim-disabled-lender-waits/AGENTS.md) (`kueue-optimizer-chamber-st19`) — Exact A/B Twin (`reclaimWithinCohort: Any` vs. `reclaimWithinCohort: Never`)
 
 - **Controlled Variable Changed**: ONLY `reclaimWithinCohort` changes (`Any` in `st18` vs. `Never` in `st19`); all 8 borrower jobs (`t=0s`) and 4 lender jobs (`t=9s`) are 100% identical.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --namespace kueue-optimizer-chamber-st19 --port 16419`
 - **Cross-Examination Assertion**: `Sec 5.3 Evictions` flips from `4` (`st18`, evicting only the 4 borrowed slots while protecting `cq-borrower`'s own 4 nominal slots) to `0` (`st19`), and `cq-lender` wait time jumps from `< 2.0s` (`st18`) to `~21s` (`st19`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`) vs. `~77%–82% across 50s makespan` (`st19`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st18-cohort-reclaim-on-lender-arrival` (`kueue-optimizer-chamber-st18`) ↔ [`st41-t0-cohort-borrowing-reclaim-any`](../st41-t0-cohort-borrowing-reclaim-any/AGENTS.md) (`kueue-optimizer-chamber-st41`) — Scheduled Borrower Reclaim (`st18`) vs. Bootstrapped `t0` Borrower Reclaim (`st41`) Pair
 
 - **Controlled Variable Changed**: `st18` admits borrower jobs at `t=0s`, whereas `st41` bootstraps all 8 borrower jobs as pre-admitted `t0` `PodGroup`s (`200%` quota at startup).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st41-t0-cohort-borrowing-reclaim-any --no-skip-initial-offset --namespace kueue-optimizer-chamber-st41 --port 16441`
 - **Cross-Examination Assertion**: Both scenarios evict **exact 4** borrower jobs when `cq-lender` arrives, admit `cq-lender` in `< 2.5s`, and complete all 12 workloads.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`) vs. `cq-borrower P90/P99=200%, Cohort ~78%–83% (83.3% ceiling)` (`st41`)
@@ -124,7 +124,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

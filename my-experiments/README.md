@@ -20,8 +20,8 @@ Every experiment folder (`my-experiments/<YYYYMMDD>-<short-kebab-slug>/`) contai
 | **`README.md`** | Top-level experiment overview & navigation hub linking directly to `EXECUTIVE_SUMMARY.md`, `ENGINEER_SUMMARY.md`, `DETAILED_REPORT.md`, `SETUP.md`, and patch files. |
 | **`SETUP.md`** | Copy-paste step-by-step setup & reproduction runbook: exact pinned commit SHAs & toolchain versions, patch verification & unit test commands, per-chamber in-memory `kwok-registry` build/push commands, isolated `kueue-optimizer` chamber A/B commands, and post-run cleanup checks. |
 | **`kueue.patch`** | Single self-contained unified git patch against the exact pinned upstream `kubernetes-sigs/kueue` base commit SHA. Place at the experiment root for single-variant experiments, or at `artifacts/option-<N>-<slug>/kueue.patch` when recommending multiple options. |
-| **`kueue-optimizer.patch`** | Optional single unified git patch (`git apply --allow-empty my-experiments/<YYYYMMDD>-<slug>/kueue-optimizer.patch`) when any experiment-specific `deploy/` script, test, or manifest was modified — keeping `deploy/` 100% clean. |
-| **`config/`** | `versions.env` (exact commit SHAs, container images/digests, Go version, and `testrunner.py` flags) + complete zero-ellipsis YAML manifests (`ClusterQueue`, `Cohort`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, and controller configuration). |
+| **`kueue-optimizer.patch`** | Optional single unified git patch (`git apply --allow-empty my-experiments/<YYYYMMDD>-<slug>/kueue-optimizer.patch`) when any experiment-specific `cmd/`, `pkg/`, `internal/`, or `deploy/` file was modified — keeping the main repository 100% clean. |
+| **`config/`** | `versions.env` (exact commit SHAs, container images/digests, Go version, and `kueue-optimizer testrunner` flags) + complete zero-ellipsis YAML manifests (`ClusterQueue`, `Cohort`, `ResourceFlavor`, `Topology`, `WorkloadPriorityClass`, and controller configuration). |
 | **`artifacts/`** | Self-contained deployable bundle (`artifacts/README.md` + per-option subdirectories `option-<N>-<slug>/` containing numbered, zero-ellipsis `kubectl apply`-ready YAML manifests, option-specific `kueue.patch` when needed, and field-by-field `config-diff-vs-default.md` summaries) whenever an experiment or report recommends concrete configuration options or manifest changes. |
 
 To stage a new experiment, copy the canonical template skeleton using the UTC start date (`YYYYMMDD`):
@@ -61,14 +61,16 @@ git -C "${WT_ROOT}/kueue-patched" apply --check --allow-empty "${PATCH_FILE}"
 git -C "${WT_ROOT}/kueue-patched" apply --allow-empty "${PATCH_FILE}"
 go -C "${WT_ROOT}/kueue-patched" test ./pkg/scheduler/... ./pkg/cache/... ./pkg/metrics/...
 
-# 3. Launch Control (Arm A) and Treatment (Arm B) in separate isolated kueue-optimizer chambers
+# 3. Build the unified CLI and launch Control (Arm A) and Treatment (Arm B) in separate isolated kueue-optimizer chambers
 #    (for pure-config runs, you may instead pass a digest-pinned --kueue-image "${UPSTREAM_KUEUE_IMAGE}" on both arms)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+make build-cli
+
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --namespace kueue-optimizer-chamber-exp-arm-a --port 16451 \
   --kueue-build-dir "${WT_ROOT}/kueue-base" \
   --speedup "${SPEEDUP}" --duration "${DURATION}" --scrape-interval "${SCRAPE_INTERVAL}"
 
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --namespace kueue-optimizer-chamber-exp-arm-b --port 16452 \
   --kueue-build-dir "${WT_ROOT}/kueue-patched" \
   --speedup "${SPEEDUP}" --duration "${DURATION}" --scrape-interval "${SCRAPE_INTERVAL}"

@@ -8,7 +8,7 @@
 - **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
 - **Recommended Command:**
   ```bash
-  python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures --speedup 2 --no-skip-initial-offset --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names --namespace-prefix mk30 --base-port 16740
+  ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures --speedup 2 --no-skip-initial-offset --scrape-output-dir /tmp/mk30-scrape --scrape-hash-names --namespace-prefix mk30 --base-port 16740
   ```
 
 ## Expected Metrics & Invariants

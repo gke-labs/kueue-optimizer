@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st08-single-priority-deep-backlog-waves`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -22,7 +22,7 @@
 > Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -50,11 +50,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST08 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st08' (API port 16408, Prom port 19055):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --namespace kueue-optimizer-chamber-st08 --port 16408 > /tmp/st08.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --namespace kueue-optimizer-chamber-st08 --port 16408 > /tmp/st08.log 2>&1 &
 PID_ST08=$!
 
 # Simultaneously launch paired ST09 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st09' (API port 16409, Prom port 19056):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering --namespace kueue-optimizer-chamber-st09 --port 16409 > /tmp/st09.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering --namespace kueue-optimizer-chamber-st09 --port 16409 > /tmp/st09.log 2>&1 &
 PID_ST09=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -67,25 +67,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST08 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st08' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --namespace kueue-optimizer-chamber-st08 --port 16408 | tee /tmp/st08.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --namespace kueue-optimizer-chamber-st08 --port 16408 | tee /tmp/st08.log
 
 # 2. Run paired ST09 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st09':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering --namespace kueue-optimizer-chamber-st09 --port 16409 | tee /tmp/st09.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering --namespace kueue-optimizer-chamber-st09 --port 16409 | tee /tmp/st09.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st08-single-priority-deep-backlog-waves --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st08`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st08`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st08-single-priority-deep-backlog-waves` (`kueue-optimizer-chamber-st08`) ↔ [`st09-multi-priority-non-preemptive-ordering`](../st09-multi-priority-non-preemptive-ordering/AGENTS.md) (`kueue-optimizer-chamber-st09`) — Single-Priority FIFO Waves (`st08`) vs. Multi-Priority Reordered Waves (`st09`) Pair
 
 - **Controlled Variable Changed**: All 16 jobs share `p-standard (100)` in `st08`, whereas queued waves in `st09` carry ascending priorities `p-low (50)`, `p-high (500)`, `p-critical (1000)` in reverse arrival order.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering --namespace kueue-optimizer-chamber-st09 --port 16409`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st09-multi-priority-non-preemptive-ordering --namespace kueue-optimizer-chamber-st09 --port 16409`
 - **Cross-Examination Assertion**: Both scenarios maintain `Sec 5.4 ≈ 91%–99%` and `Sec 5.3 Evictions == 0`, while `Sec 5.2` displays a single row (`AVG ~18s`, `P90 ~36s`) in `st08` vs. 3 priority rows ordered `Wait(p-critical) < Wait(p-high)` in `st09`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `92%–100%` (`st08`) vs. `93%–100%` (`st09`)
@@ -124,7 +124,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

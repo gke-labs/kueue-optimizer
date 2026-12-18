@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st96-full-anonymization-cohort-reclaim`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST96 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st96' (API port 16496, Prom port 19143):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --namespace kueue-optimizer-chamber-st96 --port 16496 > /tmp/st96.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --namespace kueue-optimizer-chamber-st96 --port 16496 > /tmp/st96.log 2>&1 &
 PID_ST96=$!
 
 # Simultaneously launch paired ST18 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st18' (API port 16418, Prom port 19065):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 > /tmp/st18.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 > /tmp/st18.log 2>&1 &
 PID_ST18=$!
 
 # Simultaneously launch paired ST92 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st92' (API port 16492, Prom port 19139):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 > /tmp/st92.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 > /tmp/st92.log 2>&1 &
 PID_ST92=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST96 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st96' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --namespace kueue-optimizer-chamber-st96 --port 16496 | tee /tmp/st96.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --namespace kueue-optimizer-chamber-st96 --port 16496 | tee /tmp/st96.log
 
 # 2. Run paired ST18 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st18':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 | tee /tmp/st18.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 | tee /tmp/st18.log
 
 # 3. Run paired ST92 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st92':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 | tee /tmp/st92.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 | tee /tmp/st92.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st96-full-anonymization-cohort-reclaim --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st96`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st96`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st96-full-anonymization-cohort-reclaim` (`kueue-optimizer-chamber-st96`) ↔ [`st18-cohort-reclaim-on-lender-arrival`](../st18-cohort-reclaim-on-lender-arrival/AGENTS.md) (`kueue-optimizer-chamber-st18`) — Full-Anonymization Multi-NS `Cohort` Reclaim (`st96`) vs. Single-NS `Cohort` Reclaim Baseline (`st18`)
 
 - **Controlled Variable Changed**: Adds multi-namespace org labels, custom `ReplicatedJob` names, explicit `Configuration`, and named `Cohort`/`ResourceFlavor`/`ClusterQueue`/`LocalQueue` identifiers targeting `--scrape-full-anonymization` (`st96`) vs. core `Cohort` reclaim baseline (`st18`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
 - **Cross-Examination Assertion**: Both `st96` (Original Chamber A and anonymized Chamber B) and `st18` trigger exact `4` Cohort reclaims (`reclaimWithinCohort: Any`) with `< 2.5s` high-priority wait and `0` failed pods.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort AVG ~70%–85% (cq-research 200% peak, cq-ads 100%)` (`st96`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st96-full-anonymization-cohort-reclaim` (`kueue-optimizer-chamber-st96`) ↔ [`st92-hash-names-jobset-batch-plaintext-control`](../st92-hash-names-jobset-batch-plaintext-control/AGENTS.md) (`kueue-optimizer-chamber-st92`) — Full Queue/Infra Anonymization Capture Target (`st96`, `--full-anonymization`) vs. Workload-Only Hashing Capture Target (`st92`, `--hash-names`)
 
 - **Controlled Variable Changed**: `--scrape-full-anonymization` additionally anonymizes `Cohort`, `ResourceFlavor`, `ClusterQueue`, `LocalQueue`, and non-system `Namespace`s (`st96`) vs. `--scrape-hash-names` leaving infrastructure/queue names plaintext (`st92`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492`
 - **Cross-Examination Assertion**: Scraping `st96` with `--scrape-full-anonymization --scrape-dictionary-file` strips every org/queue/flavor/cohort/namespace token and replays identically in Chamber B, with a mode `0600` dictionary mapping them back.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `Cohort AVG ~70%–85% (cq-research 200% peak, cq-ads 100%)` (`st96`) vs. `~95%–100% (16/16 TPUs)` (`st92`)
@@ -130,7 +130,7 @@ Run Chamber A with `--scrape-full-anonymization` and `--scrape-dictionary-file`,
 ```bash
 # 1. Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:
 rm -rf /tmp/st96-anon /tmp/st96-dict.txt
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st96-full-anonymization-cohort-reclaim \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st96-full-anonymization-cohort-reclaim \
   --namespace kueue-optimizer-chamber-st96 \
   --port 16496 \
   --scrape-output-dir /tmp/st96-anon \
@@ -138,37 +138,15 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st96-full-anonymiz
   --scrape-dictionary-file /tmp/st96-dict.txt | tee /tmp/st96-orig.log
 
 # 2. Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:
-python3 - <<'PY'
-from pathlib import Path
-dict_path = Path("/tmp/st96-dict.txt")
-mode = oct(dict_path.stat().st_mode & 0o777)
-assert mode == "0o600", f"Expected 0600 permissions on {dict_path}, got {mode}"
-tokens = [
-    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu", "cq-ads-serving",
-    "org-ml-research", "org-ads-ranking", "lq-research-main", "lq-ads-prod",
-    "res-pretrain", "ads-eval", "rj-pretrain-worker", "rj-ads-eval",
-    "kwok-node-",
-    "alice", "research", "ai-research", "llm-pretrain-secret", "cc-4201",
-    "bob", "ads-ranking", "monetization", "ctr-ranker-secret", "cc-7100",
-]
-anon_text = "\n".join(
-    (Path("/tmp/st96-anon") / f).read_text(encoding="utf-8")
-    for f in ("infra.json", "workflows.json", "execution-time.json")
-)
-leaks = [t for t in tokens if t in anon_text]
-assert not leaks, f"Plaintext leak(s) found: {leaks}"
-dict_lines = dict_path.read_text(encoding="utf-8").splitlines()
-mapped = {line.split(" ", 1)[1] for line in dict_lines if " " in line}
-assert {
-    "cohort-enterprise-ai", "rf-v7x-shared", "cq-research-gpu",
-    "org-ml-research", "lq-research-main", "kwok-node-0",
-} <= mapped
-print(f"OK: mode {mode}; 0 leaks across anonymized trace; dictionary has {len(dict_lines)} mappings.")
-PY
+./bin/kueue-optimizer verify e2e-st96 \
+  --log /tmp/st96-orig.log \
+  --scrape-dir /tmp/st96-anon \
+  --dict-file /tmp/st96-dict.txt \
+  --check-namespaces=false
 
 # 3. Validate and replay the anonymized scrape in a separate fresh Chamber B:
-python3 deploy/scripts/testrunner.py /tmp/st96-anon --dry-run
-python3 deploy/scripts/testrunner.py /tmp/st96-anon \
+./bin/kueue-optimizer testrunner /tmp/st96-anon --dry-run
+./bin/kueue-optimizer testrunner /tmp/st96-anon \
   --namespace kueue-optimizer-chamber-st96-anon \
   --port 16596 | tee /tmp/st96-anon.log
 
@@ -180,7 +158,7 @@ kubectl get ns -l kueue-optimizer.gke.io/chamber=true
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st10-tas-subslice-and-cube-packing`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST10 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st10' (API port 16410, Prom port 19057):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st10-tas-subslice-and-cube-packing --namespace kueue-optimizer-chamber-st10 --port 16410 > /tmp/st10.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st10-tas-subslice-and-cube-packing --namespace kueue-optimizer-chamber-st10 --port 16410 > /tmp/st10.log 2>&1 &
 PID_ST10=$!
 
 # Simultaneously launch paired ST40 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st40' (API port 16440, Prom port 19087):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440 > /tmp/st40.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440 > /tmp/st40.log 2>&1 &
 PID_ST40=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST10 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st10' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st10-tas-subslice-and-cube-packing --namespace kueue-optimizer-chamber-st10 --port 16410 | tee /tmp/st10.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st10-tas-subslice-and-cube-packing --namespace kueue-optimizer-chamber-st10 --port 16410 | tee /tmp/st10.log
 
 # 2. Run paired ST40 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st40':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440 | tee /tmp/st40.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440 | tee /tmp/st40.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st10-tas-subslice-and-cube-packing --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st10-tas-subslice-and-cube-packing --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st10`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st10`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st10-tas-subslice-and-cube-packing` (`kueue-optimizer-chamber-st10`) ↔ [`st40-t0-tas-topology-domain-occupancy`](../st40-t0-tas-topology-domain-occupancy/AGENTS.md) (`kueue-optimizer-chamber-st40`) — Greenfield TAS Cube Packing (`st10`) vs. Pre-Occupied `t0` TAS Cube Packing (`st40`) Pair
 
 - **Controlled Variable Changed**: `st10` packs `8+4+2+1+1 = 16` fresh `t=0s` nodes, whereas `st40` starts with `p244-0` (`8` nodes) + `p224-2` (`4` nodes) already occupied by `t0` `PodGroup`s and schedules new `2x2x4` and `2x4x4` arrivals against `t0` TAS state.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st40-t0-tas-topology-domain-occupancy --namespace kueue-optimizer-chamber-st40 --port 16440`
 - **Cross-Examination Assertion**: Both runs achieve `0` pod collisions; in `st40`, `arr-tas-4n-fit` lands immediately (`< 2s`) on disjoint `p224-3` while `arr-tas-8n-wait` queues `~26s` until `init-tas-8n` frees `p244-0`.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `93%–100% (64/64 TPUs)` (`st10`) vs. `~72%–82% (100% during 0s–20s)` (`st40`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -15,7 +15,7 @@ Even though `48/64` TPUs are free across the fleet (`24` per worker), neither wo
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk21-tas-2w-7level-rack-packing
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk21-tas-2w-7level-rack-packing
 ```
 
 ## Cluster Summaries

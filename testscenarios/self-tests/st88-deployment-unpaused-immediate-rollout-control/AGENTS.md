@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st88-deployment-unpaused-immediate-rollout-control`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST88 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st88' (API port 16488, Prom port 19135):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control --duration 40s --namespace kueue-optimizer-chamber-st88 --port 16488 > /tmp/st88.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control --duration 40s --namespace kueue-optimizer-chamber-st88 --port 16488 > /tmp/st88.log 2>&1 &
 PID_ST88=$!
 
 # Simultaneously launch paired ST87 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st87' (API port 16487, Prom port 19134):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st87-deployment-pause-defers-rollout-and-resume --duration 40s --namespace kueue-optimizer-chamber-st87 --port 16487 > /tmp/st87.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st87-deployment-pause-defers-rollout-and-resume --duration 40s --namespace kueue-optimizer-chamber-st87 --port 16487 > /tmp/st87.log 2>&1 &
 PID_ST87=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST88 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st88' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control --duration 40s --namespace kueue-optimizer-chamber-st88 --port 16488 | tee /tmp/st88.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control --duration 40s --namespace kueue-optimizer-chamber-st88 --port 16488 | tee /tmp/st88.log
 
 # 2. Run paired ST87 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st87':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st87-deployment-pause-defers-rollout-and-resume --duration 40s --namespace kueue-optimizer-chamber-st87 --port 16487 | tee /tmp/st87.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st87-deployment-pause-defers-rollout-and-resume --duration 40s --namespace kueue-optimizer-chamber-st87 --port 16487 | tee /tmp/st87.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st88-deployment-unpaused-immediate-rollout-control --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st88`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st88`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st88-deployment-unpaused-immediate-rollout-control` (`kueue-optimizer-chamber-st88`) ↔ [`st87-deployment-pause-defers-rollout-and-resume`](../st87-deployment-pause-defers-rollout-and-resume/AGENTS.md) (`kueue-optimizer-chamber-st87`) — Exact `Deployment` Pause/Resume A/B Twin (Immediate Unpaused Upgrade `st88` vs. Paused/Resumed Rollout `st87`)
 
 - **Controlled Variable Changed**: Immediate rollout at `t=+11s` (`st88`) vs. paused rollout until `t=+24s` (`st87`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st87-deployment-pause-defers-rollout-and-resume --duration 40s --namespace kueue-optimizer-chamber-st87 --port 16487`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st87-deployment-pause-defers-rollout-and-resume --duration 40s --namespace kueue-optimizer-chamber-st87 --port 16487`
 - **Cross-Examination Assertion**: `Sec 5.4 EFFECTIVE SAT` rises by `~16–20pp` in `st88` because `3 x 4` TPU `v2` pods run for `~29s` (`t=11..40s`) instead of `~16s` (`t=24..40s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `18.75% (t=0..11s) -> 75% (t=11..40s, AVG ~59%)` (`st88`) vs. `18.75% (t=0..24s) -> 75% (t=24..40s, AVG ~41%)` (`st87`)
@@ -105,7 +105,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st101-label-allowlist-node-affinity-gt-lt-validation`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST101 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st101' (API port 16501, Prom port 19148):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --namespace kueue-optimizer-chamber-st101 --port 16501 > /tmp/st101.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --namespace kueue-optimizer-chamber-st101 --port 16501 > /tmp/st101.log 2>&1 &
 PID_ST101=$!
 
 # Simultaneously launch paired ST99 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st99' (API port 16499, Prom port 19146):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 > /tmp/st99.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 > /tmp/st99.log 2>&1 &
 PID_ST99=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST101 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st101' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --namespace kueue-optimizer-chamber-st101 --port 16501 | tee /tmp/st101.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --namespace kueue-optimizer-chamber-st101 --port 16501 | tee /tmp/st101.log
 
 # 2. Run paired ST99 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st99':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 | tee /tmp/st99.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499 | tee /tmp/st99.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st101`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st101`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st101-label-allowlist-node-affinity-gt-lt-validation` (`kueue-optimizer-chamber-st101`) ↔ [`st99-label-allowlist-hnc-and-selector-key-hashing`](../st99-label-allowlist-hnc-and-selector-key-hashing/AGENTS.md) (`kueue-optimizer-chamber-st99`) — Numeric `nodeAffinity` `Gt`/`Lt` Validation (`st101`) vs. Equality/Existence Selector Key Hashing (`st99`)
 
 - **Controlled Variable Changed**: Introduces numeric `nodeAffinity` `Gt`/`Lt` operators (`st101`) that must fail fast unless explicitly allowlisted, compared to equality/existence selectors (`st99`) that safely hash both keys and values.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st99-label-allowlist-hnc-and-selector-key-hashing --namespace kueue-optimizer-chamber-st99 --port 16499`
 - **Cross-Examination Assertion**: `st101` fails non-zero without `--scrape-allow-plain-labels`, succeeds with allowlisted `hw.example.com/{gpu-gen,rack-power-kw}`, and replays `8/8` Jobs cleanly in Chamber B while keeping all `corp.internal/*` keys/values anonymized.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-hw-gtlt 75% (0.6s..14s) -> 25% (15.2s..27s), AVG ~42%–55%` (`st101`) vs. `cq-hnc-alpha ~85%–100% (2 waves); cq-hnc-beta ~45%–55%` (`st99`)
@@ -112,7 +112,7 @@ First verify that scraping `st101` in allowlist mode **without** allowlisting `h
 ```bash
 # 1. Negative check: omit Gt/Lt keys from --scrape-allow-plain-labels -> MUST exit non-zero:
 rm -rf /tmp/st101-neg
-if python3 deploy/scripts/testrunner.py testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation \
+if ./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation \
   --namespace kueue-optimizer-chamber-st101-neg \
   --port 16502 \
   --scrape-output-dir /tmp/st101-neg \
@@ -125,7 +125,7 @@ grep -E "nodeAffinity uses (Gt|Lt) operator on non-allowlisted label key" /tmp/s
 
 # 2. Positive check: allowlist the numeric Gt/Lt keys and scrape cleanly:
 rm -rf /tmp/st101-anon /tmp/st101-dict.txt
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation \
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st101-label-allowlist-node-affinity-gt-lt-validation \
   --namespace kueue-optimizer-chamber-st101 \
   --port 16501 \
   --scrape-output-dir /tmp/st101-anon \
@@ -135,26 +135,25 @@ python3 deploy/scripts/testrunner.py testscenarios/self-tests/st101-label-allowl
   --scrape-dictionary-file /tmp/st101-dict.txt | tee /tmp/st101-orig.log
 
 # 3. Verify plain Gt/Lt numeric keys/values + anonymized corp.internal/* keys/values + 0600 dictionary:
-python3 - <<'PY'
-from pathlib import Path
-dict_path = Path("/tmp/st101-dict.txt")
-assert oct(dict_path.stat().st_mode & 0o777) == "0o600"
-infra_txt = Path("/tmp/st101-anon/infra.json").read_text(encoding="utf-8")
-wf_txt = Path("/tmp/st101-anon/workflows.json").read_text(encoding="utf-8")
-exec_txt = Path("/tmp/st101-anon/execution-time.json").read_text(encoding="utf-8")
-all_txt = "\n".join((infra_txt, wf_txt, exec_txt))
-
-leaked = ["corp.internal/fleet-id", "fleet-gtlt", "corp.internal/rack-zone", "secret-rack-a", "secret-rack-b", "corp.internal/workload-class", "gtlt-probe"]
-found = [t for t in leaked if t in all_txt]
-assert not found, f"Plaintext leak(s) found: {found}"
-assert '"hw.example.com/gpu-gen":"8"' in infra_txt and '"hw.example.com/rack-power-kw":"90"' in infra_txt
-assert '"operator":"Gt","values":["7"]' in wf_txt and '"operator":"Lt","values":["120"]' in wf_txt
-print("OK: Gt/Lt numeric keys/values preserved; all confidential corp.internal/* keys/values hashed.")
-PY
+( set -euo pipefail
+  mode=$(stat -c '%a' /tmp/st101-dict.txt 2>/dev/null || stat -f '%Lp' /tmp/st101-dict.txt)
+  [ "$mode" = "600" ] || { echo "ERROR: expected mode 600, got $mode" >&2; exit 1; }
+  for tok in corp.internal/fleet-id fleet-gtlt corp.internal/rack-zone \
+    secret-rack-a secret-rack-b corp.internal/workload-class gtlt-probe; do
+    if grep -Fq "$tok" /tmp/st101-anon/infra.json /tmp/st101-anon/workflows.json /tmp/st101-anon/execution-time.json; then
+      echo "ERROR: plaintext leak found: $tok" >&2; exit 1
+    fi
+  done
+  grep -Fq '"hw.example.com/gpu-gen":"8"' /tmp/st101-anon/infra.json
+  grep -Fq '"hw.example.com/rack-power-kw":"90"' /tmp/st101-anon/infra.json
+  grep -Fq '"operator":"Gt","values":["7"]' /tmp/st101-anon/workflows.json
+  grep -Fq '"operator":"Lt","values":["120"]' /tmp/st101-anon/workflows.json
+  echo "OK: Gt/Lt numeric keys/values preserved; all confidential corp.internal/* keys/values hashed."
+)
 
 # 4. Validate and replay the anonymized scrape in a separate fresh Chamber B:
-python3 deploy/scripts/testrunner.py /tmp/st101-anon --dry-run
-python3 deploy/scripts/testrunner.py /tmp/st101-anon \
+./bin/kueue-optimizer testrunner /tmp/st101-anon --dry-run
+./bin/kueue-optimizer testrunner /tmp/st101-anon \
   --namespace kueue-optimizer-chamber-st101-anon \
   --port 16601 | tee /tmp/st101-anon.log
 
@@ -166,7 +165,7 @@ kubectl get ns -l kueue-optimizer.gke.io/chamber=true
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

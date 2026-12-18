@@ -13,11 +13,9 @@
 # limitations under the License.
 
 # Tier 1 CI presubmits for kueue-optimizer:
-#   - Python unit tests (deploy/scripts/test_*.py)
-#   - Ruff linting over deploy/scripts/ and testscenarios/
-#   - Go scraper vet, race-enabled unit tests, and binary build
+#   - Go formatting (gofmt), go vet, CLI & scraper binary builds, and race-enabled unit tests
 #   - Self-test suite (single-cluster + MultiKueue), scenario README drift checks,
-#     and offline Kustomize manifest render validation (make build / build-base)
+#     and offline Kustomize manifest render validation (verify kustomize / scraper-manifests)
 #
 # All third-party actions are pinned by full commit SHA with least-privilege
 # permissions and persist-credentials: false to satisfy org zizmor audits.
@@ -37,54 +35,10 @@ concurrency:
 permissions: {}
 
 jobs:
-  python-test:
-    name: Python unit tests
+  go-check:
+    name: Go format, vet, build, and race tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Python environment
-        uses: ./.github/actions/setup-python-env
-        with:
-          install-pyyaml: "true"
-          verify-cli: "true"
-
-      - name: Run Python unit tests
-        env:
-          KUBECONFIG: /dev/null
-        run: make python-test
-
-  python-lint:
-    name: Python lint (Ruff)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Setup Python environment
-        uses: ./.github/actions/setup-python-env
-        with:
-          install-pyyaml: "false"
-          install-ruff: "true"
-
-      - name: Lint deploy/scripts and testscenarios
-        run: make lint
-
-  go-scraper:
-    name: Go scraper vet, race tests, and build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -96,22 +50,19 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: scraper/go.mod
-          cache-dependency-path: scraper/go.sum
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            scraper/go.sum
 
-      - name: Check Go formatting (gofmt)
-        run: make scraper-fmt-check
-
-      - name: Vet and run race-enabled unit tests
-        working-directory: scraper
+      - name: Run Go format check, standalone module tidy/build, vet, builds, and race-enabled unit tests
+        env:
+          KUBECONFIG: /dev/null
         run: |
-          go vet ./...
-          go test -race -count=1 ./...
-
-      - name: Build cluster-scraper binary
-        run: |
-          make scraper-build
+          make fmt-check mod-tidy-check vet build-cli scraper-build test
+          ./bin/kueue-optimizer --help >/dev/null
           ./scraper/cluster-scraper --help >/dev/null 2>&1
+          (cd /tmp && "${GITHUB_WORKSPACE}/bin/kueue-optimizer" chamber render --adhoc-only -n ci-smoke | head -c 64 >/dev/null)
 
   drift-and-manifests:
     name: Self-test drift, READMEs, and Kustomize render
@@ -125,20 +76,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Python environment
-        uses: ./.github/actions/setup-python-env
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          install-pyyaml: "true"
-          verify-cli: "true"
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
 
-      - name: Check self-test suites and scenario READMEs for drift
+      - name: Verify host kubectl CLI
+        run: kubectl version --client
+
+      - name: Check self-test suites, scenario READMEs, and offline Kustomize manifests
         env:
           KUBECONFIG: /dev/null
-        run: make drift-check
-
-      - name: Verify offline Kustomize renders pure valid YAML
-        env:
-          KUBECONFIG: /dev/null
-        run: |
-          make kustomize-check
-          make scraper-manifests-check
+        run: make drift-check kustomize-check

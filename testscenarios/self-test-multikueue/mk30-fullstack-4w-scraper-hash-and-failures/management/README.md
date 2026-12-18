@@ -1,6 +1,6 @@
 # Test Scenario Summary: `mk30-fullstack-4w-scraper-hash-and-failures — management`
 
-> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures/management/execution-time.json`](./execution-time.json) via [`deploy/scripts/generate_scenario_readme.py`](../../../../deploy/scripts/generate_scenario_readme.py).
+> **Auto-generated scenario analysis** from [`testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures/management/infra.json`](./infra.json), [`testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures/management/workflows.json`](./workflows.json), and [`testscenarios/self-test-multikueue/mk30-fullstack-4w-scraper-hash-and-failures/management/execution-time.json`](./execution-time.json) via [`cmd/kueue-optimizer`](../../../../cmd/kueue-optimizer).
 
 ## 1. Scenario Overview
 
@@ -55,13 +55,13 @@ metadata:
   uid: c7edc38e-7d58-4251-16a9-48058bb5c750
 spec:
   levels:
-  - nodeLabel: cloud.google.com/gce-topology-block
-  - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
-  - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
-  - nodeLabel: kubernetes.io/hostname
+    - nodeLabel: cloud.google.com/gce-topology-block
+    - nodeLabel: cloud.google.com/gke-tpu-partition-4x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x4x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x4-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x2-id
+    - nodeLabel: cloud.google.com/gke-tpu-partition-2x2x1-id
+    - nodeLabel: kubernetes.io/hostname
 ```
 
 #### Node Distribution Across `mk-slice-topology` Hierarchy Levels
@@ -103,28 +103,28 @@ Cluster Total: 0 nodes
 
 ### 5.0 Kueue Controller `Configuration` (`infra.json`)
 
-When replaying this scenario, `testrunner.py` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
+When replaying this scenario, `kueue-optimizer testrunner` applies the following declarative Kueue `Configuration` statement into `ConfigMap/kueue-manager-config` when deploying the `kueue-optimizer` chamber:
 
 ```yaml
 apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 fairSharing:
   preemptionStrategies:
-  - LessThanOrEqualToFinalShare
-  - LessThanInitialShare
+    - LessThanOrEqualToFinalShare
+    - LessThanInitialShare
 featureGates:
   TASFailedNodeReplacement: true
   TASFailedNodeReplacementFailFast: false
 waitForPodsReady:
-  enable: true
-  timeout: 64s
-  recoveryTimeout: 40s
   blockAdmission: false
+  enable: true
+  recoveryTimeout: 40s
   requeuingStrategy:
-    timestamp: Eviction
-    backoffLimitCount: 3
     backoffBaseSeconds: 2
+    backoffLimitCount: 3
     backoffMaxSeconds: 4
+    timestamp: Eviction
+  timeout: 64s
 ```
 
 ### 5.1 ResourceFlavors (`ResourceFlavor`) & Topology Binding
@@ -198,7 +198,9 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | Resource ($r$) | Physical Cluster Capacity $C_{\text{cluster}}(r)$ | Total Offered Work ($1.0\text{x}$) | Ideal `100%`-Util Service Time $T_{100\%}(r)$ | (1) Saturation over Arrival Window ($T_{\text{test}} = 0.0s$) | (2) Saturation over Default `6h` ($21{,}600\text{s}$) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 
-#### Part 3 — Recommended `testrunner.py` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+
+*(Not applicable — no finite offered workload duration on non-zero cluster capacity.)*
 
 ### 7.1 Workload Breakdown & Cluster Saturation by Priority Class
 
@@ -225,21 +227,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 
 </details>
 
-### 7.3 Workload Execution Duration Histograms (Aggregated & Per Priority)
-
-#### Aggregated Duration Histogram (All Unadmitted Workloads)
-
-```text
-=== ALL PRIORITIES (Aggregated) | count=2 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===
-  < 1m   (0-60s)       |     2 (100.0%) | ████████████████████████████████
-  1-5m   (60-300s)     |     0 (  0.0%) | 
-  5-10m  (300-600s)    |     0 (  0.0%) | 
-  10-15m (600-900s)    |     0 (  0.0%) | 
-  15-20m (900-1200s)   |     0 (  0.0%) | 
-  20-30m (1200-1800s)  |     0 (  0.0%) | 
-```
-
-#### Per-Priority Duration Histograms
+### 7.3 Workload Execution Duration Histogram
 
 ```text
 === Priority: p-gold (value=400) | count=2 | min=8s, p50=8s (0.1m), avg=8.0s (0.1m), p90=8s (0.1m), p99=8s (0.1m), max=8s ===

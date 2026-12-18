@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st16-multi-cq-isolated-no-cohort`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -19,7 +19,7 @@
 > Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --speedup 0.5 --namespace kueue-optimizer-chamber-st16 --port 16416`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --speedup 0.5 --namespace kueue-optimizer-chamber-st16 --port 16416`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -47,11 +47,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST16 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st16' (API port 16416, Prom port 19063):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 > /tmp/st16.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 > /tmp/st16.log 2>&1 &
 PID_ST16=$!
 
 # Simultaneously launch paired ST17 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st17' (API port 16417, Prom port 19064):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 > /tmp/st17.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 > /tmp/st17.log 2>&1 &
 PID_ST17=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -64,25 +64,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST16 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st16' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 | tee /tmp/st16.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 | tee /tmp/st16.log
 
 # 2. Run paired ST17 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st17':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 | tee /tmp/st17.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 | tee /tmp/st17.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st16`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st16`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st16-multi-cq-isolated-no-cohort` (`kueue-optimizer-chamber-st16`) ↔ [`st17-cohort-borrowing-idle-peer-no-reclaim`](../st17-cohort-borrowing-idle-peer-no-reclaim/AGENTS.md) (`kueue-optimizer-chamber-st17`) — Exact A/B Twin (Isolated Multi-CQ vs. Shared Cohort Borrowing)
 
 - **Controlled Variable Changed**: ONLY `cohortName: cohort-shared` is added on `cq-alpha` and `cq-beta` in `st17`; both CQs keep `16`-TPU nominal quota and identical 8 jobs in `cq-alpha` (`0` in `cq-beta`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417`
 - **Cross-Examination Assertion**: Adding the cohort flips `cq-alpha` `Sec 5.1` usage from `~100%` (`16/16` TPUs in `st16`) to `~200%` (`32/16` TPUs in `st17`), cuts total makespan in half, and doubles `Sec 5.4 EFFECTIVE SAT` from `~50%` (`st16`) to `~96%` (`st17`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `ClusterQueue: cq-alpha ~94%–100%, cq-beta 0%, All ~50%` (`st16`) vs. `cq-alpha ~200%, Cohort ~100%` (`st17`)
@@ -121,7 +121,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st35-t0-infinite-workload-and-active-at-end`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST35 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st35' (API port 16435, Prom port 19082):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 > /tmp/st35.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 > /tmp/st35.log 2>&1 &
 PID_ST35=$!
 
 # Simultaneously launch paired ST05 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st05' (API port 16405, Prom port 19052):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 > /tmp/st05.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 > /tmp/st05.log 2>&1 &
 PID_ST05=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST35 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st35' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 | tee /tmp/st35.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 | tee /tmp/st35.log
 
 # 2. Run paired ST05 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st05':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 | tee /tmp/st05.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 | tee /tmp/st05.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st35`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st35`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st35-t0-infinite-workload-and-active-at-end` (`kueue-optimizer-chamber-st35`) ↔ [`st05-mixed-completed-and-active-at-end`](../st05-mixed-completed-and-active-at-end/AGENTS.md) (`kueue-optimizer-chamber-st05`) — Infinite `t0` `PodGroup` Active-at-End (`st35`) vs. Finite `120s` Active-at-End (`st05`) Pair
 
 - **Controlled Variable Changed**: 4 `t0` `PodGroup`s with omitted `Deleted`/`FullExecution` events (`is_infinite=True`, `864000s` stage timer) in `st35` vs. 4 scheduled `120s` JobSets in `st05`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405`
 - **Cross-Examination Assertion**: `Sec 5.4` in `st35` reports `ACTIVE AT END ≈ 48%–50%`, `EFFECTIVE SAT ≈ 90%–98%`, AND `FULL-DUR SAT ≈ 90%–98%` (never inflated by `864000s`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~92%–100%` (`st35`) vs. `94%–100%` (`st05`)
@@ -104,7 +104,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

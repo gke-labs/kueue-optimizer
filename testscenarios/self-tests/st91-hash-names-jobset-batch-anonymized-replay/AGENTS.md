@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st91-hash-names-jobset-batch-anonymized-replay`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -13,7 +13,7 @@
 - **Scenario ID / Directory**: `st91-hash-names-jobset-batch-anonymized-replay`
 - **Category**: 19. Anonymization & Sensitive-Data Hashing (--hash-names)
 - **Title**: `--hash-names` Anonymized Batch `JobSet` Replay (Independent Hashed Names & Labels)
-- **Primary Verification Target**: Verifies `testrunner.py` replays a `--hash-names` trace (`h-<32hex>` `JobSet` names, independent hashed `workloadName`s, hashed sensitive label values, plaintext queues/nodes) with identical metrics to its plaintext twin `st92`
+- **Primary Verification Target**: Verifies `kueue-optimizer testrunner` replays a `--hash-names` trace (`h-<32hex>` `JobSet` names, independent hashed `workloadName`s, hashed sensitive label values, plaintext queues/nodes) with identical metrics to its plaintext twin `st92`
 - **Dedicated `kueue-optimizer` Chamber Namespace**: `kueue-optimizer-chamber-st91` (`--namespace kueue-optimizer-chamber-st91`)
 - **Dedicated Local Port Allocation**: KWOK API `--port 16491` | Prometheus `19138` (collision-free across all 101 scenarios `st01`–`st101`)
 - **Mandatory Paired Counterpart(s)**: [`st92-hash-names-jobset-batch-plaintext-control`](../st92-hash-names-jobset-batch-plaintext-control/AGENTS.md)
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST91 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st91' (API port 16491, Prom port 19138):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st91-hash-names-jobset-batch-anonymized-replay --namespace kueue-optimizer-chamber-st91 --port 16491 > /tmp/st91.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st91-hash-names-jobset-batch-anonymized-replay --namespace kueue-optimizer-chamber-st91 --port 16491 > /tmp/st91.log 2>&1 &
 PID_ST91=$!
 
 # Simultaneously launch paired ST92 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st92' (API port 16492, Prom port 19139):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 > /tmp/st92.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 > /tmp/st92.log 2>&1 &
 PID_ST92=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST91 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st91' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st91-hash-names-jobset-batch-anonymized-replay --namespace kueue-optimizer-chamber-st91 --port 16491 | tee /tmp/st91.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st91-hash-names-jobset-batch-anonymized-replay --namespace kueue-optimizer-chamber-st91 --port 16491 | tee /tmp/st91.log
 
 # 2. Run paired ST92 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st92':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 | tee /tmp/st92.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492 | tee /tmp/st92.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st91-hash-names-jobset-batch-anonymized-replay --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st91-hash-names-jobset-batch-anonymized-replay --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st91`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st91`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st91-hash-names-jobset-batch-anonymized-replay` (`kueue-optimizer-chamber-st91`) ↔ [`st92-hash-names-jobset-batch-plaintext-control`](../st92-hash-names-jobset-batch-plaintext-control/AGENTS.md) (`kueue-optimizer-chamber-st92`) — Exact `--hash-names` vs. Plaintext Batch `JobSet` A/B Twin (`st91` Hashed vs. `st92` Plaintext)
 
 - **Controlled Variable Changed**: HMAC-SHA256 `h-<32hex>` workflow names, independent hashed `workloadName`s, and hashed sensitive label values (`st91`) vs. plaintext names/labels (`st92`) on identical cluster, queues, and durations.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st92-hash-names-jobset-batch-plaintext-control --namespace kueue-optimizer-chamber-st92 --port 16492`
 - **Cross-Examination Assertion**: `st91` and `st92` MUST produce matching `Sec 5.1 (~95%–100%)`, `Sec 5.2 (p-std AVG ~5.0s–6.5s)`, `Sec 5.3 (0 evictions)`, and `Sec 5.4 (8 completed, ~90%–100%)`, proving `--hash-names` anonymization preserves replay fidelity.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `~95%–100% (16/16 TPUs)` (`st91`) vs. `~95%–100% (16/16 TPUs)` (`st92`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

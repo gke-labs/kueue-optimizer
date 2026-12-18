@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker
 ```
 
 ## Cluster Summaries

@@ -15,7 +15,7 @@ When `init-short-00` finishes at `t=6s` on `worker-04`, `arr-older-big` (`t=1s`)
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk19-mgr-preempt-4w-seniority-lower-or-newer
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk19-mgr-preempt-4w-seniority-lower-or-newer
 ```
 
 ## Cluster Summaries

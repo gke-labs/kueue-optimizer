@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools
 ```
 
 ## Cluster Summaries

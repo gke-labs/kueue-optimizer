@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st25-borrow-within-cohort-priority-threshold`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -21,7 +21,7 @@
 > Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
 >
 > When you check these sections, run the longer command in its own isolated chamber instead:
-> `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --speedup 0.5 --namespace kueue-optimizer-chamber-st25 --port 16425`
+> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --speedup 0.5 --namespace kueue-optimizer-chamber-st25 --port 16425`
 >
 > Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
 <!-- chamber-length-warning:end -->
@@ -49,11 +49,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST25 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st25' (API port 16425, Prom port 19072):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --namespace kueue-optimizer-chamber-st25 --port 16425 > /tmp/st25.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --namespace kueue-optimizer-chamber-st25 --port 16425 > /tmp/st25.log 2>&1 &
 PID_ST25=$!
 
 # Simultaneously launch paired ST18 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st18' (API port 16418, Prom port 19065):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 > /tmp/st18.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 > /tmp/st18.log 2>&1 &
 PID_ST18=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -66,25 +66,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST25 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st25' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --namespace kueue-optimizer-chamber-st25 --port 16425 | tee /tmp/st25.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --namespace kueue-optimizer-chamber-st25 --port 16425 | tee /tmp/st25.log
 
 # 2. Run paired ST18 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st18':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 | tee /tmp/st18.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418 | tee /tmp/st18.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st25`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st25`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st25-borrow-within-cohort-priority-threshold` (`kueue-optimizer-chamber-st25`) ↔ [`st18-cohort-reclaim-on-lender-arrival`](../st18-cohort-reclaim-on-lender-arrival/AGENTS.md) (`kueue-optimizer-chamber-st18`) — Classical Priority-Threshold Cohort Preemption (`st25`) vs. Nominal Quota Reclaim (`st18`) Pair
 
 - **Controlled Variable Changed**: In `st18`, `cq-lender` reclaims only its own `16` nominal TPUs (`InCohortReclamation = 4`); in `st25` (`--no-fair-sharing`), `cq-main` (`8` nominal TPUs + `16` shared Cohort TPUs) uses `borrowWithinCohort: {policy: LowerPriority, maxPriorityThreshold: 500}` to reclaim `8` nominal TPUs (`InCohortReclamation = 2`) AND preempt 2 `p-low (100 <= 500)` jobs while borrowing (`InCohortReclaimWhileBorrowing = 2`), while `maxPriorityThreshold: 500` protects `cq-peer`'s `p-mid (600 > 500)` jobs from borrowing preemption by `p-high (800)`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st18-cohort-reclaim-on-lender-arrival --namespace kueue-optimizer-chamber-st18 --port 16418`
 - **Cross-Examination Assertion**: `cq-main` reaches `P90/P99 = 200.00%` (`16/8` TPUs), `p-vip (900)` achieves `< 3.0s` wait (`4` jobs) while `p-high (800)` waits `~16s` (`2` jobs), and `p-mid (600)` suffers `0` evictions.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-main P90/P99 = 200%, Cohort ~78%–88%` (`st25`) vs. `Cohort ~70%–79% AVG (100% until t=35s, then 50%; 77.3% theoretical)` (`st18`)
@@ -124,7 +124,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

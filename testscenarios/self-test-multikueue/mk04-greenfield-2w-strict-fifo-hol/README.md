@@ -15,7 +15,7 @@ Under `StrictFIFO`, `q-big-blocker` blocks `q-small-bf-*` from backfilling into 
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk04-greenfield-2w-strict-fifo-hol
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk04-greenfield-2w-strict-fifo-hol
 ```
 
 ## Cluster Summaries

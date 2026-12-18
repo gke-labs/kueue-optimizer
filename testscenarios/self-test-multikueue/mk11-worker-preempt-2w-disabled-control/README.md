@@ -15,7 +15,7 @@ Zero evictions occur; `w1-local-high-*` wait `~12s` until `mk-low-*` complete (`
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk11-worker-preempt-2w-disabled-control
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk11-worker-preempt-2w-disabled-control
 ```
 
 ## Cluster Summaries

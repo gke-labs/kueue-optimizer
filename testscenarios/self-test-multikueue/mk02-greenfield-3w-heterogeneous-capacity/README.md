@@ -15,7 +15,7 @@
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk02-greenfield-3w-heterogeneous-capacity
 ```
 
 ## Cluster Summaries

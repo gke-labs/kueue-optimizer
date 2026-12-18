@@ -149,7 +149,7 @@ go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 > **Optional add-ons for Levels 1–4:**
 > - **Local deanonymization lookup table**: Add `--dictionary-file /path/outside-output-dir/dict.txt` (written with mode `0600`; rejected if inside `--output-dir`) to map `h-`, `k-`, and `r-` digests back to original names/keys locally.
 > - **Multi-cluster (MultiKueue) correlation**: Export a shared random 256-bit `KUEUE_OPTIMIZER_HASH_SALT` (`export KUEUE_OPTIMIZER_HASH_SALT="$(openssl rand -hex 32)"`) on management and every worker scraper so identical objects/labels produce matching digests across clusters.
-> - **Chamber replay scraping (`testrunner.py`)**: Mirror any level with `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, and `--scrape-dictionary-file`.
+> - **Chamber replay scraping (`kueue-optimizer testrunner`)**: Mirror any level with `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, and `--scrape-dictionary-file`.
 
 ### Level 0: Sanitization Only (No Name or Label Hashing)
 
@@ -244,7 +244,7 @@ Near-complete opacity while staying 100% replayable. `--hash-label-keys` implies
 | `--interval` | `-n` | `60s` | Periodic infrastructure scrape interval. Accepts Go duration strings (e.g. `30s`, `2m`) or plain positive seconds (e.g. `60`). |
 | `--duration` | — | `0` | Total run duration (e.g. `5m`, `2h`). When `0`, runs until interrupted (`SIGINT` / `SIGTERM`). |
 | `--output-dir` | — | `.` | Directory where output JSON Lines files are written (created automatically if it does not exist). |
-| `--session-subdir` | — | `false` | Create a unique UTC timestamped subdirectory (`scrape-YYYYMMDDTHHMMSSZ`, with `-1`, `-2`, ... fallback on same-second collisions) inside `--output-dir` for each run so Pod restarts or repeated runs on a persistent volume never truncate earlier traces. |
+| `--session-subdir` | — | `false` | Create a unique UTC timestamped subdirectory (`scrape-YYYYMMDDTHHMMSSZ`, with `-1`, `-2`, ... fallback on same-second collisions) inside `--output-dir` — and suffix `--dictionary-file` with the same session name (e.g., `dictionary-scrape-YYYYMMDDTHHMMSSZ.txt`) — for each run so Pod restarts or repeated runs on persistent volumes never truncate earlier traces or dictionaries. |
 | `--check-ready-file` | — | `""` | Probe whether the readiness marker file written via `KUEUE_OPTIMIZER_READY_FILE` exists as a regular non-symlink JSON file reporting `ready: true`, then exit `0` (ready) or `1` (not ready) without connecting to Kubernetes. Intended for Kubernetes `readinessProbe` on shell-less (`distroless`) containers. |
 | `--infra-file` | — | `infra.json` | Filename (relative to `--output-dir`) or absolute path for infrastructure and scheduled/running pod events. |
 | `--workflows-file` | — | `workflows.json` | Filename (relative to `--output-dir`) or absolute path for sanitized workflow creation, update, and deletion events. |

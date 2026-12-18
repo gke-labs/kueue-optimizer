@@ -54,8 +54,11 @@ go -C "${WT_ROOT}/kueue-patched" test ./pkg/scheduler/... ./pkg/cache/... ./pkg/
 ## 3. Run Control (`Arm A`) & Treatment (`Arm B`) in Isolated `kueue-optimizer` Chambers
 
 ```bash
+# Build the unified Go CLI binary once (./bin/kueue-optimizer)
+make build-cli
+
 # Control Arm A (clean pinned KUEUE_BASE_COMMIT_SHA built & pushed to kueue-optimizer-chamber-exp-a's kwok-registry)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --namespace "kueue-optimizer-chamber-exp-a" \
   --port 16451 \
   --kueue-build-dir "${WT_ROOT}/kueue-base" \
@@ -64,7 +67,7 @@ python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
   --scrape-interval "${SCRAPE_INTERVAL}"
 
 # Treatment Arm B (KUEUE_BASE_COMMIT_SHA + kueue.patch built & pushed to kueue-optimizer-chamber-exp-b's kwok-registry)
-python3 deploy/scripts/testrunner.py "${SCENARIO_PATH}" \
+./bin/kueue-optimizer testrunner "${SCENARIO_PATH}" \
   --namespace "kueue-optimizer-chamber-exp-b" \
   --port 16452 \
   --kueue-build-dir "${WT_ROOT}/kueue-patched" \

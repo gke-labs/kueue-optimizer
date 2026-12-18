@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st79-config-admission-fair-sharing-enabled`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,11 +31,11 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST79 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st79' (API port 16479, Prom port 19126):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st79-config-admission-fair-sharing-enabled --namespace kueue-optimizer-chamber-st79 --port 16479 > /tmp/st79.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st79-config-admission-fair-sharing-enabled --namespace kueue-optimizer-chamber-st79 --port 16479 > /tmp/st79.log 2>&1 &
 PID_ST79=$!
 
 # Simultaneously launch paired ST80 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st80' (API port 16480, Prom port 19127):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --namespace kueue-optimizer-chamber-st80 --port 16480 > /tmp/st80.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --namespace kueue-optimizer-chamber-st80 --port 16480 > /tmp/st80.log 2>&1 &
 PID_ST80=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -48,25 +48,25 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST79 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st79' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st79-config-admission-fair-sharing-enabled --namespace kueue-optimizer-chamber-st79 --port 16479 | tee /tmp/st79.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st79-config-admission-fair-sharing-enabled --namespace kueue-optimizer-chamber-st79 --port 16479 | tee /tmp/st79.log
 
 # 2. Run paired ST80 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st80':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --namespace kueue-optimizer-chamber-st80 --port 16480 | tee /tmp/st80.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --namespace kueue-optimizer-chamber-st80 --port 16480 | tee /tmp/st80.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st79-config-admission-fair-sharing-enabled --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st79-config-admission-fair-sharing-enabled --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st79`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st79`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st79-config-admission-fair-sharing-enabled` (`kueue-optimizer-chamber-st79`) ↔ [`st80-config-admission-fair-sharing-disabled`](../st80-config-admission-fair-sharing-disabled/AGENTS.md) (`kueue-optimizer-chamber-st80`) — Exact Admission-Based Fair Sharing A/B Twin (`admissionFairSharing` Enabled `st79` vs. Disabled `st80` via `Configuration`)
 
 - **Controlled Variable Changed**: `Configuration.admissionFairSharing` configured (`usageHalfLifeTime: 20s, usageSamplingInterval: 1s, google.com/tpu: 1`, `st79`) vs. omitted (`st80`) on identical `cq-afs` (`UsageBasedAdmissionFairSharing`), `LocalQueue`s, and 16 workloads.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --namespace kueue-optimizer-chamber-st80 --port 16480`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st80-config-admission-fair-sharing-disabled --namespace kueue-optimizer-chamber-st80 --port 16480`
 - **Cross-Examination Assertion**: In `st79`, `kueue_local_queue_admission_fair_sharing_usage` is `> 0` and all `4` `lq-light` (`p-light`) jobs jump into Wave 2 (**`wait ≈ 5s–6.5s`**); in `st80`, FIFO holds `p-light` until Wave 4 (**`wait ≈ 21s–24s`**, `+16s` delta) with `0` evictions in both.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `75%–100% (16/16 TPUs across 4 waves)` (`st79`) vs. `75%–100% (16/16 TPUs across 4 waves)` (`st80`)
@@ -106,7 +106,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

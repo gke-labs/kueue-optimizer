@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st05-mixed-completed-and-active-at-end`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST05 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st05' (API port 16405, Prom port 19052):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 > /tmp/st05.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 > /tmp/st05.log 2>&1 &
 PID_ST05=$!
 
 # Simultaneously launch paired ST35 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st35' (API port 16435, Prom port 19082):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 > /tmp/st35.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 > /tmp/st35.log 2>&1 &
 PID_ST35=$!
 
 # Simultaneously launch paired ST15 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st15' (API port 16415, Prom port 19062):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 > /tmp/st15.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 > /tmp/st15.log 2>&1 &
 PID_ST15=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST05 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st05' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 | tee /tmp/st05.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --duration 42s --namespace kueue-optimizer-chamber-st05 --port 16405 | tee /tmp/st05.log
 
 # 2. Run paired ST35 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st35':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 | tee /tmp/st35.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435 | tee /tmp/st35.log
 
 # 3. Run paired ST15 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st15':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 | tee /tmp/st15.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415 | tee /tmp/st15.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st05-mixed-completed-and-active-at-end --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st05-mixed-completed-and-active-at-end --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st05`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st05`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st05-mixed-completed-and-active-at-end` (`kueue-optimizer-chamber-st05`) ↔ [`st35-t0-infinite-workload-and-active-at-end`](../st35-t0-infinite-workload-and-active-at-end/AGENTS.md) (`kueue-optimizer-chamber-st35`) — Scheduled Active-at-End (`st05`) vs. Infinite `t0` `PodGroup` Active-at-End (`st35`) Pair
 
 - **Controlled Variable Changed**: `st05` (`--duration 42s`) runs 4 long `120s` scheduled JobSets active at `t_end`, whereas `st35` (`--duration 40s`) runs 4 infinite `t0` `PodGroup`s (`is_infinite=True`) active at `t_end`.
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st35-t0-infinite-workload-and-active-at-end --duration 40s --namespace kueue-optimizer-chamber-st35 --port 16435`
 - **Cross-Examination Assertion**: Both scenarios split `Sec 5.4` into `COMPLETED ONLY ~45%–48% + ACTIVE AT END ~48%–50% ≈ 95%–98%`, while `st35` additionally keeps `FULL-DUR SAT ≈ 95%` without `864000s` inflation.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `94%–100%` (`st05`) vs. `~92%–100%` (`st35`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st05-mixed-completed-and-active-at-end` (`kueue-optimizer-chamber-st05`) ↔ [`st15-preemption-badput-collapse-stress`](../st15-preemption-badput-collapse-stress/AGENTS.md) (`kueue-optimizer-chamber-st15`) — Active-at-End Uninterrupted Work (`st05`) vs. Evicted Incomplete Work (`st15`) Pair
 
 - **Controlled Variable Changed**: Incomplete jobs in `st05` are still actively running at `t_end` (counted in `ACTIVE AT END`), whereas incomplete jobs in `st15` were preempted at `t=26s` (excluded as badput).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st15-preemption-badput-collapse-stress --duration 41s --namespace kueue-optimizer-chamber-st15 --port 16415`
 - **Cross-Examination Assertion**: `Sec 5.4(st05) ≈ 93%–100%` vs. `Sec 5.4(st15) ≈ 32%–40%` (`>50pp` delta), proving `Sec 5.4` cleanly separates healthy in-flight work at test end from aborted/preempted work.
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `94%–100%` (`st05`) vs. `93%–99% (raw occupancy)` (`st15`)
@@ -122,7 +122,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

@@ -1670,6 +1670,9 @@ spec:
         properties:
           apiVersion:
             type: string
+          description:
+            maxLength: 2048
+            type: string
           kind:
             type: string
           metadata:

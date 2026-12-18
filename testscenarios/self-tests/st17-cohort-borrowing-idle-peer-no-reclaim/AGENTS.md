@@ -1,8 +1,8 @@
 # Agent Execution & Cross-Examination Guide — `st17-cohort-borrowing-idle-peer-no-reclaim`
 
 > **AUTO-GENERATED FILE — DO NOT HAND-EDIT.**
-> This file is generated via `make self-tests` from [`../generate_self_test_suite.py`](../generate_self_test_suite.py).
-> If you change any scenario definition, pairing rule, or expected metric band, update `generate_self_test_suite.py` and run:
+> This file is generated via `make self-tests` from [`internal/scenariogen/selftests/`](../../../internal/scenariogen/selftests/).
+> If you change any scenario definition, pairing rule, or expected metric band, update `internal/scenariogen/selftests/` and run:
 > ```bash
 > make self-tests
 > make self-tests-check
@@ -31,15 +31,15 @@ Because every scenario in `testscenarios/self-tests/` has its own unique `kueue-
 
 ```bash
 # Launch ST17 in dedicated kueue-optimizer chamber 'kueue-optimizer-chamber-st17' (API port 16417, Prom port 19064):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 > /tmp/st17.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 > /tmp/st17.log 2>&1 &
 PID_ST17=$!
 
 # Simultaneously launch paired ST16 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st16' (API port 16416, Prom port 19063):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 > /tmp/st16.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 > /tmp/st16.log 2>&1 &
 PID_ST16=$!
 
 # Simultaneously launch paired ST20 in its own separate kueue-optimizer chamber 'kueue-optimizer-chamber-st20' (API port 16420, Prom port 19067):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 > /tmp/st20.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 > /tmp/st20.log 2>&1 &
 PID_ST20=$!
 
 # Wait for all isolated kueue-optimizer chambers to finish and tear down cleanly:
@@ -52,28 +52,28 @@ Run from the repository root:
 
 ```bash
 # 1. Run ST17 in its own isolated kueue-optimizer chamber 'kueue-optimizer-chamber-st17' (auto-deployed & auto-cleaned):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 | tee /tmp/st17.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --namespace kueue-optimizer-chamber-st17 --port 16417 | tee /tmp/st17.log
 
 # 2. Run paired ST16 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st16':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 | tee /tmp/st16.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416 | tee /tmp/st16.log
 
 # 3. Run paired ST20 in its own separate fresh kueue-optimizer chamber 'kueue-optimizer-chamber-st20':
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 | tee /tmp/st20.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420 | tee /tmp/st20.log
 
 # Fast offline manifest & timeline sanity check (<1s, no cluster required):
-python3 deploy/scripts/testrunner.py testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --dry-run
+./bin/kueue-optimizer testrunner testscenarios/self-tests/st17-cohort-borrowing-idle-peer-no-reclaim --dry-run
 ```
 
 ---
 
 ## 3. Mandatory Side-by-Side Paired Cross-Examination Protocol
 
-Never evaluate this scenario in isolation when validating scheduler behavior or `kueue_metrics_report.py` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st17`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
+Never evaluate this scenario in isolation when validating scheduler behavior or `pkg/metrics` changes. Always execute it in its dedicated `kueue-optimizer` chamber (`kueue-optimizer-chamber-st17`) alongside its paired counterpart(s) in their dedicated chamber(s) below and verify every cross-scenario delta:
 
 ### Pair: `st17-cohort-borrowing-idle-peer-no-reclaim` (`kueue-optimizer-chamber-st17`) ↔ [`st16-multi-cq-isolated-no-cohort`](../st16-multi-cq-isolated-no-cohort/AGENTS.md) (`kueue-optimizer-chamber-st16`) — Exact A/B Twin (Full Cohort Borrowing `200%` vs. Strict No-Cohort Isolation `100%`)
 
 - **Controlled Variable Changed**: Shared `cohort-shared` (`st17`) vs. standalone CQs with no cohort (`st16`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st16-multi-cq-isolated-no-cohort --namespace kueue-optimizer-chamber-st16 --port 16416`
 - **Cross-Examination Assertion**: `cq-alpha` in `Sec 5.1` MUST report `~200%` (`32/16` nominal TPUs — never clamped to `100%`), while `Sec 5.4` reports `~96%` (`32/32` physical cluster TPUs — never `200%`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-alpha ~200%, Cohort ~100%` (`st17`) vs. `ClusterQueue: cq-alpha ~94%–100%, cq-beta 0%, All ~50%` (`st16`)
@@ -84,7 +84,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 ### Pair: `st17-cohort-borrowing-idle-peer-no-reclaim` (`kueue-optimizer-chamber-st17`) ↔ [`st20-borrowing-and-lending-limits-enforced`](../st20-borrowing-and-lending-limits-enforced/AGENTS.md) (`kueue-optimizer-chamber-st20`) — Unrestricted Borrowing (`200%` in `st17`) vs. Capped `borrowingLimit` (`150%` in `st20`) Pair
 
 - **Controlled Variable Changed**: No `borrowingLimit` (`st17` borrows all `+16` TPUs -> `32/16 = 200%`) vs. `borrowingLimit: 8` (`st20` borrows max `+8` TPUs -> `24/16 = 150%`).
-- **Isolated Peer Command**: `python3 deploy/scripts/testrunner.py testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420`
+- **Isolated Peer Command**: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st20-borrowing-and-lending-limits-enforced --namespace kueue-optimizer-chamber-st20 --port 16420`
 - **Cross-Examination Assertion**: `cq` peak utilization in `Sec 5.1` steps down from `200.0%` (`st17`) to exact `150.0%` (`st20`) to `100.0%` (`st16`).
 - **Expected Target Shift**:
   - `Sec 5.1 Quota Util`: `cq-alpha ~200%, Cohort ~100%` (`st17`) vs. `cq-capped P90/P99 = 150.0% (24/16 TPUs)` (`st20`)
@@ -123,7 +123,7 @@ Never evaluate this scenario in isolation when validating scheduler behavior or 
 
 ## 5. Synchronization & Anti-Drift Rule
 
-If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `generate_self_test_suite.py` or `deploy/scripts/generate_scenario_readme.py`, immediately synchronize all artifacts and verify zero drift:
+If `infra.json`, `workflows.json`, `execution-time.json`, `README.md`, or this `AGENTS.md` gets out of sync with `internal/scenariogen/selftests/` or `cmd/kueue-optimizer`, immediately synchronize all artifacts and verify zero drift:
 
 ```bash
 make self-tests

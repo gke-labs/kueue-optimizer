@@ -15,7 +15,7 @@ At `t=3s`, Management Kueue triggers **`4` `FairSharing` preemptions** against `
 ## Quick Run
 
 ```bash
-python3 deploy/scripts/testrunner.py testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance
+./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk25-fairshare-2w-pbs-50-50-rebalance
 ```
 
 ## Cluster Summaries
