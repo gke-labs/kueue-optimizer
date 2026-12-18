@@ -4,6 +4,66 @@ Time compression (`--speedup`) shrinks simulated job arrivals and durations whil
 
 ---
 
+## Reproducibility: Replays Are Not Deterministic
+
+Scenario files and the generated self-test suites are deterministic. A replay is not. Each chamber runs real `kube-apiserver`, `kube-scheduler`, `kube-controller-manager`, Kueue, and JobSet processes. Their goroutine scheduling, watch latency, and requeue backoff differ between runs, so the same trace with the same configuration gives different numbers each time.
+
+The table shows the spread of effective saturation (`Sec 5.4`) between replicates of one configuration on [`testscenarios/sample-scrape`](testscenarios/sample-scrape/README.md) at `36x`, taken from [`experiments/20261203-sample-scrape-optimization`](experiments/20261203-sample-scrape-optimization/DETAILED_REPORT.md):
+
+| Configuration | Replicates (`n`) | Spread of effective saturation |
+| :--- | :---: | :---: |
+| Option 1 (`StrictFIFO`, low preemption churn) | `2` | `1.52 pp` |
+| Option 4 (zero preemption) | `2` | `2.64 pp` |
+| `BestEffortFIFO` with Fair Sharing (unintended A/A pair) | `2` | `3.01 pp` (evictions `254` vs. `305`) |
+| Baseline | `3` | `6.78 pp` |
+| Option 2 (rebalanced quotas, Classical Preemption) | `2` | `10.53 pp` |
+
+Configurations with more preemption churn vary more. At `24x` the same trace still shows a `3.0%` coefficient of variation.
+
+- Run at least `3` replicates per arm for a decision-grade comparison. Report the spread next to the mean.
+- Treat a difference that is inside the run-to-run spread as inconclusive.
+- Describe results as reproducible within a measured spread. Do not describe a replay as deterministic.
+
+---
+
+## What `--speedup` Scales and What Stays in Wall-Clock Time
+
+`testrunner.py` divides the timers in the first table by `--speedup` (`S`). Everything in the second table runs in wall-clock time, so its weight in trace time grows by `S`. For example, a `2s` control-plane delay equals `72s` of trace time at `36x`.
+
+**Scaled by `1/S`:**
+
+| Timer | Notes |
+| :--- | :--- |
+| Workflow arrival offsets and pod execution durations | Durations have a floor of `--min-pod-duration` (`0.1s`). |
+| `activeDeadlineSeconds` | Rounded up to whole seconds, minimum `1s`. `testrunner.py` removes `ttlSecondsAfterFinished`. |
+| `kueue-optimizer.gke.io/pod-startup-delay-seconds` | Minimum `50ms`. Without this annotation a bound pod becomes `Ready` immediately. |
+| Kueue `waitForPodsReady` `timeout`, `recoveryTimeout`, `unscheduledTimeout` | Floor of `--wait-for-pods-ready-min-timeout` (`2s`) and cap of `50%` of `--duration`. Only scales when explicitly configured via CLI flags or scenario `Configuration`. Kueue's built-in default (`timeout=30m`) stays in wall-clock time when omitted. |
+| Kueue `waitForPodsReady` requeue backoff (`backoffBaseSeconds`, `backoffMaxSeconds`) | Whole seconds, minimum `1s`, which is `36s` of trace time at `36x`. Only scales when `waitForPodsReady` is explicitly configured. Kueue's built-in defaults (`60s`..`3600s`) stay in wall-clock time when omitted. |
+| Kueue `AdmissionFairSharing` `usageHalfLifeTime` and `usageSamplingInterval` | Floor of `0.5s`. Preemption-based Fair Sharing compares current usage and has no time decay. |
+| MultiKueue `workerLostTimeout` and `gcInterval` | Floor of `1s`. Only scales when explicitly configured via CLI flags or `management/infra.json` `Configuration`. Kueue's built-in defaults (`workerLostTimeout=15m`, `gcInterval=60s`) stay in wall-clock time when omitted. |
+
+**Not scaled (wall-clock time):**
+
+| Timer or delay | Notes |
+| :--- | :--- |
+| Control-plane latency per admission (create `Workload`, admit, remove the scheduling gate, bind, start, finish) | About `2s`–`3s` per admission wave. |
+| Job controller pod-failure backoff | `10s` after the first failed pod, `20s` after the second. |
+| `kube-scheduler` pod backoff and controller workqueue backoff | Kubernetes and controller-runtime defaults. |
+| Kueue requeue of inadmissible workloads | Kueue batches these requeues with a `1s` period by default. |
+| Pod deletion after eviction or preemption | KWOK deletes the pod immediately. The chamber does not simulate termination grace periods or checkpoint time. |
+| `creationTimestamp` resolution | `1s`. Workloads that arrive within the same compressed second can tie in FIFO order. `testrunner.py` spaces small batches (`<= 24` workflows) one second apart. |
+| Prometheus scrape interval | `10s`, or `2s` for replays planned for at most `120s`. |
+| Per-workload time fields, for example `kueue.x-k8s.io/max-exec-time-seconds` | The replay keeps their original values. |
+
+Effect on Kueue behavior that depends on time:
+
+- **`waitForPodsReady`:** When configured explicitly, a timeout fires at the right point in trace time. When omitted, Kueue's built-in `30m` default stays in wall-clock time (for example, `18h` of trace time at `36x`). Pods also become `Ready` immediately unless the trace sets a startup delay, and control-plane latency counts against the compressed timeout. Do not use a compressed chamber to tune a `waitForPodsReady` value that is close to the real pod startup time.
+- **Backoff:** `testrunner.py` scales the Kueue requeue backoff. It does not scale Kubernetes backoffs. A workload that fails and retries waits longer, in trace time, than it does in production.
+- **Fair-sharing decay:** `testrunner.py` scales the `AdmissionFairSharing` half-life, but the sampling interval has a floor of `0.5s` of wall-clock time. Keep the scaled half-life well above that floor.
+- **Preemption timing:** An eviction costs less than in production because pods terminate immediately. A re-admission costs more because control-plane latency does not shrink. Configurations with a high preemption rate show the largest bias and the largest run-to-run spread.
+
+---
+
 ## Volatility Warning: Avoid `< 10 min` Chambers or `> 36x` Speedup on Typical Traces
 
 Empirical sweeps across `6h` traces (including [`testscenarios/sample-scrape`](testscenarios/sample-scrape/README.md) and contrasting pod-heavy, short-job, and bursty synthetic benchmarks) show that **below `10` wall-clock minutes — or above `~36x` speedup on a typical `6h` trace — both utilization and wait times become volatile and unrepresentative**:

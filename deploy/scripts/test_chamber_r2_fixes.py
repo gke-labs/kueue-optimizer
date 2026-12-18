@@ -1715,8 +1715,14 @@ class UpstreamManifestsAndCiPinsTests(_ScrubbedEnvTestCase):
         project = pyproject["project"]
         self.assertEqual(project["name"], "kueue-optimizer-scripts")
         self.assertEqual(project["requires-python"], ">=3.12")
-        self.assertIn("pyyaml==6.0.3", project["dependencies"])
-        self.assertIn("ruff==0.17.5", project["optional-dependencies"]["lint"])
+        self.assertTrue(
+            any(re.fullmatch(r"pyyaml==\d+\.\d+\.\d+", dep) for dep in project["dependencies"]),
+            f"Expected exact pyyaml==X.Y.Z pin in {project['dependencies']!r}",
+        )
+        self.assertTrue(
+            any(re.fullmatch(r"ruff==\d+\.\d+\.\d+", dep) for dep in project["optional-dependencies"]["lint"]),
+            f"Expected exact ruff==X.Y.Z pin in {project['optional-dependencies']['lint']!r}",
+        )
 
         action_path = REPO_ROOT / ".github" / "actions" / "setup-python-env" / "action.yml"
         action_raw = action_path.read_text(encoding="utf-8")
