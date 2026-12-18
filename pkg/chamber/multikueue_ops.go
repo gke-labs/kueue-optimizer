@@ -17,6 +17,7 @@ package chamber
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -359,8 +360,12 @@ func ConfigureMultiKueueFederation(
 		return nil, err
 	}
 	if err := mgrCC.ApplyAndWaitQueues(ctx, mgrQueueDocs, readinessTimeout); err != nil {
-		diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		diagRep, diagErr := VerifyMultiKueueConnectivity(diagCtx, federation)
+		if (ctx != nil && errors.Is(ctx.Err(), context.Canceled)) || errors.Is(err, context.Canceled) {
+			return nil, err
+		}
+		const diagTimeout = 10 * time.Second
+		diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), diagTimeout)
+		diagRep, diagErr := verifyMultiKueueConnectivity(diagCtx, federation, k8sclient.FastFailRequestOptions(min(diagTimeout, 5*time.Second)))
 		diagCancel()
 		diagStr := ""
 		if diagErr != nil {

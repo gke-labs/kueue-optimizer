@@ -406,17 +406,18 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 }
 
 // AdoptExistingRegistryNodePort inspects only this chamber's own kwok-registry Service
-// (never listing unrelated namespaces' Services or printing collision warnings) and updates
-// the manager's effective registry port if a NodePort is already assigned and no explicit
-// registry port was configured. In all cases it marks the registry port resolved so later
-// calls such as EnsureRegistryConnection do not fall back to a cluster-wide Service list.
+// (never listing unrelated namespaces' Services or printing collision warnings) and adopts
+// its live NodePort whenever one is assigned (including when --registry-port was set,
+// matching assignRegistryPortsFromServices). It records that adoption was attempted so
+// EnsureRegistryConnection does not fall back to a cluster-wide Service list, while setting
+// registryPortResolved only when an existing Service NodePort was actually adopted so a
+// subsequent DeployChamber or StageRegistryOnly still runs cluster-wide collision checks
+// when the Service does not exist.
 func (m *ChamberManager) AdoptExistingRegistryNodePort(ctx context.Context) int {
-	curPort := m.EffectiveRegistryPort()
-	if m.explicitRegistryPort != nil {
-		m.setRegistryPort(curPort, true)
-		return curPort
-	}
-	chosen := curPort
+	var (
+		chosen  int
+		adopted bool
+	)
 	if host, err := m.EnsureHostClient(); err == nil && host != nil && host.Clientset() != nil {
 		svcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		svc, getErr := host.Clientset().CoreV1().Services(m.ChamberNamespace).Get(svcCtx, "kwok-registry", metav1.GetOptions{})
@@ -425,13 +426,21 @@ func (m *ChamberManager) AdoptExistingRegistryNodePort(ctx context.Context) int 
 			for _, p := range svc.Spec.Ports {
 				if p.NodePort > 0 {
 					chosen = int(p.NodePort)
+					adopted = true
 					break
 				}
 			}
 		}
 	}
-	m.setRegistryPort(chosen, true)
-	return chosen
+	m.mu.Lock()
+	m.registryPortAdoptAttempted = true
+	if adopted {
+		m.RegistryPort = chosen
+		m.registryPortResolved = true
+	}
+	result := m.RegistryPort
+	m.mu.Unlock()
+	return result
 }
 
 // ResolveClusterRegistryPort inspects all host Services to reuse an existing kwok-registry NodePort
@@ -539,9 +548,9 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 		return fmt.Sprintf("localhost:%d", m.EffectiveRegistryPort()), nil
 	}
 	m.mu.Lock()
-	resolved := m.registryPortResolved
+	skipClusterResolve := m.registryPortResolved || m.registryPortAdoptAttempted
 	m.mu.Unlock()
-	if _, err := m.ResolveClusterRegistryPort(ctx, !resolved); err != nil {
+	if _, err := m.ResolveClusterRegistryPort(ctx, !skipClusterResolve); err != nil {
 		return "", err
 	}
 	if timeout <= 0 {

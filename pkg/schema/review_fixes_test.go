@@ -318,3 +318,127 @@ func TestPass7SchemaFixes(t *testing.T) {
 		t.Fatalf("NewSyncWriter lost writes: got %d lines, want 320", lines)
 	}
 }
+
+type uncomparableSliceWriter []byte
+
+func (uncomparableSliceWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestNewSyncWriterPair(t *testing.T) {
+	// (a) Aliased *bytes.Buffer shares a single wrapper and survives concurrent writes under -race.
+	var shared bytes.Buffer
+	a, b := NewSyncWriterPair(&shared, &shared)
+	if a == nil || a != b {
+		t.Fatalf("expected aliased buffer to share a single syncWriter, got a=%p b=%p", a, b)
+	}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 25 {
+				_, _ = fmt.Fprintf(a, "a-%d-%d\n", id, j)
+			}
+		}(i)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 25 {
+				_, _ = fmt.Fprintf(b, "b-%d-%d\n", id, j)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if lines := strings.Count(shared.String(), "\n"); lines != 400 {
+		t.Fatalf("NewSyncWriterPair lost writes: got %d lines, want 400", lines)
+	}
+
+	// (b) Existing *syncWriter paired with raw aliased buffer (either order) or a second wrapper.
+	var buf bytes.Buffer
+	sw := NewSyncWriter(&buf)
+	if x, y := NewSyncWriterPair(sw, &buf); x != sw || y != sw {
+		t.Fatalf("expected (NewSyncWriter(&buf), &buf) to reuse sw")
+	}
+	if x, y := NewSyncWriterPair(&buf, sw); x != sw || y != sw {
+		t.Fatalf("expected (&buf, NewSyncWriter(&buf)) to reuse sw")
+	}
+	sw2 := &syncWriter{w: &buf}
+	if x, y := NewSyncWriterPair(sw, sw2); x != sw || y != sw {
+		t.Fatalf("expected separately wrapped aliased buffers to share a single syncWriter")
+	}
+
+	// (c) Distinct buffers stay distinct.
+	var buf1, buf2 bytes.Buffer
+	if x, y := NewSyncWriterPair(&buf1, &buf2); x == nil || y == nil || x == y {
+		t.Fatalf("expected distinct buffers to get distinct wrappers")
+	}
+
+	// (d) Uncomparable io.Writer values must not panic.
+	u1, u2 := uncomparableSliceWriter{}, uncomparableSliceWriter{}
+	if x, y := NewSyncWriterPair(u1, u2); x == nil || y == nil {
+		t.Fatalf("expected non-nil wrappers for uncomparable writers")
+	}
+
+	// (e) Nil inputs remain nil.
+	if x, y := NewSyncWriterPair(nil, nil); x != nil || y != nil {
+		t.Fatalf("expected (nil, nil), got (%v, %v)", x, y)
+	}
+	if x, y := NewSyncWriterPair(nil, &buf1); x != nil || y == nil {
+		t.Fatalf("expected (nil, non-nil), got (%v, %v)", x, y)
+	}
+	if x, y := NewSyncWriterPair(&buf1, nil); x == nil || y != nil {
+		t.Fatalf("expected (non-nil, nil), got (%v, %v)", x, y)
+	}
+}
+
+func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
+	t0 := 1767225600.0
+	// Unenriched pods: excluded owners/workloads match only exact names, never "<name>-" prefixes.
+	unenriched := []InitialPodEntry{
+		{Namespace: "ns1", PodName: "train", EvEpoch: 0, Payload: map[string]any{}},
+		{Namespace: "ns1", PodName: "train-2-abc", EvEpoch: 0, Payload: map[string]any{}},
+		{Namespace: "ns1", PodName: "train-helper", EvEpoch: 0, Payload: map[string]any{}},
+		{Namespace: "ns1", PodName: "unlinked-2-abc", EvEpoch: 0, Payload: map[string]any{}},
+		{Namespace: "ns1", PodName: "pending-0", EvEpoch: 0, Payload: map[string]any{}},
+	}
+	qual, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+		T0Epoch:                       t0,
+		EffectiveStartEpoch:           t0,
+		NotAdmittedWorkflowNames:      []NamespaceNameKey{{Namespace: "ns1", Name: "pending"}},
+		ExcludedOwnerNames:            []NamespaceNameKey{{Namespace: "ns1", Name: "train"}},
+		ExcludedOwnerNamesAnyWorkload: []NamespaceNameKey{{Namespace: "ns1", Name: "unlinked"}},
+		PodIncarnations:               unenriched,
+	})
+	if err != nil {
+		t.Fatalf("FilterInitialRunningPods(unenriched): %v", err)
+	}
+	gotNames := make([]string, 0, len(qual))
+	for _, p := range qual {
+		gotNames = append(gotNames, p.PodName)
+	}
+	want := "train-2-abc,train-helper,unlinked-2-abc"
+	if got := strings.Join(gotNames, ","); got != want {
+		t.Fatalf("unenriched qualifying pods = %q, want %q", got, want)
+	}
+
+	// Enriched pods: distinct workloadName survives ExcludedOwnerNames, is dropped by ExcludedWorkloadNames
+	// or ExcludedOwnerNamesAnyWorkload.
+	enriched := []InitialPodEntry{
+		{Namespace: "ns1", PodName: "foo-old-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo", "workloadName": "job-foo-old"}},
+		{Namespace: "ns1", PodName: "foo-new-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo", "workloadName": "job-foo-new"}},
+		{Namespace: "ns1", PodName: "foo-nowl-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo"}},
+		{Namespace: "ns1", PodName: "unlinked-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "unlinked", "workloadName": "job-unlinked-1"}},
+	}
+	qualEnr, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+		T0Epoch:                       t0,
+		EffectiveStartEpoch:           t0,
+		ExcludedWorkloadNames:         []NamespaceNameKey{{Namespace: "ns1", Name: "job-foo-old"}},
+		ExcludedOwnerNames:            []NamespaceNameKey{{Namespace: "ns1", Name: "foo"}},
+		ExcludedOwnerNamesAnyWorkload: []NamespaceNameKey{{Namespace: "ns1", Name: "unlinked"}},
+		PodIncarnations:               enriched,
+	})
+	if err != nil {
+		t.Fatalf("FilterInitialRunningPods(enriched): %v", err)
+	}
+	if len(qualEnr) != 1 || qualEnr[0].PodName != "foo-new-0" {
+		t.Fatalf("enriched qualifying pods = %+v, want only foo-new-0", qualEnr)
+	}
+}

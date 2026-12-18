@@ -455,8 +455,7 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	if opts.ErrOut == nil {
 		opts.ErrOut = os.Stderr
 	}
-	opts.ErrOut = schema.NewSyncWriter(opts.ErrOut)
-	opts.LogOut = schema.NewSyncWriter(opts.LogOut)
+	opts.ErrOut, opts.LogOut = schema.NewSyncWriterPair(opts.ErrOut, opts.LogOut)
 
 	results := make(map[string]*ChamberMetricsPayload, len(jobs))
 	var resMu sync.Mutex

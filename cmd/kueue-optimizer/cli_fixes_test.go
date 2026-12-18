@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -35,6 +36,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/runner"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // Regression test for cli_build_docs F1: invoking chamber render from a CWD outside
@@ -688,5 +690,279 @@ func TestPass7CLIFixes(t *testing.T) {
 		if code != 2 || !strings.Contains(stderr, "--worker-namespaces") {
 			t.Errorf("multikueue-metrics --worker-namespaces '': got code=%d stderr=%q, want exit 2", code, stderr)
 		}
+	})
+}
+
+func TestPass8CLIFixes(t *testing.T) {
+	// 1. (#12) metrics and multikueue-metrics reject invalid epochs/query-end-epoch/step with exit 2
+	//    while preserving valid query-end-epoch defaults, equality, greater-than, and contract clamping.
+	t.Run("metrics_and_multikueue_metrics_exit_2_validation", func(t *testing.T) {
+		type badCase struct {
+			name    string
+			args    []string
+			wantSub string
+		}
+		baseMetrics := []string{"metrics", "--namespace", "ch", "--jobset-count", "1", "--total-pods", "1"}
+		withMetrics := func(extra ...string) []string {
+			return append(append([]string(nil), baseMetrics...), extra...)
+		}
+		withMK := func(extra ...string) []string {
+			return append([]string{"multikueue-metrics"}, extra...)
+		}
+
+		badCases := []badCase{
+			{"metrics_end_lt_start", withMetrics("--start-epoch", "20", "--end-epoch", "10"), "end_epoch"},
+			{"metrics_start_nan", withMetrics("--start-epoch", "NaN", "--end-epoch", "10"), "start_epoch"},
+			{"metrics_start_pos_inf", withMetrics("--start-epoch", "+Inf", "--end-epoch", "10"), "start_epoch"},
+			{"metrics_start_neg_inf", withMetrics("--start-epoch=-Inf", "--end-epoch", "10"), "start_epoch"},
+			{"metrics_end_nan", withMetrics("--start-epoch", "10", "--end-epoch", "NaN"), "end_epoch"},
+			{"metrics_end_pos_inf", withMetrics("--start-epoch", "10", "--end-epoch", "+Inf"), "end_epoch"},
+			{"metrics_end_neg_inf", withMetrics("--start-epoch", "10", "--end-epoch=-Inf"), "end_epoch"},
+			{"metrics_query_end_nan", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "NaN"), "query_end_epoch"},
+			{"metrics_query_end_pos_inf", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "+Inf"), "query_end_epoch"},
+			{"metrics_query_end_neg_inf", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch=-Inf"), "query_end_epoch"},
+			{"metrics_step_zero", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step", "0"), "step"},
+			{"metrics_step_neg", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step=-1"), "step"},
+			{"metrics_step_nan", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step", "NaN"), "step"},
+			{"metrics_step_pos_inf", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step", "+Inf"), "step"},
+			{"metrics_step_neg_inf", withMetrics("--start-epoch", "10", "--end-epoch", "20", "--step=-Inf"), "step"},
+
+			{"mk_end_lt_start", withMK("--start-epoch", "20", "--end-epoch", "10"), "end_epoch"},
+			{"mk_start_nan", withMK("--start-epoch", "NaN", "--end-epoch", "10"), "start_epoch"},
+			{"mk_start_pos_inf", withMK("--start-epoch", "+Inf", "--end-epoch", "10"), "start_epoch"},
+			{"mk_start_neg_inf", withMK("--start-epoch=-Inf", "--end-epoch", "10"), "start_epoch"},
+			{"mk_end_nan", withMK("--start-epoch", "10", "--end-epoch", "NaN"), "end_epoch"},
+			{"mk_end_pos_inf", withMK("--start-epoch", "10", "--end-epoch", "+Inf"), "end_epoch"},
+			{"mk_end_neg_inf", withMK("--start-epoch", "10", "--end-epoch=-Inf"), "end_epoch"},
+			{"mk_query_end_nan", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "NaN"), "query_end_epoch"},
+			{"mk_query_end_pos_inf", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "+Inf"), "query_end_epoch"},
+			{"mk_query_end_neg_inf", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch=-Inf"), "query_end_epoch"},
+			{"mk_query_end_lt_end_int", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "19"), "query_end_epoch"},
+			{"mk_query_end_lt_end_frac", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "19.5"), "query_end_epoch"},
+			{"mk_query_end_lt_end_zero", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "0"), "query_end_epoch"},
+			{"mk_query_end_lt_end_neg", withMK("--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch=-1"), "query_end_epoch"},
+			{"mk_step_zero", withMK("--start-epoch", "10", "--end-epoch", "20", "--step", "0"), "step"},
+			{"mk_step_neg", withMK("--start-epoch", "10", "--end-epoch", "20", "--step=-1"), "step"},
+			{"mk_step_nan", withMK("--start-epoch", "10", "--end-epoch", "20", "--step", "NaN"), "step"},
+			{"mk_step_pos_inf", withMK("--start-epoch", "10", "--end-epoch", "20", "--step", "+Inf"), "step"},
+			{"mk_step_neg_inf", withMK("--start-epoch", "10", "--end-epoch", "20", "--step=-Inf"), "step"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				code, stdout, stderr := runCLI(t, tc.args...)
+				if code != 2 || !strings.Contains(stderr, tc.wantSub) {
+					t.Errorf("args %v: got code=%d stdout=%q stderr=%q, want exit 2 containing %q",
+						tc.args, code, stdout, stderr, tc.wantSub)
+				}
+			})
+		}
+
+		// Valid cases run against an empty mock Prometheus server + snapshot JSON so exit 0
+		// proves none are falsely rejected.
+		promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if strings.HasSuffix(r.URL.Path, "/query_range") {
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[]}}`))
+		}))
+		defer promSrv.Close()
+		snapPath := filepath.Join(t.TempDir(), "snap.json")
+		mustWriteFile(t, snapPath, `{"nodes":[],"workloads":[]}`, 0o600)
+
+		validCases := []struct {
+			name string
+			args []string
+		}{
+			{"metrics_omitted_query_end", withMetrics("--prometheus-url", promSrv.URL, "--cluster-snapshot-json", snapPath, "--start-epoch", "10", "--end-epoch", "20")},
+			{"metrics_zero_query_end", withMetrics("--prometheus-url", promSrv.URL, "--cluster-snapshot-json", snapPath, "--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "0")},
+			{"metrics_equal_query_end", withMetrics("--prometheus-url", promSrv.URL, "--cluster-snapshot-json", snapPath, "--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "20")},
+			{"metrics_greater_query_end", withMetrics("--prometheus-url", promSrv.URL, "--cluster-snapshot-json", snapPath, "--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "25")},
+			{"metrics_clamped_query_end", withMetrics("--prometheus-url", promSrv.URL, "--cluster-snapshot-json", snapPath, "--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "15")},
+			{"metrics_equal_start_end", withMetrics("--prometheus-url", promSrv.URL, "--cluster-snapshot-json", snapPath, "--start-epoch", "20", "--end-epoch", "20")},
+			{"mk_omitted_query_end", withMK("--manager-namespace", "", "--worker-namespaces", "w1", "--worker-prometheus-urls", promSrv.URL, "--worker-snapshot-jsons", snapPath, "--start-epoch", "10", "--end-epoch", "20")},
+			{"mk_equal_query_end", withMK("--manager-namespace", "", "--worker-namespaces", "w1", "--worker-prometheus-urls", promSrv.URL, "--worker-snapshot-jsons", snapPath, "--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "20")},
+			{"mk_equal_frac_query_end", withMK("--manager-namespace", "", "--worker-namespaces", "w1", "--worker-prometheus-urls", promSrv.URL, "--worker-snapshot-jsons", snapPath, "--start-epoch", "10", "--end-epoch", "20.5", "--query-end-epoch", "20.5")},
+			{"mk_greater_query_end", withMK("--manager-namespace", "", "--worker-namespaces", "w1", "--worker-prometheus-urls", promSrv.URL, "--worker-snapshot-jsons", snapPath, "--start-epoch", "10", "--end-epoch", "20", "--query-end-epoch", "25")},
+			{"mk_zero_all_epochs", withMK("--manager-namespace", "", "--worker-namespaces", "w1", "--worker-prometheus-urls", promSrv.URL, "--worker-snapshot-jsons", snapPath, "--start-epoch", "0", "--end-epoch", "0", "--query-end-epoch", "0")},
+			{"mk_equal_start_end", withMK("--manager-namespace", "", "--worker-namespaces", "w1", "--worker-prometheus-urls", promSrv.URL, "--worker-snapshot-jsons", snapPath, "--start-epoch", "20", "--end-epoch", "20")},
+		}
+		for _, tc := range validCases {
+			t.Run(tc.name, func(t *testing.T) {
+				code, _, stderr := runCLI(t, tc.args...)
+				if code != 0 {
+					t.Errorf("args %v: got code=%d stderr=%q, want exit 0", tc.args, code, stderr)
+				}
+			})
+		}
+	})
+
+	// 2. (#13) validateTestrunnerCLIArgs ignores all ambient environment variables without mutating os env.
+	t.Run("validate_testrunner_cli_args_ignores_ambient_env", func(t *testing.T) {
+		tmp := t.TempDir()
+		scrapeDir := filepath.Join(tmp, "scrape-out")
+		outsideDict := filepath.Join(tmp, "dict.txt")
+		insideDict := filepath.Join(scrapeDir, "dict.txt")
+
+		poisonEnv := map[string]string{
+			runner.HashSaltEnv:         "short",
+			runner.ScrapeIntervalEnv:   "15s",
+			"CLUSTER_SCRAPER_INTERVAL": "0",
+			"CLEANUP":                  "true",
+			"CLEANUP_WORKLOADS":        "true",
+			"NO_CLEANUP":               "true",
+			"DRY_RUN":                  "true",
+			"LOCAL_APISERVER_PORT":     "not-an-int",
+			"CHAMBER_RESOURCE_PROFILE": "bogus-profile",
+			"SCRAPE_OUTPUT_DIR":        filepath.Join(tmp, "ambient-scrape"),
+			"SCENARIO_DIR":             filepath.Join(tmp, "ambient-scenario"),
+			"NAMESPACE":                "INVALID_NS",
+			"WORKLOAD_NAMESPACE":       "INVALID_WL",
+			"QUEUEING_MODE":            "BogusMode",
+			"QUEUEING_STRATEGY":        "BogusStrategy",
+			"FAIR_SHARING_STRATEGIES":  "BogusFS",
+			"AFS_USAGE_HALF_LIFE":      "bogus",
+			"AFS_SAMPLING_INTERVAL":    "bogus",
+			"AFS_RESOURCE_WEIGHTS":     "bogus",
+			"PAUSE_IMAGE":              "example.invalid/pause:ambient",
+			"REGISTRY_MEMORY_LIMIT":    "not-a-qty",
+			"KUEUE_IMAGE":              "example.invalid/kueue:ambient",
+			"KUEUE_BUILD_DIR":          filepath.Join(tmp, "ambient-kueue"),
+			"KUEUE_FEATURE_GATES":      "Bad=maybe",
+			"INFRA_PODS_NAMESPACE":     "INVALID_INFRA",
+			"CLUSTER_SCRAPER_BIN":      filepath.Join(tmp, "ambient-scraper"),
+			"KUEUE_OPTIMIZER_ROOT":     filepath.Join(tmp, "missing-root"),
+		}
+
+		// Verify defaultTestrunnerOptionsWithoutEnv matches clean runner.DefaultTestrunnerOptions
+		// (modulo root-derived paths) when every testrunner env var is cleared.
+		t.Run("matches_clean_runner_defaults", func(t *testing.T) {
+			for k := range poisonEnv {
+				t.Setenv(k, "")
+			}
+			want := runner.DefaultTestrunnerOptions()
+			want.ScenarioDir = filepath.Join("testscenarios", "demo")
+			want.ScraperBin = "cluster-scraper"
+			want.RootDir = ""
+			got := defaultTestrunnerOptionsWithoutEnv()
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("defaultTestrunnerOptionsWithoutEnv drifted from runner.DefaultTestrunnerOptions:\ngot:  %+v\nwant: %+v", got, want)
+			}
+		})
+
+		for k, v := range poisonEnv {
+			t.Setenv(k, v)
+		}
+
+		opts, _, helpShown, err := parseTestrunnerArgsWithEnv(nil, false)
+		if err != nil || helpShown {
+			t.Fatalf("parseTestrunnerArgsWithEnv(nil, false): help=%v err=%v", helpShown, err)
+		}
+		if opts.ScrapeIntervalExplicit || opts.Port != schema.DefaultAPIServerPort || opts.Cleanup ||
+			opts.CleanupWorkloads || opts.NoCleanup || opts.ScrapeIntervalSec != "30s" ||
+			opts.ResourceProfile != schema.DefaultResourceProfile || opts.ScrapeOutputDir != "" {
+			t.Fatalf("ambient env leaked into isolated parsed opts: %+v", opts)
+		}
+
+		validArgs := [][]string{
+			{},
+			{"--speedup", "2", "--no-skip-initial-offset", "--scrape-output-dir", scrapeDir, "--scrape-hash-names"},
+			{"--scrape-output-dir", scrapeDir, "--scrape-full-anonymization", "--scrape-hash-all-labels", "--scrape-allow-plain-labels", "app", "--scrape-hash-label-keys", "--scrape-dictionary-file", outsideDict},
+			{"--cleanup-workloads"},
+			{"--cleanup-after"},
+		}
+		for _, args := range validArgs {
+			if err := validateTestrunnerCLIArgs(args); err != nil {
+				t.Errorf("validateTestrunnerCLIArgs(%v) rejected valid args under poisoned env: %v", args, err)
+			}
+		}
+
+		invalidArgs := [][]string{
+			{"--speedup", "-1"},
+			{"--speedup", "0"},
+			{"--scrape-interval-sec", "0"},
+			{"--scrape-interval-sec", "-5s"},
+			{"--scrape-dictionary-file", outsideDict},
+			{"--scrape-output-dir", scrapeDir, "--scrape-hash-all-labels"},
+			{"--scrape-output-dir", scrapeDir, "--scrape-hash-names", "--scrape-dictionary-file", insideDict},
+			{"--scrape-output-dir", scrapeDir, "--scrape-hash-names", "--extension", "ext.yaml"},
+			{"--cleanup-after", "--no-watch"},
+		}
+		for _, args := range invalidArgs {
+			if err := validateTestrunnerCLIArgs(args); err == nil {
+				t.Errorf("validateTestrunnerCLIArgs(%v) = nil under poisoned env, want error", args)
+			}
+		}
+
+		// Confirm process environment was not mutated.
+		if got := os.Getenv(runner.HashSaltEnv); got != "short" {
+			t.Errorf("%s was mutated to %q, want %q", runner.HashSaltEnv, got, "short")
+		}
+	})
+
+	// 3. (#14) chamber local-kubeconfig prints the normalized API server port (16443) when port is 0.
+	t.Run("chamber_local_kubeconfig_prints_normalized_port", func(t *testing.T) {
+		pkiData := make(map[string][]byte, len(schema.PKIRequiredKeys))
+		for _, k := range schema.PKIRequiredKeys {
+			pkiData[k] = []byte("dummy-" + k)
+		}
+		pkiData["kubeconfig"] = []byte("apiVersion: v1\nkind: Config\nclusters:\n- name: kwok\n  cluster:\n    server: https://kwok-kube-apiserver:6443\n")
+		secretJSON, err := json.Marshal(map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]any{"name": schema.PKISecretName, "namespace": "ch-kc8"},
+			"data":       pkiData,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api/v1/namespaces/ch-kc8/secrets/"+schema.PKISecretName {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(secretJSON)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		t.Setenv("KUBECONFIG", writeTestKubeconfig(t, srv.URL))
+		t.Setenv("LOCAL_PROMETHEUS_PORT", "")
+		t.Setenv("LOCAL_REGISTRY_PORT", "")
+		t.Setenv("LOCAL_APISERVER_PORT", "")
+
+		checkCase := func(t *testing.T, wantServer string, args ...string) {
+			t.Helper()
+			outPath := filepath.Join(t.TempDir(), "kwok.kubeconfig")
+			fullArgs := append([]string{"chamber", "local-kubeconfig", "--namespace", "ch-kc8", "--out", outPath}, args...)
+			code, stdout, stderr := runCLI(t, fullArgs...)
+			if code != 0 {
+				t.Fatalf("args %v: got code=%d stdout=%q stderr=%q, want exit 0", fullArgs, code, stdout, stderr)
+			}
+			if !strings.Contains(stdout, wantServer) || strings.Contains(stdout, ":0") {
+				t.Errorf("stdout = %q, want %q and no ':0'", stdout, wantServer)
+			}
+			raw, err := os.ReadFile(outPath)
+			if err != nil {
+				t.Fatalf("read %s: %v", outPath, err)
+			}
+			if !strings.Contains(string(raw), wantServer) || strings.Contains(string(raw), ":0") {
+				t.Errorf("kubeconfig = %q, want %q and no ':0'", string(raw), wantServer)
+			}
+		}
+
+		t.Run("flag_port_zero", func(t *testing.T) {
+			checkCase(t, "https://127.0.0.1:16443", "--port", "0")
+		})
+		t.Run("env_port_zero", func(t *testing.T) {
+			t.Setenv("LOCAL_APISERVER_PORT", "0")
+			checkCase(t, "https://127.0.0.1:16443")
+		})
+		t.Run("explicit_nonzero_port", func(t *testing.T) {
+			checkCase(t, "https://127.0.0.1:16455", "--port", "16455")
+		})
 	})
 }

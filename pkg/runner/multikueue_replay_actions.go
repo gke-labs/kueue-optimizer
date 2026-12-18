@@ -90,8 +90,7 @@ func (s *multiKueueReplaySession) nodeTimelineSnapshot(key string) []map[string]
 }
 
 func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, clusterName string, down bool, wallElapsed float64) {
-	s.out = schema.NewSyncWriter(s.out)
-	s.errOut = schema.NewSyncWriter(s.errOut)
+	s.out, s.errOut = schema.NewSyncWriterPair(s.out, s.errOut)
 	runCtx := s.outageCtx
 	if runCtx == nil {
 		runCtx = ctx
@@ -180,7 +179,8 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 	for _, w := range s.activeInitialWLs[key] {
 		rawK := [2]string{w.Namespace, w.WorkloadName}
 		resK := s.resolveInitWLKey(key, rawK)
-		if !prog.Finished[resK] && !prog.CancelledInit[resK] && !prog.Finished[rawK] && !prog.CancelledInit[rawK] {
+		if !prog.Finished[resK] && !prog.CancelledInit[resK] && !prog.ResubmittedInit[resK] &&
+			!prog.Finished[rawK] && !prog.CancelledInit[rawK] && !prog.ResubmittedInit[rawK] {
 			activeInit = append(activeInit, w)
 		}
 	}

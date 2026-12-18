@@ -15,6 +15,7 @@
 package k8sclient
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -474,4 +476,358 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	} else if elapsed := time.Since(dialStart); elapsed > 2*time.Second {
 		t.Fatalf("hanging port-forward upgrade took %v, want bounded near 120ms (err=%v)", elapsed, dErr)
 	}
+}
+
+type deadlineRecordingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	deadlines []time.Time
+	closed    bool
+}
+
+func (c *deadlineRecordingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.deadlines = append(c.deadlines, t)
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineRecordingConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
+	readUpgradeHeader := func(c net.Conn) string {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		req, err := http.ReadRequest(bufio.NewReader(c))
+		_ = c.SetReadDeadline(time.Time{})
+		if err != nil {
+			return ""
+		}
+		return req.Header.Get("Upgrade")
+	}
+
+	// 1. WebSocket 403 -> SPDY fallback connects and stalls before HTTP 101: must time out near 120ms.
+	t.Run("spdy_fallback_stalled_before_101_times_out", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		spdySeen := make(chan struct{})
+		var spdyOnce sync.Once
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					upg := readUpgradeHeader(conn)
+					if strings.EqualFold(upg, "websocket") {
+						_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					}
+					spdyOnce.Do(func() { close(spdySeen) })
+					<-time.After(5 * time.Second)
+				}(c)
+			}
+		}()
+		u, _ := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/portforward")
+		dialer, err := newPortForwardDialerWithStop(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, u, nil)
+		if err != nil {
+			t.Fatalf("newPortForwardDialerWithStop: %v", err)
+		}
+		start := time.Now()
+		conn, _, dErr := dialer.Dial("portforward.k8s.io")
+		elapsed := time.Since(start)
+		if dErr == nil {
+			_ = conn.Close()
+			t.Fatal("expected SPDY fallback stall to time out")
+		}
+		select {
+		case <-spdySeen:
+		default:
+			t.Fatalf("expected SPDY fallback connection to be accepted before timeout (err=%v)", dErr)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("stalled SPDY fallback took %v, want bounded near 120ms (err=%v)", elapsed, dErr)
+		}
+	})
+
+	// 2. Closing stopCh mid-handshake interrupts stalled WebSocket handshake without waiting for Timeout.
+	t.Run("stopCh_interrupts_stalled_websocket_handshake", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		accepted := make(chan struct{})
+		var once sync.Once
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					_ = readUpgradeHeader(conn)
+					once.Do(func() { close(accepted) })
+					<-time.After(10 * time.Second)
+				}(c)
+			}
+		}()
+		stopCh := make(chan struct{})
+		u, _ := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/portforward")
+		dialer, err := newPortForwardDialerWithStop(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 10 * time.Second}, u, stopCh)
+		if err != nil {
+			t.Fatalf("newPortForwardDialerWithStop: %v", err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			conn, _, dErr := dialer.Dial("portforward.k8s.io")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			errCh <- dErr
+		}()
+		select {
+		case <-accepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for WebSocket TCP accept")
+		}
+		cancelAt := time.Now()
+		close(stopCh)
+		select {
+		case dErr := <-errCh:
+			if !errors.Is(dErr, context.Canceled) {
+				t.Fatalf("expected context.Canceled on stopCh close, got %v", dErr)
+			}
+			if elapsed := time.Since(cancelAt); elapsed > time.Second {
+				t.Fatalf("WebSocket stopCh abort took %v, want prompt return", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled WebSocket handshake did not abort on stopCh close")
+		}
+	})
+
+	// 3. Closing stopCh mid-handshake interrupts stalled SPDY fallback handshake promptly.
+	t.Run("stopCh_interrupts_stalled_spdy_fallback_handshake", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		spdyAccepted := make(chan struct{})
+		var once sync.Once
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					if strings.EqualFold(readUpgradeHeader(conn), "websocket") {
+						_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					}
+					once.Do(func() { close(spdyAccepted) })
+					<-time.After(10 * time.Second)
+				}(c)
+			}
+		}()
+		stopCh := make(chan struct{})
+		u, _ := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/portforward")
+		dialer, err := newPortForwardDialerWithStop(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 10 * time.Second}, u, stopCh)
+		if err != nil {
+			t.Fatalf("newPortForwardDialerWithStop: %v", err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			conn, _, dErr := dialer.Dial("portforward.k8s.io")
+			if conn != nil {
+				_ = conn.Close()
+			}
+			errCh <- dErr
+		}()
+		select {
+		case <-spdyAccepted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SPDY fallback TCP accept")
+		}
+		cancelAt := time.Now()
+		close(stopCh)
+		select {
+		case dErr := <-errCh:
+			// spdy.Negotiate formats client.Do errors with %v rather than %w, so also check text.
+			if dErr == nil || (!errors.Is(dErr, context.Canceled) && !strings.Contains(dErr.Error(), context.Canceled.Error())) {
+				t.Fatalf("expected context.Canceled on stopCh close, got %v", dErr)
+			}
+			if elapsed := time.Since(cancelAt); elapsed > time.Second {
+				t.Fatalf("SPDY stopCh abort took %v, want prompt return", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled SPDY fallback handshake did not abort on stopCh close")
+		}
+	})
+
+	// 4. Stalled non-101 SPDY error body also remains bounded by Timeout.
+	t.Run("spdy_stalled_error_body_times_out", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					if strings.EqualFold(readUpgradeHeader(conn), "websocket") {
+						_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\n")
+					<-time.After(5 * time.Second)
+				}(c)
+			}
+		}()
+		u, _ := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/portforward")
+		dialer, err := newPortForwardDialerWithStop(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, u, nil)
+		if err != nil {
+			t.Fatalf("newPortForwardDialerWithStop: %v", err)
+		}
+		start := time.Now()
+		if conn, _, dErr := dialer.Dial("portforward.k8s.io"); dErr == nil {
+			_ = conn.Close()
+			t.Fatal("expected stalled SPDY 500 body to fail")
+		} else if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("stalled SPDY 500 body took %v, want bounded near 120ms (err=%v)", elapsed, dErr)
+		}
+	})
+
+	// 5. Successful SPDY HTTP 101 clears the deadline and disarms stopCh watcher on the upgraded conn.
+	t.Run("successful_spdy_upgrade_clears_deadline_and_disarms_guard", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		serverDone := make(chan struct{})
+		defer close(serverDone)
+		go func() {
+			for {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					if strings.EqualFold(readUpgradeHeader(conn), "websocket") {
+						_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+						return
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n")
+					<-serverDone
+				}(c)
+			}
+		}()
+
+		var (
+			recMu sync.Mutex
+			rec   *deadlineRecordingConn
+		)
+		stopCh := make(chan struct{})
+		cfg := &rest.Config{
+			Host:    "http://" + ln.Addr().String(),
+			Timeout: 120 * time.Millisecond,
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				raw, dErr := (&net.Dialer{}).DialContext(ctx, network, addr)
+				if dErr != nil {
+					return nil, dErr
+				}
+				wrapped := &deadlineRecordingConn{Conn: raw}
+				recMu.Lock()
+				rec = wrapped
+				recMu.Unlock()
+				return wrapped, nil
+			},
+		}
+		u, _ := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/portforward")
+		dialer, err := newPortForwardDialerWithStop(cfg, u, stopCh)
+		if err != nil {
+			t.Fatalf("newPortForwardDialerWithStop: %v", err)
+		}
+		conn, proto, err := dialer.Dial("portforward.k8s.io")
+		if err != nil {
+			t.Fatalf("SPDY fallback Dial failed: %v", err)
+		}
+		defer conn.Close()
+		if proto != "portforward.k8s.io" {
+			t.Fatalf("negotiated proto = %q, want portforward.k8s.io", proto)
+		}
+
+		// Wait past the 120ms handshake timeout and close stopCh; upgraded conn must remain untouched.
+		time.Sleep(200 * time.Millisecond)
+		close(stopCh)
+		time.Sleep(30 * time.Millisecond)
+
+		recMu.Lock()
+		gotRec := rec
+		recMu.Unlock()
+		if gotRec == nil {
+			t.Fatal("expected custom Dial to be invoked for SPDY upgrade")
+		}
+		gotRec.mu.Lock()
+		deadlines := append([]time.Time(nil), gotRec.deadlines...)
+		wasClosed := gotRec.closed
+		gotRec.mu.Unlock()
+		if len(deadlines) < 2 || deadlines[0].IsZero() || !deadlines[len(deadlines)-1].IsZero() {
+			t.Fatalf("expected non-zero handshake deadline cleared to zero on HTTP 101; got %v", deadlines)
+		}
+		if wasClosed {
+			t.Fatal("upgraded SPDY net.Conn was closed after HTTP 101 by timeout or stopCh")
+		}
+		select {
+		case <-conn.CloseChan():
+			t.Fatal("upgraded SPDY httpstream.Connection closed unexpectedly after HTTP 101")
+		default:
+		}
+	})
+
+	// 6. Pre-closed stopCh fails immediately without dialing.
+	t.Run("preclosed_stopCh_skips_dial", func(t *testing.T) {
+		var dialCount atomic.Int32
+		stopCh := make(chan struct{})
+		close(stopCh)
+		u, _ := url.Parse("http://127.0.0.1:1/api/v1/namespaces/ch/pods/p/portforward")
+		dialer, err := newPortForwardDialerWithStop(&rest.Config{
+			Host: "http://127.0.0.1:1",
+			Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dialCount.Add(1)
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		}, u, stopCh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conn, _, dErr := dialer.Dial("portforward.k8s.io"); !errors.Is(dErr, context.Canceled) {
+			if conn != nil {
+				_ = conn.Close()
+			}
+			t.Fatalf("expected context.Canceled, got %v", dErr)
+		}
+		if dialCount.Load() != 0 {
+			t.Fatalf("expected 0 dials on pre-closed stopCh, got %d", dialCount.Load())
+		}
+	})
 }

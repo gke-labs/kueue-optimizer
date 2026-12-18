@@ -35,8 +35,11 @@ func validateMetricsEpochAndStep(startEpoch, endEpoch, step float64) error {
 	if math.IsNaN(startEpoch) || math.IsInf(startEpoch, 0) || math.IsNaN(endEpoch) || math.IsInf(endEpoch, 0) {
 		return fmt.Errorf("start_epoch (%v) and end_epoch (%v) must be finite", startEpoch, endEpoch)
 	}
+	if endEpoch < startEpoch {
+		return fmt.Errorf("end_epoch (%v) must be >= start_epoch (%v)", endEpoch, startEpoch)
+	}
 	if math.IsNaN(step) || math.IsInf(step, 0) || step <= 0 {
-		return fmt.Errorf("step (%v) must be > 0", step)
+		return fmt.Errorf("step (%v) must be finite and > 0", step)
 	}
 	return nil
 }
@@ -69,6 +72,10 @@ func runMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer)
 		return code
 	}
 	if err := validateMetricsEpochAndStep(opts.StartEpoch, opts.EndEpoch, opts.Step); err != nil {
+		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	if _, err := metrics.ResolveQueryEndEpoch(opts.EndEpoch, opts.QueryEndEpoch); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 2
 	}
@@ -242,6 +249,10 @@ func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr 
 	qEnd, err := metrics.ResolveMultiKueueQueryEndEpoch(collectOpts.EndEpoch, queryEndEpoch)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
+		return 2
+	}
+	if qEnd < collectOpts.EndEpoch {
+		fmt.Fprintf(stderr, "ERROR: query_end_epoch (%v) must be >= end_epoch (%v)\n", qEnd, collectOpts.EndEpoch)
 		return 2
 	}
 

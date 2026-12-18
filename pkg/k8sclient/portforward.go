@@ -15,13 +15,17 @@
 package k8sclient
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
@@ -34,11 +38,13 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 	streamhttp "k8s.io/streaming/pkg/httpstream"
+	streamspdy "k8s.io/streaming/pkg/httpstream/spdy"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -322,7 +328,114 @@ func shouldFallbackToSPDY(err error) bool {
 
 const defaultPortForwardDialTimeout = 15 * time.Second
 
-// upgradeTimeoutRoundTripper bounds only the HTTP upgrade dial/handshake (never the hijacked
+type (
+	upgradeGuardContextKey struct{}
+	spdyProxyContextKey    struct{}
+)
+
+// upgradeConnGuard tracks connections dialed during an in-flight HTTP upgrade handshake,
+// bounding post-connect reads/writes with deadline and closing them if aborted before HTTP 101.
+// Once disarmed (after HTTP 101), subsequent aborts never touch the upgraded connection.
+type upgradeConnGuard struct {
+	mu       sync.Mutex
+	deadline time.Time
+	conns    []net.Conn
+	aborted  bool
+	abortErr error
+	disarmed bool
+}
+
+func (g *upgradeConnGuard) track(c net.Conn) error {
+	if c == nil {
+		return nil
+	}
+	g.mu.Lock()
+	if g.aborted {
+		err := g.abortErr
+		g.mu.Unlock()
+		_ = c.Close()
+		return err
+	}
+	if g.disarmed {
+		g.mu.Unlock()
+		return nil
+	}
+	if !g.deadline.IsZero() {
+		if err := c.SetDeadline(g.deadline); err != nil {
+			g.mu.Unlock()
+			_ = c.Close()
+			return err
+		}
+	}
+	g.conns = append(g.conns, c)
+	g.mu.Unlock()
+	return nil
+}
+
+func (g *upgradeConnGuard) abort(err error) {
+	if err == nil {
+		err = context.Canceled
+	}
+	g.mu.Lock()
+	if g.disarmed || g.aborted {
+		g.mu.Unlock()
+		return
+	}
+	g.aborted = true
+	g.abortErr = err
+	conns := g.conns
+	g.conns = nil
+	g.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (g *upgradeConnGuard) disarm(clearDeadline bool) error {
+	g.mu.Lock()
+	if g.aborted {
+		err := g.abortErr
+		g.mu.Unlock()
+		return err
+	}
+	if g.disarmed {
+		g.mu.Unlock()
+		return nil
+	}
+	g.disarmed = true
+	conns := g.conns
+	g.conns = nil
+	g.mu.Unlock()
+	if clearDeadline {
+		var firstErr error
+		for _, c := range conns {
+			if err := c.SetDeadline(time.Time{}); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if firstErr != nil {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			return firstErr
+		}
+	}
+	return nil
+}
+
+type cleanupReadCloser struct {
+	io.ReadCloser
+	once    sync.Once
+	cleanup func()
+}
+
+func (c *cleanupReadCloser) Close() error {
+	c.once.Do(c.cleanup)
+	return c.ReadCloser.Close()
+}
+
+// upgradeTimeoutRoundTripper bounds only the HTTP upgrade dial/handshake (including stalled
+// post-connect writes/reads before HTTP 101 and any non-101 error body, never the hijacked
 // long-lived WebSocket or SPDY stream) and aborts promptly when stopCh closes.
 type upgradeTimeoutRoundTripper struct {
 	base    http.RoundTripper
@@ -330,23 +443,282 @@ type upgradeTimeoutRoundTripper struct {
 	stopCh  <-chan struct{}
 }
 
-func (u *upgradeTimeoutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	dCtx, cancel := context.WithTimeout(req.Context(), u.timeout)
-	defer cancel()
-	if u.stopCh != nil {
-		go func() {
-			select {
-			case <-u.stopCh:
-				cancel()
-			case <-dCtx.Done():
-			}
-		}()
+func (u *upgradeTimeoutRoundTripper) isStopped() bool {
+	if u.stopCh == nil {
+		return false
 	}
-	return u.base.RoundTrip(req.Clone(dCtx))
+	select {
+	case <-u.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (u *upgradeTimeoutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if u.isStopped() {
+		return nil, context.Canceled
+	}
+	var (
+		dCtx   context.Context
+		cancel context.CancelFunc
+	)
+	if u.timeout > 0 {
+		dCtx, cancel = context.WithTimeout(req.Context(), u.timeout)
+	} else {
+		dCtx, cancel = context.WithCancel(req.Context())
+	}
+	deadline, _ := dCtx.Deadline()
+	guard := &upgradeConnGuard{deadline: deadline}
+	dCtx = context.WithValue(dCtx, upgradeGuardContextKey{}, guard)
+	// gorilla/websocket reports its dialed net.Conn via httptrace.ClientTrace.GotConn even though
+	// client-go's websocket.RoundTripper does not expose a custom NetDialContext hook; tracking it
+	// lets stopCh close abort a stalled post-connect WebSocket handshake without waiting for deadline.
+	dCtx = httptrace.WithClientTrace(dCtx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			_ = guard.track(info.Conn)
+		},
+	})
+	go func() {
+		if u.stopCh == nil {
+			<-dCtx.Done()
+			guard.abort(context.Cause(dCtx))
+			return
+		}
+		select {
+		case <-u.stopCh:
+			guard.abort(context.Canceled)
+			cancel()
+		case <-dCtx.Done():
+			guard.abort(context.Cause(dCtx))
+		}
+	}()
+
+	resp, err := u.base.RoundTrip(req.Clone(dCtx))
+	if err != nil {
+		abortErr := guard.disarm(false)
+		ctxErr := context.Cause(dCtx)
+		cancel()
+		if abortErr != nil {
+			return nil, abortErr
+		}
+		if u.isStopped() {
+			return nil, context.Canceled
+		}
+		if errors.Is(ctxErr, context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+		}
+		return nil, err
+	}
+	if resp != nil && resp.StatusCode == http.StatusSwitchingProtocols {
+		// Disarm and clear deadlines strictly before canceling dCtx so the watcher goroutine
+		// cannot close the upgraded connection once HTTP 101 has completed.
+		if abortErr := guard.disarm(true); abortErr != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			cancel()
+			return nil, abortErr
+		}
+		cancel()
+		return resp, nil
+	}
+	// Keep the guard armed while the caller reads a non-101 error body (e.g. spdy.NewConnection).
+	if resp != nil && resp.Body != nil && resp.Body != http.NoBody {
+		resp.Body = &cleanupReadCloser{
+			ReadCloser: resp.Body,
+			cleanup: func() {
+				_ = guard.disarm(false)
+				cancel()
+			},
+		}
+		return resp, nil
+	}
+	_ = guard.disarm(false)
+	cancel()
+	return resp, nil
 }
 
 func (u *upgradeTimeoutRoundTripper) WrappedRoundTripper() http.RoundTripper {
 	return u.base
+}
+
+func dialHTTPProxyTunnel(
+	ctx context.Context,
+	dial func(ctx context.Context, network, addr string) (net.Conn, error),
+	proxyURL *url.URL,
+	tlsConfig *tls.Config,
+	targetAddr string,
+) (net.Conn, error) {
+	proxyHost := proxyURL.Hostname()
+	proxyPort := proxyURL.Port()
+	if proxyPort == "" {
+		if strings.EqualFold(proxyURL.Scheme, "https") {
+			proxyPort = "443"
+		} else {
+			proxyPort = "80"
+		}
+	}
+	conn, err := dial(ctx, "tcp", net.JoinHostPort(proxyHost, proxyPort))
+	if err != nil {
+		return nil, err
+	}
+	if strings.EqualFold(proxyURL.Scheme, "https") {
+		var pTLS *tls.Config
+		if tlsConfig != nil {
+			pTLS = tlsConfig.Clone()
+		} else {
+			pTLS = &tls.Config{}
+		}
+		if pTLS.ServerName == "" {
+			pTLS.ServerName = proxyHost
+		}
+		tConn := tls.Client(conn, pTLS)
+		if err := tConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tConn
+	}
+	hdr := make(http.Header)
+	if proxyURL.User != nil {
+		pass, _ := proxyURL.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pass))
+		hdr.Set("Proxy-Authorization", "Basic "+cred)
+	}
+	connectReq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: targetAddr},
+		Host:   targetAddr,
+		Header: hdr,
+	}
+	if err := connectReq.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, connectReq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	br.Reset(bytes.NewReader(nil))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("CONNECT request to %s returned response: %s", proxyURL.Redacted(), resp.Status)
+	}
+	return conn, nil
+}
+
+type proxyAwareSPDYRoundTripper struct {
+	proxyFn    func(*http.Request) (*url.URL, error)
+	directRT   *streamspdy.SpdyRoundTripper
+	fallbackRT *streamspdy.SpdyRoundTripper
+
+	mu     sync.Mutex
+	lastRT *streamspdy.SpdyRoundTripper
+}
+
+func (p *proxyAwareSPDYRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	proxyURL, err := p.proxyFn(req)
+	if err != nil {
+		return nil, err
+	}
+	target := p.directRT
+	if proxyURL != nil {
+		switch strings.ToLower(proxyURL.Scheme) {
+		case "", "http", "https":
+			req = req.Clone(context.WithValue(req.Context(), spdyProxyContextKey{}, proxyURL))
+		default:
+			target = p.fallbackRT
+		}
+	}
+	p.mu.Lock()
+	p.lastRT = target
+	p.mu.Unlock()
+	return target.RoundTrip(req)
+}
+
+func (p *proxyAwareSPDYRoundTripper) NewConnection(resp *http.Response) (streamhttp.Connection, error) {
+	p.mu.Lock()
+	target := p.lastRT
+	p.mu.Unlock()
+	if target == nil {
+		target = p.directRT
+	}
+	return target.NewConnection(resp)
+}
+
+func newTrackedSPDYRoundTripperFor(cfg *rest.Config, dialTimeout time.Duration) (http.RoundTripper, spdy.Upgrader, error) {
+	tlsConfig, err := rest.TLSConfigFor(cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	// streamspdy's UpgradeTransport path substitutes InsecureSkipVerify when TLSClientConfig is nil;
+	// pass an empty non-nil tls.Config so default TLS certificate verification remains enabled.
+	transportTLS := tlsConfig
+	if transportTLS == nil {
+		transportTLS = &tls.Config{}
+	}
+	proxyFn := cfg.Proxy
+	if proxyFn == nil {
+		proxyFn = utilnet.NewProxierWithNoProxyCIDR(http.ProxyFromEnvironment)
+	}
+	baseDial := cfg.Dial
+	if baseDial == nil {
+		d := &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+		baseDial = d.DialContext
+	}
+	trackedDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, dErr := baseDial(ctx, network, addr)
+		if dErr != nil {
+			return nil, dErr
+		}
+		if guard, ok := ctx.Value(upgradeGuardContextKey{}).(*upgradeConnGuard); ok && guard != nil {
+			if tErr := guard.track(conn); tErr != nil {
+				return nil, tErr
+			}
+		}
+		return conn, nil
+	}
+	upgradeTransport := &http.Transport{
+		TLSClientConfig: transportTLS,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if proxyURL, ok := ctx.Value(spdyProxyContextKey{}).(*url.URL); ok && proxyURL != nil {
+				return dialHTTPProxyTunnel(ctx, trackedDial, proxyURL, tlsConfig, addr)
+			}
+			return trackedDial(ctx, network, addr)
+		},
+	}
+	const spdyPingPeriod = 5 * time.Second
+	directRT, err := streamspdy.NewRoundTripperWithConfig(streamspdy.RoundTripperConfig{
+		PingPeriod:       spdyPingPeriod,
+		UpgradeTransport: upgradeTransport,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	// Retain streamspdy's built-in dialer solely for non-HTTP proxy schemes (e.g. socks5).
+	fallbackRT, err := streamspdy.NewRoundTripperWithConfig(streamspdy.RoundTripperConfig{
+		TLS:        tlsConfig,
+		Proxier:    proxyFn,
+		PingPeriod: spdyPingPeriod,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	fallbackRT.Dialer = &net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}
+	spdyRT := &proxyAwareSPDYRoundTripper{
+		proxyFn:    proxyFn,
+		directRT:   directRT,
+		fallbackRT: fallbackRT,
+	}
+	wrapper, err := rest.HTTPWrappersForConfig(cfg, spdyRT)
+	if err != nil {
+		return nil, nil, err
+	}
+	return wrapper, spdy.NewUpgraderForStreaming(spdyRT), nil
 }
 
 func newPortForwardDialer(restCfg *rest.Config, reqURL *url.URL) (httpstream.Dialer, error) {
@@ -363,9 +735,12 @@ func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh 
 		dialTimeout = defaultPortForwardDialTimeout
 		cfgCopy.Timeout = dialTimeout
 	}
-	// client-go's websocket.RoundTripper ignores rest.Config.Timeout and builds an unbounded
-	// dialer; wrapping WrapTransport bounds both WebSocket and SPDY upgrade handshakes while
-	// leaving the upgraded net.Conn free of any deadline after HTTP 101 completes.
+	// client-go's websocket.RoundTripper ignores rest.Config.Timeout and does not cancel an
+	// already-dialed handshake on ctx.Done(), while streamspdy's SpdyRoundTripper only uses
+	// req.Context() for TCP/TLS dial and never sets deadlines or watches ctx.Done() during
+	// CONNECT/Write/ReadResponse. Tracking the in-flight pre-101 net.Conn (via httptrace.GotConn
+	// for WebSocket and a custom UpgradeTransport DialContext for SPDY) bounds both upgrade
+	// handshakes and aborts promptly on stopCh, then clears deadlines once HTTP 101 completes.
 	prevWrap := cfgCopy.WrapTransport
 	cfgCopy.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
 		if prevWrap != nil {
@@ -373,7 +748,7 @@ func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh 
 		}
 		return &upgradeTimeoutRoundTripper{base: rt, timeout: dialTimeout, stopCh: stopCh}
 	}
-	transport, upgrader, err := spdy.RoundTripperFor(cfgCopy)
+	transport, upgrader, err := newTrackedSPDYRoundTripperFor(cfgCopy, dialTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("create SPDY round tripper: %w", err)
 	}

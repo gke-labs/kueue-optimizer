@@ -300,8 +300,7 @@ func reportMultiKueueMetrics(
 	t0WorkloadCount int,
 	out, errOut io.Writer,
 ) error {
-	out = schema.NewSyncWriter(out)
-	errOut = schema.NewSyncWriter(errOut)
+	out, errOut = schema.NewSyncWriterPair(out, errOut)
 	allOffline := make(map[string]bool)
 	for w := range offlineWorkers {
 		allOffline[w] = true

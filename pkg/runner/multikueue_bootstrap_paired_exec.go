@@ -26,6 +26,49 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+func discoverPartialHeldPods(ctx context.Context, client *k8sclient.ChamberClient, items []*t0Link) [][2]string {
+	if client == nil || len(items) == 0 {
+		return nil
+	}
+	nsSet := make(map[string]bool)
+	for _, it := range items {
+		if it != nil && it.IsFinite() && it.Namespace() != "" {
+			nsSet[it.Namespace()] = true
+		}
+	}
+	if len(nsSet) == 0 {
+		return nil
+	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	scanCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
+	defer cancel()
+	reqOpts := k8sclient.FastFailRequestOptions(10 * time.Second)
+	var partial [][2]string
+	for _, ns := range sortedMapKeys(nsSet) {
+		if scanCtx.Err() != nil {
+			break
+		}
+		pods, err := client.ListItems(scanCtx, fmt.Sprintf("/api/v1/namespaces/%s/pods", ns), reqOpts)
+		if err != nil {
+			continue
+		}
+		for _, pod := range pods {
+			meta := asMap(pod["metadata"])
+			if meta == nil || meta["deletionTimestamp"] != nil {
+				continue
+			}
+			pn := asString(meta["name"])
+			if pn != "" && strings.EqualFold(asString(asMap(meta["annotations"])[T0CompletionHoldAnnotation]), "true") {
+				partial = append(partial, [2]string{ns, pn})
+			}
+		}
+	}
+	return partial
+}
+
 func bootstrapWorkerT0Links(
 	ctx context.Context,
 	wMgr *chamber.ChamberManager,
@@ -36,7 +79,14 @@ func bootstrapWorkerT0Links(
 	onHeldPods func([][2]string),
 	errOut io.Writer,
 ) ([][2]string, map[[2]string]bool, error) {
+	heldTemplateWLKeys := make(map[[2]string]bool)
+	if len(items) == 0 {
+		return nil, heldTemplateWLKeys, nil
+	}
 	client := wMgr.ChamberClient()
+	if client == nil {
+		return nil, heldTemplateWLKeys, fmt.Errorf("worker '%s' chamber client is nil", wb.ClusterName)
+	}
 	cat := buildClusterResourceCatalog(wb.Bundle)
 	nowStatusTS := rfc3339FromEpoch(float64(time.Now().UnixNano()) / 1e9)
 
@@ -47,7 +97,6 @@ func bootstrapWorkerT0Links(
 	}
 	var finalStatuses []finalStatusEntry
 	parentDocs := make([]map[string]any, 0, len(items))
-	heldTemplateWLKeys := make(map[[2]string]bool)
 
 	for _, it := range items {
 		srcIWL := it.Link.SourceIWL()
@@ -196,8 +245,12 @@ func bootstrapWorkerT0Links(
 		return nil, heldTemplateWLKeys, err
 	}
 	hasStandalonePod := false
+	hasFiniteLink := false
 	var standaloneHeld [][2]string
 	for _, it := range items {
+		if it.IsFinite() {
+			hasFiniteLink = true
+		}
 		if it.Kind == "Pod" {
 			hasStandalonePod = true
 			if it.IsFinite() && it.WorkerParentName != "" {
@@ -211,38 +264,24 @@ func bootstrapWorkerT0Links(
 	if onHeldPods != nil && len(standaloneHeld) > 0 {
 		onHeldPods(standaloneHeld)
 	}
+	recordPartialHeld := func() [][2]string {
+		partial := append([][2]string(nil), standaloneHeld...)
+		if hasFiniteLink && len(parentDocs) > 0 {
+			discovered := discoverPartialHeldPods(ctx, client, items)
+			appendUniquePodKeys(&partial, discovered)
+			if onHeldPods != nil && len(discovered) > 0 {
+				onHeldPods(discovered)
+			}
+		}
+		return partial
+	}
 	if err := client.ApplyManifestsParallel(ctx, parentDocs, 16, ""); err != nil {
-		return nil, heldTemplateWLKeys, err
+		return recordPartialHeld(), heldTemplateWLKeys, err
 	}
 
 	podsByItem, err := waitForWorkerAdoption(ctx, client, wb.ClusterName, items, timeout)
 	if err != nil {
-		if onHeldPods != nil {
-			nsSet := make(map[string]bool)
-			for _, it := range items {
-				if it.Namespace() != "" {
-					nsSet[it.Namespace()] = true
-				}
-			}
-			podsByNS := listByNamespace(ctx, client, "/api/v1/namespaces/%s/pods", sortedMapKeys(nsSet))
-			var partial [][2]string
-			for ns, pods := range podsByNS {
-				for _, pod := range pods {
-					meta := asMap(pod["metadata"])
-					if meta == nil || meta["deletionTimestamp"] != nil {
-						continue
-					}
-					pn := asString(meta["name"])
-					if pn != "" && strings.EqualFold(asString(asMap(meta["annotations"])[T0CompletionHoldAnnotation]), "true") {
-						partial = append(partial, [2]string{ns, pn})
-					}
-				}
-			}
-			if len(partial) > 0 {
-				onHeldPods(partial)
-			}
-		}
-		return nil, heldTemplateWLKeys, err
+		return recordPartialHeld(), heldTemplateWLKeys, err
 	}
 
 	var heldPods [][2]string
@@ -373,8 +412,7 @@ func bootstrapMultiKueueInitialWorkloads(
 	onWorkerHeldPods func(string, [][2]string),
 	out, errOut io.Writer,
 ) (*pairedT0BootstrapResult, error) {
-	out = schema.NewSyncWriter(out)
-	errOut = schema.NewSyncWriter(errOut)
+	out, errOut = schema.NewSyncWriterPair(out, errOut)
 	res := &pairedT0BootstrapResult{
 		FiniteMgrKeys:                 make(map[[2]string]bool),
 		HeldPodsByWorker:              make(map[string][][2]string),
@@ -460,6 +498,15 @@ func bootstrapMultiKueueInitialWorkloads(
 		hp, tk, err := bootstrapWorkerT0Links(c, federation.Workers[wName], mkBundle.Workers[wName], itemsByWorker[wName], refEpoch, timeout, cb, errOut)
 		wOuts[i] = wOut{heldPods: hp, tplKeys: tk, err: err}
 	})
+	for i, wName := range workerNames {
+		if len(wOuts[i].heldPods) > 0 {
+			res.HeldPodsByWorker[wName] = wOuts[i].heldPods
+		}
+		if len(wOuts[i].tplKeys) > 0 {
+			res.HeldTemplateWorkloadsByWorker[wName] = wOuts[i].tplKeys
+			res.HeldTemplateWorkers[wName] = true
+		}
+	}
 	for _, wo := range wOuts {
 		if wo.err != nil {
 			return res, wo.err
@@ -485,15 +532,6 @@ func bootstrapMultiKueueInitialWorkloads(
 			synthKey := [2]string{it.Namespace(), synthName}
 			res.MgrLiveWorkloadBySynthetic[synthKey] = [2]string{it.Namespace(), it.WorkloadName()}
 			res.MgrParentBySynthetic[synthKey] = [2]string{it.Kind, it.Name}
-		}
-	}
-	for i, wName := range workerNames {
-		if len(wOuts[i].heldPods) > 0 {
-			res.HeldPodsByWorker[wName] = wOuts[i].heldPods
-		}
-		if len(wOuts[i].tplKeys) > 0 {
-			res.HeldTemplateWorkloadsByWorker[wName] = wOuts[i].tplKeys
-			res.HeldTemplateWorkers[wName] = true
 		}
 	}
 	return res, nil

@@ -40,7 +40,7 @@ var (
 	rawStringDataPattern = regexp.MustCompile(`(?m)(?:"stringData"\s*:|\bstringData\s*:)`)
 	rawDataFieldPattern  = regexp.MustCompile(`(?m)(?:"data"\s*:|\bdata\s*:)`)
 	rawTypeFieldPattern  = regexp.MustCompile(`(?m)(?:"type"\s*:|\btype\s*:)`)
-	jsonSecretFieldRe    = regexp.MustCompile(`("(?:data|stringData)"\s*:\s*)(\{[^}]*\}|\{[^\n]*|"[^"]*"|[^\s,\}\]]+)`)
+	jsonSecretKeys       = []string{"data", "stringData", "secrets", lastAppliedAnnotation}
 )
 
 // IsSecretPath returns true if a Kubernetes REST API path targets Secrets.
@@ -249,21 +249,246 @@ func isUnparseableSecretText(text string) bool {
 	return false
 }
 
+func isJSONWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func precededByOddBackslashes(s string, idx int) bool {
+	count := 0
+	for p := idx - 1; p >= 0 && s[p] == '\\'; p-- {
+		count++
+	}
+	return count%2 == 1
+}
+
+// matchJSONSecretKeyAt checks whether text[start:] begins with a double-quoted secret field
+// key followed by optional whitespace and ':'. It returns the index of ':' on match.
+func matchJSONSecretKeyAt(text string, start int) (colonIdx int, ok bool) {
+	if start >= len(text) || text[start] != '"' || precededByOddBackslashes(text, start) {
+		return 0, false
+	}
+	for _, key := range jsonSecretKeys {
+		endQuote := start + 1 + len(key)
+		if endQuote >= len(text) || text[endQuote] != '"' || text[start+1:endQuote] != key {
+			continue
+		}
+		p := endQuote + 1
+		for p < len(text) && isJSONWhitespace(text[p]) {
+			p++
+		}
+		if p < len(text) && text[p] == ':' {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+// scanJSONStringEnd returns the index immediately after the closing quote of a JSON string
+// starting at start. If the string is unclosed or contains a raw CR/LF, it fails closed by
+// returning len(text).
+func scanJSONStringEnd(text string, start int) int {
+	escaped := false
+	for p := start + 1; p < len(text); p++ {
+		ch := text[p]
+		if ch == '\n' || ch == '\r' {
+			return len(text)
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			return p + 1
+		}
+	}
+	return len(text)
+}
+
+// scanJSONBalancedEnd returns the index immediately after the matching '}' or ']' for the
+// JSON container starting at start, tracking quoted strings and backslash escapes across lines.
+// Unclosed containers, mismatched delimiters, or raw CR/LF inside strings fail closed to len(text).
+func scanJSONBalancedEnd(text string, start int) int {
+	var stack []byte
+	inString := false
+	escaped := false
+	for p := start; p < len(text); p++ {
+		ch := text[p]
+		if inString {
+			if ch == '\n' || ch == '\r' {
+				return len(text)
+			}
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != ch {
+				return len(text)
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return p + 1
+			}
+		}
+	}
+	return len(text)
+}
+
+// redactJSONSecretFields scans text for JSON-style secret fields (single- or multi-line)
+// using brace/quote/escape-aware scanning and replaces their values with redactedPlaceholder,
+// failing closed to EOF whenever a value is unclosed or structurally malformed.
+func redactJSONSecretFields(text string) (string, bool) {
+	var b strings.Builder
+	redactedAny := false
+	lastEmit := 0
+	for i := 0; i < len(text); {
+		colonIdx, ok := matchJSONSecretKeyAt(text, i)
+		if !ok {
+			i++
+			continue
+		}
+		afterColon := colonIdx + 1
+		for afterColon < len(text) && (text[afterColon] == ' ' || text[afterColon] == '\t') {
+			afterColon++
+		}
+		valStart := afterColon
+		for valStart < len(text) && isJSONWhitespace(text[valStart]) {
+			valStart++
+		}
+		var valEnd int
+		if valStart >= len(text) {
+			valEnd = len(text)
+		} else {
+			switch text[valStart] {
+			case '{', '[':
+				valEnd = scanJSONBalancedEnd(text, valStart)
+			case '"':
+				valEnd = scanJSONStringEnd(text, valStart)
+			default:
+				valEnd = valStart
+				for valEnd < len(text) && !isJSONWhitespace(text[valEnd]) && text[valEnd] != ',' && text[valEnd] != '}' && text[valEnd] != ']' {
+					valEnd++
+				}
+			}
+		}
+		b.WriteString(text[lastEmit:afterColon])
+		if afterColon == colonIdx+1 && valStart > afterColon {
+			b.WriteByte(' ')
+		}
+		b.WriteString(redactedPlaceholder)
+		redactedAny = true
+		lastEmit = valEnd
+		i = valEnd
+	}
+	if !redactedAny {
+		return text, false
+	}
+	b.WriteString(text[lastEmit:])
+	return b.String(), true
+}
+
+// advanceYAMLFlowStack tracks brace/bracket nesting across a line of a YAML flow collection.
+// Returns ok=false on mismatched closers or unclosed quoted strings so callers fail closed.
+func advanceYAMLFlowStack(line string, stack []byte) ([]byte, bool) {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if quote == '"' {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '\'' {
+			if ch == '\'' {
+				if i+1 < len(line) && line[i+1] == '\'' {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			quote = ch
+		case '#':
+			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
+				return stack, true
+			}
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != ch {
+				return nil, false
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	return stack, true
+}
+
 // redactUnparseableSecretFields scrubs data:/stringData: values in raw malformed
 // YAML or JSON-like Secret text so partial payloads never leak credentials.
 func redactUnparseableSecretFields(text string) (string, bool) {
 	if !isUnparseableSecretText(text) {
 		return text, false
 	}
-	lines := strings.Split(text, "\n")
+	scrubbed, redactedAny := redactJSONSecretFields(text)
+	lines := strings.Split(scrubbed, "\n")
 	out := make([]string, len(lines))
 	inSecretBlock := false
 	blockIndent := 0
-	redactedAny := false
+	var flowStack []byte
+	flowFailClosed := false
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+
+		if flowFailClosed {
+			out[i] = line[:indent] + redactedPlaceholder
+			redactedAny = true
+			continue
+		}
+		if len(flowStack) > 0 {
+			nextStack, ok := advanceYAMLFlowStack(line, flowStack)
+			if !ok {
+				flowStack = nil
+				flowFailClosed = true
+			} else {
+				flowStack = nextStack
+			}
+			out[i] = line[:indent] + redactedPlaceholder
+			redactedAny = true
+			continue
+		}
 
 		if inSecretBlock {
 			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -283,15 +508,9 @@ func redactUnparseableSecretFields(text string) (string, bool) {
 			inSecretBlock = false
 		}
 
-		// Handle JSON-style "data": {...} / "stringData": {...} fragments on a line.
-		if jsonSecretFieldRe.MatchString(line) {
-			out[i] = jsonSecretFieldRe.ReplaceAllString(line, "${1}"+redactedPlaceholder)
-			redactedAny = true
-			continue
-		}
-
-		// Handle YAML-style data: / stringData: keys (block or inline flow/value).
-		if strings.HasPrefix(trimmed, "data:") || strings.HasPrefix(trimmed, "stringData:") {
+		// Handle YAML-style data: / stringData: keys (block or inline/multi-line flow value).
+		if strings.HasPrefix(trimmed, "data:") || strings.HasPrefix(trimmed, "stringData:") ||
+			strings.HasPrefix(trimmed, "'data':") || strings.HasPrefix(trimmed, "'stringData':") {
 			colonIdx := strings.IndexByte(line, ':')
 			rest := strings.TrimSpace(line[colonIdx+1:])
 			if rest == "" || strings.HasPrefix(rest, "#") {
@@ -299,6 +518,14 @@ func redactUnparseableSecretFields(text string) (string, bool) {
 				inSecretBlock = true
 				blockIndent = indent
 			} else {
+				if strings.HasPrefix(rest, "{") || strings.HasPrefix(rest, "[") {
+					nextStack, ok := advanceYAMLFlowStack(rest, nil)
+					if !ok {
+						flowFailClosed = true
+					} else if len(nextStack) > 0 {
+						flowStack = nextStack
+					}
+				}
 				out[i] = line[:colonIdx+1] + " " + redactedPlaceholder
 				redactedAny = true
 			}

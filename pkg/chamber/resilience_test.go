@@ -1463,14 +1463,26 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 		t.Fatalf("listRegistryImagesWithClient swallowed HTTP 500 on HEAD manifest: %+v", got)
 	}
 
-	// 2. AdoptExistingRegistryNodePort always marks registryPortResolved = true (404, 403, found, explicit).
-	cs := fake.NewClientset(&corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "has-reg"},
-		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30777}}},
-	})
+	// 2. AdoptExistingRegistryNodePort always inspects svc/kwok-registry (including with explicit
+	// --registry-port), prevents EnsureRegistryConnection from listing cluster-wide Services, and
+	// only sets registryPortResolved = true when an existing Service NodePort is actually adopted.
+	cs := fake.NewClientset(
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "has-reg"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30777}}},
+		},
+		&corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "other-svc", Namespace: "other-ns"},
+			Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30888}}},
+		},
+	)
 	var listSvcCalls atomic.Int32
+	var cancelOnList atomic.Pointer[context.CancelFunc]
 	cs.PrependReactor("list", "services", func(_ k8stesting.Action) (bool, k8sruntime.Object, error) {
 		listSvcCalls.Add(1)
+		if fn := cancelOnList.Swap(nil); fn != nil {
+			(*fn)()
+		}
 		return false, nil, nil
 	})
 	cs.PrependReactor("get", "services", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
@@ -1481,13 +1493,14 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 	})
 	host := k8sclient.NewHostClientFromClients(nil, cs, nil)
 
-	checkResolved := func(t *testing.T, m *ChamberManager) {
+	checkFlags := func(t *testing.T, m *ChamberManager, wantResolved, wantAttempted bool) {
 		t.Helper()
 		m.mu.Lock()
 		resolved := m.registryPortResolved
+		attempted := m.registryPortAdoptAttempted
 		m.mu.Unlock()
-		if !resolved {
-			t.Fatalf("expected registryPortResolved == true for namespace %q", m.ChamberNamespace)
+		if resolved != wantResolved || attempted != wantAttempted {
+			t.Fatalf("namespace %q: (resolved=%v, attempted=%v), want (%v, %v)", m.ChamberNamespace, resolved, attempted, wantResolved, wantAttempted)
 		}
 	}
 
@@ -1497,13 +1510,21 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 	if got := mMiss.AdoptExistingRegistryNodePort(ctx); got != defPort {
 		t.Fatalf("AdoptExistingRegistryNodePort(404) = %d, want %d", got, defPort)
 	}
-	checkResolved(t, mMiss)
-	// EnsureRegistryConnection must NOT fall back to cluster-wide ListAllServices once resolved.
+	checkFlags(t, mMiss, false, true)
+	// EnsureRegistryConnection must NOT fall back to cluster-wide ListAllServices after adoption miss.
 	cCtx, cCancel := context.WithCancel(ctx)
 	cCancel()
 	_, _ = mMiss.EnsureRegistryConnection(cCtx, time.Second)
 	if listSvcCalls.Load() != 0 {
 		t.Fatalf("EnsureRegistryConnection listed cluster Services %d time(s) after AdoptExistingRegistryNodePort miss", listSvcCalls.Load())
+	}
+	// DeployChamber on the same manager after a 404 miss MUST still run the cluster-wide collision check.
+	dCtx, dCancel := context.WithCancel(ctx)
+	cancelOnList.Store(&dCancel)
+	_ = mMiss.DeployChamber(dCtx, nil, false)
+	dCancel()
+	if listSvcCalls.Load() != 1 {
+		t.Fatalf("DeployChamber after AdoptExistingRegistryNodePort 404 listed cluster Services %d time(s), want 1", listSvcCalls.Load())
 	}
 
 	m403, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "forbidden-reg", HostClient: host})
@@ -1511,22 +1532,48 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 	if got := m403.AdoptExistingRegistryNodePort(ctx); got != m403.EffectiveRegistryPort() {
 		t.Fatalf("AdoptExistingRegistryNodePort(403) = %d", got)
 	}
-	checkResolved(t, m403)
+	checkFlags(t, m403, false, true)
+	before403 := listSvcCalls.Load()
+	_, _ = m403.EnsureRegistryConnection(cCtx, time.Second)
+	if listSvcCalls.Load() != before403 {
+		t.Fatalf("EnsureRegistryConnection listed cluster Services after AdoptExistingRegistryNodePort 403")
+	}
 
 	mFound, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "has-reg", HostClient: host})
 	defer mFound.Close()
 	if got := mFound.AdoptExistingRegistryNodePort(ctx); got != 30777 {
 		t.Fatalf("AdoptExistingRegistryNodePort(found) = %d, want 30777", got)
 	}
-	checkResolved(t, mFound)
+	checkFlags(t, mFound, true, true)
 
+	// Explicit --registry-port adopts live svc/kwok-registry NodePort when present.
 	exp := 30888
 	mExp, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "has-reg", RegistryPort: &exp, HostClient: host})
 	defer mExp.Close()
-	if got := mExp.AdoptExistingRegistryNodePort(ctx); got != 30888 {
-		t.Fatalf("AdoptExistingRegistryNodePort(explicit) = %d, want 30888", got)
+	if got := mExp.AdoptExistingRegistryNodePort(ctx); got != 30777 {
+		t.Fatalf("AdoptExistingRegistryNodePort(explicit, live service) = %d, want 30777", got)
 	}
-	checkResolved(t, mExp)
+	checkFlags(t, mExp, true, true)
+
+	// Explicit --registry-port keeps 30888 on 404, skips EnsureRegistryConnection cluster list,
+	// and still runs DeployChamber's cluster-wide collision check (failing on other-ns/other-svc:30888).
+	mExpMiss, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "missing-reg", RegistryPort: &exp, HostClient: host})
+	defer mExpMiss.Close()
+	if got := mExpMiss.AdoptExistingRegistryNodePort(ctx); got != 30888 {
+		t.Fatalf("AdoptExistingRegistryNodePort(explicit, 404) = %d, want 30888", got)
+	}
+	checkFlags(t, mExpMiss, false, true)
+	beforeExpMiss := listSvcCalls.Load()
+	_, _ = mExpMiss.EnsureRegistryConnection(cCtx, time.Second)
+	if listSvcCalls.Load() != beforeExpMiss {
+		t.Fatalf("EnsureRegistryConnection listed cluster Services after explicit AdoptExistingRegistryNodePort 404")
+	}
+	if dErr := mExpMiss.DeployChamber(ctx, nil, false); dErr == nil || !strings.Contains(dErr.Error(), "30888") {
+		t.Fatalf("DeployChamber after explicit AdoptExistingRegistryNodePort 404 = %v, want collision error on 30888", dErr)
+	}
+	if listSvcCalls.Load() != beforeExpMiss+1 {
+		t.Fatalf("DeployChamber after explicit 404 expected 1 cluster Service list, got %d", listSvcCalls.Load()-beforeExpMiss)
+	}
 }
 
 func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
@@ -1783,4 +1830,99 @@ func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 	if wc.IsHealthy() {
 		t.Fatalf("expected startOrRestartAPIServerPFLocked to mark WatchCache unhealthy when tearing down apiserverPF")
 	}
+}
+
+func TestPass8RestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	csWC := fake.NewSimpleClientset()
+	schemeWC := k8sruntime.NewScheme()
+	dynWC := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(schemeWC, map[k8sschema.GroupVersionResource]string{
+		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
+		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
+	})
+
+	var (
+		listCalls atomic.Int32
+		watchNum  atomic.Int32
+		pfClosed  atomic.Bool
+		watch2    = watch.NewFake()
+	)
+	csWC.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, k8sruntime.Object, error) {
+		n := listCalls.Add(1)
+		switch {
+		case n == 1:
+			return true, &corev1.PodList{
+				ListMeta: metav1.ListMeta{ResourceVersion: "1"},
+				Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "pod-initial", Namespace: "default", ResourceVersion: "1"}}},
+			}, nil
+		case !pfClosed.Load():
+			return true, &corev1.PodList{
+				ListMeta: metav1.ListMeta{ResourceVersion: "2"},
+				Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "pod-stale-old-pf", Namespace: "default", ResourceVersion: "2"}}},
+			}, nil
+		default:
+			return true, &corev1.PodList{
+				ListMeta: metav1.ListMeta{ResourceVersion: "3"},
+				Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "pod-fresh-new-pf", Namespace: "default", ResourceVersion: "3"}}},
+			}, nil
+		}
+	})
+	csWC.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		if watchNum.Add(1) == 2 {
+			return true, watch2, nil
+		}
+		return true, watch.NewFake(), nil
+	})
+
+	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, dynWC, false)
+	if err := wc.Start(ctx, 5*time.Second); err != nil {
+		t.Fatalf("wc.Start: %v", err)
+	}
+	defer wc.Stop()
+
+	mgrPF, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "ch-pf-order",
+		HostClient:       k8sclient.NewHostClientFromClients(nil, fake.NewClientset(), nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgrPF.Close()
+	mgrPF.SetWatchCache(wc)
+
+	var unhealthyDuringTeardown bool
+	mgrPF.closeAPIServerPFHook = func(pf *k8sclient.ServicePortForward) {
+		unhealthyDuringTeardown = !wc.IsHealthy()
+		// Wait while the old port-forward is still closing so a stale List + Watch completes
+		// against it and deliver an event so clean EOF would not relist without another bump.
+		waitEnd := time.Now().Add(4 * time.Second)
+		for time.Now().Before(waitEnd) && !wc.IsHealthy() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if wc.IsHealthy() {
+			watch2.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-stale-event", Namespace: "default", ResourceVersion: "2"}})
+		}
+		pf.Close()
+		pfClosed.Store(true)
+	}
+
+	mgrPF.pfMu.Lock()
+	mgrPF.apiserverPF = k8sclient.NewServicePortForward()
+	_, _ = mgrPF.startOrRestartAPIServerPFLocked(ctx, filepath.Join(t.TempDir(), "missing"), "", nil, mgrPF.closeGen.Load(), 50*time.Millisecond)
+	mgrPF.pfMu.Unlock()
+
+	if !unhealthyDuringTeardown {
+		t.Fatal("expected watch cache to be marked unhealthy before apiserverPF.Close() started")
+	}
+	recDeadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(recDeadline) {
+		if pods, pErr := wc.ListPods("default"); pErr == nil && len(pods) == 1 && pods[0].Name == "pod-fresh-new-pf" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	pods, pErr := wc.ListPods("default")
+	t.Fatalf("expected post-close MarkUnhealthy to force relist [pod-fresh-new-pf], got (%+v, %v, listCalls=%d)", pods, pErr, listCalls.Load())
 }

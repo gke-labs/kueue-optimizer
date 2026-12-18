@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -42,9 +43,17 @@ type trackedInformer struct {
 	watchGen         atomic.Uint64
 	relistEpoch      atomic.Uint64
 	listedEpoch      atomic.Uint64
+	listMu           sync.Mutex
+	pendingContinue  string
+	pendingListEpoch uint64
 	watchAttemptedCh chan struct{}
 	attemptOnce      sync.Once
 	activeWatch      *healthTrackingWatch
+}
+
+func (ti *trackedInformer) advanceListedEpoch(epoch uint64) {
+	for cur := ti.listedEpoch.Load(); cur < epoch && !ti.listedEpoch.CompareAndSwap(cur, epoch); cur = ti.listedEpoch.Load() {
+	}
 }
 
 // classicListWatch wraps *cache.ListWatch and explicitly opts out of K8s 1.35+ WatchList
@@ -164,14 +173,37 @@ func newTrackedInformer(
 		watchAttemptedCh: make(chan struct{}),
 	}
 	listWithCtx := func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
-		epochBefore := ti.relistEpoch.Load()
-		if ti.listedEpoch.Load() < epochBefore {
-			// Force a fresh consistent list rather than resuming from an old resourceVersion
-			// after an unhealthy reset (e.g. port-forward restart or apiserver recycle).
-			opts.ResourceVersion = ""
+		var (
+			startEpoch uint64
+			hasEpoch   bool
+		)
+		if opts.Continue == "" {
+			startEpoch = ti.relistEpoch.Load()
+			hasEpoch = true
+			if ti.listedEpoch.Load() < startEpoch {
+				// Force a fresh consistent list rather than resuming from an old resourceVersion
+				// after an unhealthy reset (e.g. port-forward restart or apiserver recycle).
+				opts.ResourceVersion = ""
+				opts.ResourceVersionMatch = ""
+			}
+		} else {
+			// Continuation pages read from page 1's snapshot, so bind their epoch to the
+			// matching initial page instead of sampling a potentially newer relistEpoch.
+			ti.listMu.Lock()
+			if ti.pendingContinue == opts.Continue {
+				startEpoch = ti.pendingListEpoch
+				hasEpoch = true
+				ti.pendingContinue = ""
+			}
+			ti.listMu.Unlock()
 		}
 		obj, err := listFn(ctx, opts)
 		if err != nil {
+			if opts.Continue == "" {
+				ti.listMu.Lock()
+				ti.pendingContinue = ""
+				ti.listMu.Unlock()
+			}
 			if onWatchError != nil {
 				onWatchError(ti, 0)
 			} else {
@@ -179,7 +211,32 @@ func newTrackedInformer(
 			}
 			return nil, err
 		}
-		for cur := ti.listedEpoch.Load(); cur < epochBefore && !ti.listedEpoch.CompareAndSwap(cur, epochBefore); {
+		acc, accErr := meta.ListAccessor(obj)
+		if accErr != nil {
+			if opts.Continue == "" {
+				ti.listMu.Lock()
+				ti.pendingContinue = ""
+				ti.listMu.Unlock()
+			}
+			return obj, nil
+		}
+		nextContinue := acc.GetContinue()
+		if nextContinue != "" {
+			if hasEpoch {
+				ti.listMu.Lock()
+				ti.pendingContinue = nextContinue
+				ti.pendingListEpoch = startEpoch
+				ti.listMu.Unlock()
+			}
+		} else {
+			if opts.Continue == "" {
+				ti.listMu.Lock()
+				ti.pendingContinue = ""
+				ti.listMu.Unlock()
+			}
+			if hasEpoch {
+				ti.advanceListedEpoch(startEpoch)
+			}
 		}
 		return obj, nil
 	}

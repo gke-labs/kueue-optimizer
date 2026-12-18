@@ -183,3 +183,105 @@ func TestRedactQuotedYAMLKindAndUnparseableSecretText(t *testing.T) {
 		t.Fatalf("FormatObjAsYAML(multi-doc YAML) unexpected output:\n%s", multiOut)
 	}
 }
+
+func TestPass8RedactMalformedJSONAndYAMLFlowSecretFields(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		mustHide []string
+		mustKeep []string
+	}{
+		{
+			name:     "multiline kindless JSON unclosed stringData",
+			raw:      "{\n  \"metadata\": {\"name\": \"pub-meta\"},\n  \"stringData\": {\n    \"token\": \"SUPER_SECRET_1\",\n    \"pw\": \"SUPER_SECRET_2\"\n",
+			mustHide: []string{"SUPER_SECRET_1", "SUPER_SECRET_2"},
+			mustKeep: []string{"pub-meta"},
+		},
+		{
+			name:     "multiline kindless JSON unclosed type+data",
+			raw:      "{\n  \"type\": \"Opaque\",\n  \"data\": {\n    \"tls.key\": \"B64_SECRET_KEY\"\n",
+			mustHide: []string{"B64_SECRET_KEY"},
+		},
+		{
+			name:     "multiline JSON newline before opening brace",
+			raw:      "{\n  \"stringData\":\n  {\n    \"token\": \"NL_SECRET\"\n  },\n  \"note\": \"keep-nl\",\n  broken",
+			mustHide: []string{"NL_SECRET"},
+			mustKeep: []string{"keep-nl"},
+		},
+		{
+			name:     "single-line JSON brace inside quoted value",
+			raw:      `{"stringData": {"a": "sec}ret", "b": "also-secret"}, broken`,
+			mustHide: []string{"sec}ret", "also-secret"},
+		},
+		{
+			name:     "escaped quote before brace stays inside string",
+			raw:      `{"stringData": {"a": "sec\"}ret", "b": "also-secret"}, "note": "public-ok", broken`,
+			mustHide: []string{`sec\"}ret`, "also-secret"},
+			mustKeep: []string{"public-ok"},
+		},
+		{
+			name:     "escaped backslash before closing quote closes block",
+			raw:      `{"stringData": {"a": "end\\"}, "note": "public-ok", broken`,
+			mustHide: []string{`end\\`},
+			mustKeep: []string{"public-ok"},
+		},
+		{
+			name:     "triple backslash before quote stays inside string",
+			raw:      `{"stringData": {"a": "sec\\\"}ret", "b": "also-secret"}, "note": "public-ok", broken`,
+			mustHide: []string{`sec\\\"}ret`, "also-secret"},
+			mustKeep: []string{"public-ok"},
+		},
+		{
+			name:     "secrets and last-applied-configuration fields scrubbed",
+			raw:      `{"stringData": {"a": "s1"}, "secrets": {"b": "s}2"}, "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"k\":\"s3\"}}", "note": "public-ok", broken`,
+			mustHide: []string{"s1", "s}2", "s3"},
+			mustKeep: []string{"public-ok"},
+		},
+		{
+			name:     "mismatched delimiter fails closed",
+			raw:      `{"stringData": {"a": "first-secret", "b": [1}, "c": "second-secret"}`,
+			mustHide: []string{"first-secret", "second-secret"},
+		},
+		{
+			name:     "raw newline inside quoted string fails closed",
+			raw:      "{\"stringData\": {\"a\": \"first-secret\n  \"b\": \"second-secret\"}, \"tail\": \"gone\"",
+			mustHide: []string{"first-secret", "second-secret"},
+		},
+		{
+			name:     "multiline YAML flow mapping closed with brace in quotes",
+			raw:      "type: Opaque\ndata: {\n  token: \"sec}ret\",\n  other: \"also-secret\"\n}\nnote: public-yaml\nbroken: [\n",
+			mustHide: []string{"sec}ret", "also-secret"},
+			mustKeep: []string{"public-yaml"},
+		},
+		{
+			name:     "multiline YAML flow mapping unclosed fails closed",
+			raw:      "type: Opaque\ndata: {\n  token: \"yaml-unclosed-secret\"\n  next: \"yaml-second-secret\"\n",
+			mustHide: []string{"yaml-unclosed-secret", "yaml-second-secret"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := RedactRawTextForLogging(tc.raw, "", false)
+			for _, secret := range tc.mustHide {
+				if strings.Contains(out, secret) {
+					t.Fatalf("leaked %q in output:\n%s", secret, out)
+				}
+			}
+			if !strings.Contains(out, "<REDACTED") {
+				t.Fatalf("missing redaction marker in output:\n%s", out)
+			}
+			for _, keep := range tc.mustKeep {
+				if !strings.Contains(out, keep) {
+					t.Fatalf("expected non-secret %q to be preserved in output:\n%s", keep, out)
+				}
+			}
+		})
+	}
+
+	// FormatAPIError on a non-/secrets path also scrubs multi-line malformed kindless JSON.
+	apiErr := FormatAPIError("POST", "/api/v1/namespaces/default/items", 400, []byte("{\n  \"stringData\": {\n    \"token\": \"API_ERR_SECRET\"\n"), nil, nil)
+	if strings.Contains(apiErr, "API_ERR_SECRET") || !strings.Contains(apiErr, "<REDACTED") {
+		t.Fatalf("FormatAPIError leaked secret:\n%s", apiErr)
+	}
+}

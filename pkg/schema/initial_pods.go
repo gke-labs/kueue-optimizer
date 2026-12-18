@@ -180,13 +180,16 @@ type InitialPodEntry struct {
 
 // FilterInitialRunningPodsOptions configures FilterInitialRunningPods.
 type FilterInitialRunningPodsOptions struct {
-	T0Epoch                  float64
-	EffectiveStartEpoch      float64
-	InitialWindowSec         *float64
-	NotAdmittedWorkflowNames []NamespaceNameKey
-	EarliestAdmitByNS        map[string]float64
-	StrictTimestamps         bool
-	PodIncarnations          []InitialPodEntry
+	T0Epoch                       float64
+	EffectiveStartEpoch           float64
+	InitialWindowSec              *float64
+	NotAdmittedWorkflowNames      []NamespaceNameKey
+	ExcludedWorkloadNames         []NamespaceNameKey
+	ExcludedOwnerNames            []NamespaceNameKey
+	ExcludedOwnerNamesAnyWorkload []NamespaceNameKey
+	EarliestAdmitByNS             map[string]float64
+	StrictTimestamps              bool
+	PodIncarnations               []InitialPodEntry
 }
 
 // FilterInitialRunningPods selects pods from infra.json that were genuinely running at the start
@@ -217,6 +220,21 @@ func FilterInitialRunningPods(
 			prefixesByNS[key.Namespace] = append(prefixesByNS[key.Namespace], key.Name+"-")
 		}
 	}
+	toKeySet := func(keys []NamespaceNameKey) map[NamespaceNameKey]bool {
+		if len(keys) == 0 {
+			return nil
+		}
+		set := make(map[NamespaceNameKey]bool, len(keys))
+		for _, key := range keys {
+			if key.Name != "" {
+				set[key] = true
+			}
+		}
+		return set
+	}
+	excludedWL := toKeySet(opts.ExcludedWorkloadNames)
+	excludedOwner := toKeySet(opts.ExcludedOwnerNames)
+	excludedOwnerAnyWL := toKeySet(opts.ExcludedOwnerNamesAnyWorkload)
 
 	var podEntries []InitialPodEntry
 	if opts.PodIncarnations != nil {
@@ -271,12 +289,22 @@ func FilterInitialRunningPods(
 		pNS := entry.Namespace
 		pName := entry.PodName
 		pl := entry.Payload
+		podKey := NamespaceNameKey{Namespace: pNS, Name: pName}
 
-		if notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pName}] {
+		if notAdmittedExact[podKey] || excludedOwnerAnyWL[podKey] {
 			continue
 		}
 		pOwner := asString(pl["ownerName"])
 		pWL := asString(pl["workloadName"])
+		if pWL != "" {
+			if excludedWL[NamespaceNameKey{Namespace: pNS, Name: pWL}] ||
+				(pOwner != "" && excludedOwnerAnyWL[NamespaceNameKey{Namespace: pNS, Name: pOwner}]) {
+				continue
+			}
+		} else if excludedWL[podKey] || excludedOwner[podKey] ||
+			(pOwner != "" && (excludedOwner[NamespaceNameKey{Namespace: pNS, Name: pOwner}] || excludedOwnerAnyWL[NamespaceNameKey{Namespace: pNS, Name: pOwner}])) {
+			continue
+		}
 		if pOwner != "" || pWL != "" {
 			if (pOwner != "" && notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pOwner}]) ||
 				(pWL != "" && notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pWL}]) {

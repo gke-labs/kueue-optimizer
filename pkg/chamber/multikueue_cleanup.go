@@ -111,6 +111,7 @@ func deleteSecretsSorted(ctx context.Context, cc *k8sclient.ChamberClient, secre
 }
 
 // WaitCollectionEmpty polls listPath until no items satisfy predicate (or timeout expires).
+// A non-positive timeout returns false immediately without issuing an RPC.
 func WaitCollectionEmpty(
 	ctx context.Context,
 	cc *k8sclient.ChamberClient,
@@ -119,22 +120,22 @@ func WaitCollectionEmpty(
 	timeout time.Duration,
 	warnLabel, chamberNS string,
 ) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if timeout < 0 {
 		timeout = 0
 	}
 	deadline := time.Now().Add(timeout)
-	for attempt := 0; ; attempt++ {
+	for {
 		if ctx.Err() != nil {
 			return false
 		}
 		rem := time.Until(deadline)
-		if attempt > 0 && rem <= 0 {
+		if rem <= 0 {
 			break
 		}
-		reqTimeout := 5 * time.Second
-		if rem > 0 && rem < reqTimeout {
-			reqTimeout = rem
-		}
+		reqTimeout := min(5*time.Second, rem)
 		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 		items, err := cc.ListItems(reqCtx, listPath, k8sclient.FastFailRequestOptions(reqTimeout))
 		cancel()
@@ -423,7 +424,11 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	} else if len(sortedNS) > 0 {
 		podWaitDeadline := time.Now().Add(min(waitTimeout, 10*time.Second))
 		for _, ns := range sortedNS {
-			WaitCollectionEmpty(ctx, cc, fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(ns)), nil, max(0, time.Until(podWaitDeadline)), "", mgr.ChamberNamespace)
+			rem := time.Until(podWaitDeadline)
+			if ctx.Err() != nil || rem <= 0 {
+				break
+			}
+			WaitCollectionEmpty(ctx, cc, fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(ns)), nil, rem, "", mgr.ChamberNamespace)
 		}
 	}
 
@@ -438,7 +443,11 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	} else if len(sortedNS) > 0 {
 		wlWaitDeadline := time.Now().Add(min(waitTimeout, 15*time.Second))
 		for _, ns := range sortedNS {
-			WaitCollectionEmpty(ctx, cc, fmt.Sprintf("%s/namespaces/%s/workloads", api, url.PathEscape(ns)), nil, max(0, time.Until(wlWaitDeadline)), "", mgr.ChamberNamespace)
+			rem := time.Until(wlWaitDeadline)
+			if ctx.Err() != nil || rem <= 0 {
+				break
+			}
+			WaitCollectionEmpty(ctx, cc, fmt.Sprintf("%s/namespaces/%s/workloads", api, url.PathEscape(ns)), nil, rem, "", mgr.ChamberNamespace)
 		}
 	}
 

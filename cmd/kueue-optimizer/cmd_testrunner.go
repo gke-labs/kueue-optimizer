@@ -21,6 +21,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -35,13 +36,50 @@ const testrunnerUsageHeader = `kueue-optimizer testrunner — Replay a single-cl
 Usage:
   kueue-optimizer testrunner [scenario-dir] [flags]`
 
-func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*cliFlagSet, error) {
-	*opts = runner.DefaultTestrunnerOptions()
-	port, err := schema.EnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort)
-	if err != nil {
-		return nil, err
+// defaultTestrunnerOptionsWithoutEnv preserves runner.DefaultTestrunnerOptions's
+// non-environment defaults while resetting every environment-backed field to its
+// canonical default so deterministic CLI validation does not depend on ambient env vars.
+func defaultTestrunnerOptionsWithoutEnv() runner.TestrunnerOptions {
+	opts := runner.DefaultTestrunnerOptions()
+	opts.ScenarioDir = filepath.Join("testscenarios", "demo")
+	opts.Namespace = schema.DefaultChamberNamespace
+	opts.WorkloadNamespace = ""
+	opts.QueueingMode = ""
+	opts.FairSharingStrategies = ""
+	opts.AFSUsageHalfLife = ""
+	opts.AFSSamplingInterval = ""
+	opts.AFSResourceWeights = ""
+	opts.PauseImage = schema.DefaultPauseImage
+	opts.ScrapeInterval = schema.DefaultScrapeInterval
+	opts.Port = schema.DefaultAPIServerPort
+	opts.RegistryMemoryLimit = schema.DefaultRegistryMemoryLimit
+	opts.ResourceProfile = schema.DefaultResourceProfile
+	opts.KueueImage = ""
+	opts.KueueBuildDir = ""
+	opts.KueueFeatureGates = ""
+	opts.Cleanup = false
+	opts.CleanupWorkloads = false
+	opts.DryRun = false
+	opts.NoCleanup = false
+	opts.InfraPodsNamespace = schema.DefaultInfraPodsNamespace
+	opts.ScrapeOutputDir = ""
+	opts.ScrapeIntervalSec = "30s"
+	opts.ScraperBin = "cluster-scraper"
+	opts.RootDir = ""
+	return opts
+}
+
+func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFlagSet, error) {
+	if useEnv {
+		*opts = runner.DefaultTestrunnerOptions()
+		port, err := schema.EnvInt("LOCAL_APISERVER_PORT", schema.DefaultAPIServerPort)
+		if err != nil {
+			return nil, err
+		}
+		opts.Port = port
+	} else {
+		*opts = defaultTestrunnerOptionsWithoutEnv()
 	}
-	opts.Port = port
 
 	fs := newFlagSet("testrunner")
 
@@ -199,8 +237,12 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions) (*cliFlagSet, error)
 }
 
 func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *cliFlagSet, bool, error) {
+	return parseTestrunnerArgsWithEnv(args, true)
+}
+
+func parseTestrunnerArgsWithEnv(args []string, useEnv bool) (runner.TestrunnerOptions, *cliFlagSet, bool, error) {
 	var opts runner.TestrunnerOptions
-	fs, err := buildTestrunnerFlagSet(&opts)
+	fs, err := buildTestrunnerFlagSet(&opts, useEnv)
 	if err != nil {
 		return opts, fs, false, err
 	}
@@ -250,22 +292,50 @@ func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *cliFlagSet, 
 		// while still rejecting explicit CLI --cleanup-after + --no-cleanup/--keep.
 		opts.NoCleanup = false
 	}
-	opts.ScrapeIntervalExplicit = fs.Changed("scrape-interval") || strings.TrimSpace(os.Getenv(runner.ScrapeIntervalEnv)) != ""
+	opts.ScrapeIntervalExplicit = fs.Changed("scrape-interval")
+	if useEnv {
+		opts.ScrapeIntervalExplicit = opts.ScrapeIntervalExplicit || strings.TrimSpace(os.Getenv(runner.ScrapeIntervalEnv)) != ""
+	}
 	return opts, fs, false, nil
 }
 
-// validateTestrunnerCLIArgs validates raw CLI flag tokens against the real testrunner flag parser.
+// validateTestrunnerCLIArgs validates raw CLI flag tokens against the real testrunner flag parser
+// without reading ambient environment variables.
 // Used by `gen-scenarios self-tests-multikueue` to validate every scenario's spec.CmdFlags.
 func validateTestrunnerCLIArgs(args []string) error {
-	opts, _, helpShown, err := parseTestrunnerArgs(args)
+	opts, _, helpShown, err := parseTestrunnerArgsWithEnv(args, false)
 	if err != nil {
 		return err
 	}
 	if helpShown {
 		return errors.New("help flag is not allowed in scenario cmd_flags")
 	}
-	if err := runner.ValidateTestrunnerFlags(opts, true); err != nil {
+	valOpts := opts
+	scrapeOutRaw := strings.TrimSpace(valOpts.ScrapeOutputDir)
+	rawDict := strings.TrimSpace(valOpts.ScrapeDictionaryFile)
+	checkDict := false
+	if scrapeOutRaw != "" && (valOpts.ScrapeHashNames || valOpts.ScrapeFullAnonymization) {
+		// runner.ValidateTestrunnerFlags calls ValidateHashSaltEnv(nil) against the live
+		// process environment whenever scrape output and name hashing are both enabled.
+		// Clear the hash-dependent fields on the copy (their prerequisite flags are
+		// already satisfied here) and validate --scrape-dictionary-file directly below
+		// so deterministic drift checks stay isolated from KUEUE_OPTIMIZER_HASH_SALT
+		// without mutating process-wide environment variables.
+		checkDict = rawDict != ""
+		valOpts.ScrapeHashNames = false
+		valOpts.ScrapeFullAnonymization = false
+		valOpts.ScrapeHashAllLabels = false
+		valOpts.ScrapeHashLabelKeys = false
+		valOpts.ScrapeAllowPlainLabels = nil
+		valOpts.ScrapeDictionaryFile = ""
+	}
+	if err := runner.ValidateTestrunnerFlags(valOpts, true); err != nil {
 		return err
+	}
+	if checkDict {
+		if _, err := runner.ResolveAndValidateDictionaryPath(rawDict, scrapeOutRaw); err != nil {
+			return err
+		}
 	}
 	if strings.TrimSpace(opts.Duration) != "" {
 		d, ok, dErr := schema.ParseDurationSeconds(opts.Duration)

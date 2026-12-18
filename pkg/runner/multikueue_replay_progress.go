@@ -418,11 +418,14 @@ type multiKueueReplaySession struct {
 	loopExited      bool
 }
 
-func buildLocalResubmitMap(iwls []InitialWorkloadPodGroup, dropped map[[2]string]bool) map[[2]string]InitialWorkloadPodGroup {
+func buildLocalResubmitMap(iwls []InitialWorkloadPodGroup, finiteInit, dropped map[[2]string]bool) map[[2]string]InitialWorkloadPodGroup {
 	resub := make(map[[2]string]InitialWorkloadPodGroup)
 	for _, w := range iwls {
 		k := [2]string{w.Namespace, w.WorkloadName}
-		if w.ResubmitItem != nil && !dropped[k] {
+		if w.WorkloadName == "" || dropped[k] {
+			continue
+		}
+		if w.ResubmitItem != nil || finiteInit[k] || iwlIsFinite(w, nil) {
 			resub[k] = w
 		}
 	}
@@ -437,6 +440,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 	if speedup <= 0 {
 		speedup = 1.0
 	}
+	out, errOut := schema.NewSyncWriterPair(opts.Out, opts.ErrOut)
 	s := &multiKueueReplaySession{
 		federation:                   federation,
 		mkBundle:                     mkBundle,
@@ -445,8 +449,8 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		waitForCompletion:            opts.WaitForCompletion,
 		enableWatchCache:             opts.EnableWatchCache,
 		speedup:                      speedup,
-		out:                          schema.NewSyncWriter(opts.Out),
-		errOut:                       schema.NewSyncWriter(opts.ErrOut),
+		out:                          out,
+		errOut:                       errOut,
 		health:                       newWorkerHealth(),
 		nodeTimelines:                make(map[string][]map[string]any),
 		t0HeldTemplateWorkers:        make(map[string]bool),
@@ -582,10 +586,10 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 					s.activeInitialWLs[key] = append(s.activeInitialWLs[key], w)
 				}
 			}
-			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.ManagementLocalInitialWorkloads, dropped)
+			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.ManagementLocalInitialWorkloads, finInit, dropped)
 		} else {
 			s.activeInitialWLs[key] = append([]InitialWorkloadPodGroup(nil), b.InitialWorkloads...)
-			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.Workers[key].LocalInitialWorkloads, nil)
+			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.Workers[key].LocalInitialWorkloads, finInit, nil)
 		}
 
 		s.cancelledUnsubmitted[key] = make(map[OwnerKey]bool)

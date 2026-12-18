@@ -271,8 +271,7 @@ func SetupAndActivateFederation(
 	skipDeploy bool,
 	out, errOut io.Writer,
 ) (*FederationT0State, error) {
-	out = schema.NewSyncWriter(out)
-	errOut = schema.NewSyncWriter(errOut)
+	out, errOut = schema.NewSyncWriterPair(out, errOut)
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
@@ -428,6 +427,11 @@ func SetupAndActivateFederation(
 
 	pairedRefEpoch := float64(time.Now().UnixNano()) / 1e9
 	mkRes, err := bootstrapMultiKueueInitialWorkloads(ctx, federation, mkBundle, pairedRefEpoch, timeout, recordWorkerHeldPods, out, errOut)
+	if mkRes != nil {
+		for w, hp := range mkRes.HeldPodsByWorker {
+			recordWorkerHeldPods(w, hp)
+		}
+	}
 	if err != nil {
 		setupErr = err
 		return state, err
@@ -451,9 +455,6 @@ func SetupAndActivateFederation(
 	}
 	for k, v := range mkRes.MgrParentBySynthetic {
 		state.MgrT0ParentBySynthetic[k] = v
-	}
-	for w, hp := range mkRes.HeldPodsByWorker {
-		recordWorkerHeldPods(w, hp)
 	}
 
 	// Activate worker queues first, then extract cross-chamber worker kubeconfigs.

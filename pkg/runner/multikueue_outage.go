@@ -254,8 +254,7 @@ func simulateWorkerClusterOutage(
 	wallElapsed float64,
 	st *outageState,
 ) error {
-	out := schema.NewSyncWriter(st.out)
-	errOut := schema.NewSyncWriter(st.errOut)
+	out, errOut := schema.NewSyncWriterPair(st.out, st.errOut)
 	wMgr, ok := federation.Workers[clusterName]
 	if !ok || wMgr == nil {
 		if out != nil {

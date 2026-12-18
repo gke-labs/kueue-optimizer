@@ -109,8 +109,7 @@ func deleteHeldBehindMKCreate(key string, delEv ScheduledWorkflowDeletion, overd
 
 // RunMultiKueueScenarioReplay executes synchronized MultiKueue arrivals, failures, and completion polling.
 func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiKueueFederation, mkBundle *MultiKueueScenarioBundle, opts MultiKueueReplayOptions) (ReplayResult, map[string][]map[string]any, error) {
-	opts.Out = schema.NewSyncWriter(opts.Out)
-	opts.ErrOut = schema.NewSyncWriter(opts.ErrOut)
+	opts.Out, opts.ErrOut = schema.NewSyncWriterPair(opts.Out, opts.ErrOut)
 	s, err := newMultiKueueReplaySession(federation, mkBundle, opts)
 	if err != nil {
 		return ReplayResult{}, nil, err

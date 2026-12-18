@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -771,5 +772,164 @@ func TestPass7TriggerReconnectWaiterCancelCloseAndRetryAfterOverflow(t *testing.
 	}
 	if got := nilCC.baseReconnectDelay(); got != defaultChamberReconnectDelay {
 		t.Errorf("nil baseReconnectDelay() = %v, want %v", got, defaultChamberReconnectDelay)
+	}
+}
+
+func TestPass8WatchCachePaginationAndAdvanceListedEpoch(t *testing.T) {
+	// 1. Continuation page (opts.Continue != "") must not advance listedEpoch past page 1's snapshot
+	// when relistEpoch is bumped between page 1 and page 2.
+	var (
+		listCall     atomic.Int32
+		staleWatched atomic.Bool
+		freshWatchRV atomic.Value
+		freshListRV  atomic.Value
+		freshListRVM atomic.Value
+		ti           *trackedInformer
+	)
+	ti = newTrackedInformer(
+		"pods",
+		&corev1.Pod{},
+		nil, nil, nil,
+		func(_ context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			n := listCall.Add(1)
+			switch n {
+			case 1:
+				if opts.Continue != "" {
+					t.Errorf("list call 1 unexpected Continue=%q", opts.Continue)
+				}
+				// Simulate MarkUnhealthy() firing after page 1 started (before page 2).
+				ti.relistEpoch.Add(1)
+				return &corev1.PodList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "10", Continue: "tok-1"},
+					Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "stale-1", Namespace: "default", ResourceVersion: "10"}}},
+				}, nil
+			case 2:
+				if opts.Continue != "tok-1" {
+					t.Errorf("list call 2 unexpected Continue=%q, want tok-1", opts.Continue)
+				}
+				return &corev1.PodList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "10"},
+					Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "stale-2", Namespace: "default", ResourceVersion: "10"}}},
+				}, nil
+			default:
+				if n == 3 {
+					freshListRV.Store(opts.ResourceVersion)
+					freshListRVM.Store(string(opts.ResourceVersionMatch))
+				}
+				return &corev1.PodList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "20"},
+					Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "fresh", Namespace: "default", ResourceVersion: "20"}}},
+				}, nil
+			}
+		},
+		func(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			if opts.ResourceVersion == "10" {
+				staleWatched.Store(true)
+			}
+			freshWatchRV.Store(opts.ResourceVersion)
+			return watch.NewFake(), nil
+		},
+	)
+	stopCh := make(chan struct{})
+	go ti.informer.Run(stopCh)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ti.healthy.Load() && ti.listedEpoch.Load() >= 1 && listCall.Load() >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	close(stopCh)
+	if staleWatched.Load() {
+		t.Fatal("watchFn was invoked with stale paginated snapshot RV 10 after mid-pagination relistEpoch bump")
+	}
+	if listCall.Load() < 3 || ti.listedEpoch.Load() != 1 || !ti.healthy.Load() {
+		t.Fatalf("expected fresh relist after mid-pagination bump (calls=%d listedEpoch=%d healthy=%v)", listCall.Load(), ti.listedEpoch.Load(), ti.healthy.Load())
+	}
+	if rv, _ := freshListRV.Load().(string); rv != "" {
+		t.Errorf("forced relist ResourceVersion = %q, want empty", rv)
+	}
+	if rvm, _ := freshListRVM.Load().(string); rvm != "" {
+		t.Errorf("forced relist ResourceVersionMatch = %q, want empty", rvm)
+	}
+	if wrv, _ := freshWatchRV.Load().(string); wrv != "20" {
+		t.Errorf("watch ResourceVersion = %q, want 20", wrv)
+	}
+
+	// 2. If page 1 succeeds and page 2 fails, listedEpoch stays behind relistEpoch so the retry
+	// still clears ResourceVersion; when all pages of the retry succeed, listedEpoch advances.
+	var (
+		call2        atomic.Int32
+		retryRV      atomic.Value
+		retryEpochOK atomic.Bool
+		ti2          *trackedInformer
+	)
+	ti2 = newTrackedInformer(
+		"pods",
+		&corev1.Pod{},
+		nil, nil, nil,
+		func(_ context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			switch call2.Add(1) {
+			case 1:
+				return &corev1.PodList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "15", Continue: "p2-fail"},
+					Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "default", ResourceVersion: "15"}}},
+				}, nil
+			case 2:
+				return nil, errors.New("transient page 2 failure")
+			case 3:
+				retryRV.Store(opts.ResourceVersion)
+				retryEpochOK.Store(ti2.listedEpoch.Load() == 0)
+				return &corev1.PodList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "25", Continue: "p2-ok"},
+					Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "b1", Namespace: "default", ResourceVersion: "25"}}},
+				}, nil
+			default:
+				return &corev1.PodList{
+					ListMeta: metav1.ListMeta{ResourceVersion: "25"},
+					Items:    []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "b2", Namespace: "default", ResourceVersion: "25"}}},
+				}, nil
+			}
+		},
+		func(_ context.Context, _ metav1.ListOptions) (watch.Interface, error) {
+			return watch.NewFake(), nil
+		},
+	)
+	ti2.relistEpoch.Add(1)
+	stopCh2 := make(chan struct{})
+	go ti2.informer.Run(stopCh2)
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if ti2.healthy.Load() && ti2.listedEpoch.Load() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	close(stopCh2)
+	if !retryEpochOK.Load() {
+		t.Fatal("listedEpoch advanced after page 1 even though page 2 failed")
+	}
+	if rv, _ := retryRV.Load().(string); rv != "" {
+		t.Errorf("retry after failed page 2 passed ResourceVersion=%q, want empty", rv)
+	}
+	if !ti2.healthy.Load() || ti2.listedEpoch.Load() != 1 {
+		t.Fatalf("paginated retry did not settle cleanly (calls=%d listedEpoch=%d healthy=%v)", call2.Load(), ti2.listedEpoch.Load(), ti2.healthy.Load())
+	}
+
+	// 3. advanceListedEpoch reloads cur on CAS contention and converges to the maximum epoch.
+	var tiCAS trackedInformer
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Add(1)
+		go func(base uint64) {
+			defer wg.Done()
+			for step := uint64(1); step <= 64; step++ {
+				tiCAS.advanceListedEpoch(base + step)
+			}
+		}(uint64(g))
+	}
+	wg.Wait()
+	if got := tiCAS.listedEpoch.Load(); got != 79 {
+		t.Fatalf("advanceListedEpoch max = %d, want 79", got)
 	}
 }

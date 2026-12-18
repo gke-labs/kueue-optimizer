@@ -22,6 +22,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -458,6 +459,16 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	return s.w.Write(p)
 }
 
+func unwrapSyncWriter(w io.Writer) io.Writer {
+	for {
+		sw, ok := w.(*syncWriter)
+		if !ok || sw == nil {
+			return w
+		}
+		w = sw.w
+	}
+}
+
 // NewSyncWriter wraps w so concurrent Write calls from multiple goroutines are serialized.
 // Returns nil when w is nil, and returns w unchanged if already wrapped.
 func NewSyncWriter(w io.Writer) io.Writer {
@@ -468,4 +479,32 @@ func NewSyncWriter(w io.Writer) io.Writer {
 		return w
 	}
 	return &syncWriter{w: w}
+}
+
+// NewSyncWriterPair wraps a and b so concurrent Write calls are serialized, sharing a single
+// mutex when both alias the same underlying io.Writer (including when either or both are already
+// wrapped by NewSyncWriter). Nil writers remain nil, and uncomparable writers are wrapped
+// separately without panicking.
+func NewSyncWriterPair(a, b io.Writer) (io.Writer, io.Writer) {
+	if a == nil {
+		return nil, NewSyncWriter(b)
+	}
+	if b == nil {
+		return NewSyncWriter(a), nil
+	}
+	ua, ub := unwrapSyncWriter(a), unwrapSyncWriter(b)
+	if ua != nil && ub != nil {
+		ta, tb := reflect.TypeOf(ua), reflect.TypeOf(ub)
+		if ta == tb && ta.Comparable() && ua == ub {
+			if _, ok := a.(*syncWriter); ok {
+				return a, a
+			}
+			if _, ok := b.(*syncWriter); ok {
+				return b, b
+			}
+			sw := NewSyncWriter(a)
+			return sw, sw
+		}
+	}
+	return NewSyncWriter(a), NewSyncWriter(b)
 }

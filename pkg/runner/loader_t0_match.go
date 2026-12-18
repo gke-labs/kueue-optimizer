@@ -23,27 +23,55 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func recordCandidateIdentityKeys(dst map[schema.NamespaceNameKey]bool, c *admittedInitialCandidate) {
+type candidateIdentityKeys struct {
+	workloadKeys   map[schema.NamespaceNameKey]bool
+	ownerKeys      map[schema.NamespaceNameKey]bool
+	ownerAnyWLKeys map[schema.NamespaceNameKey]bool
+}
+
+func (k *candidateIdentityKeys) record(ns string, wlNames, ownerNames []string) {
+	if k == nil {
+		return
+	}
+	hasWL := false
+	for _, n := range wlNames {
+		if n == "" {
+			continue
+		}
+		hasWL = true
+		if k.workloadKeys == nil {
+			k.workloadKeys = map[schema.NamespaceNameKey]bool{}
+		}
+		k.workloadKeys[schema.NamespaceNameKey{Namespace: ns, Name: n}] = true
+	}
+	for _, n := range ownerNames {
+		if n == "" {
+			continue
+		}
+		key := schema.NamespaceNameKey{Namespace: ns, Name: n}
+		if k.ownerKeys == nil {
+			k.ownerKeys = map[schema.NamespaceNameKey]bool{}
+		}
+		k.ownerKeys[key] = true
+		if !hasWL {
+			if k.ownerAnyWLKeys == nil {
+				k.ownerAnyWLKeys = map[schema.NamespaceNameKey]bool{}
+			}
+			k.ownerAnyWLKeys[key] = true
+		}
+	}
+}
+
+func recordCandidateIdentityKeys(dst *candidateIdentityKeys, c *admittedInitialCandidate) {
 	if dst == nil || c == nil {
 		return
 	}
-	if c.Name != "" {
-		dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.Name}] = true
-	}
+	var execWL, execOwner string
 	if c.ExecInfo != nil {
-		if c.ExecInfo.WorkloadName != "" {
-			dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.ExecInfo.WorkloadName}] = true
-		}
-		if c.ExecInfo.OwnerName != "" {
-			dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.ExecInfo.OwnerName}] = true
-		}
+		execWL = c.ExecInfo.WorkloadName
+		execOwner = c.ExecInfo.OwnerName
 	}
-	if c.ScrapedWorkloadName != "" {
-		dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.ScrapedWorkloadName}] = true
-	}
-	if c.PrebuiltWorkloadName != "" {
-		dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.PrebuiltWorkloadName}] = true
-	}
+	dst.record(c.Namespace, []string{execWL, c.ScrapedWorkloadName, c.PrebuiltWorkloadName}, []string{c.Name, execOwner})
 }
 
 func partitionAdmittedCandidates(
@@ -56,7 +84,7 @@ func partitionAdmittedCandidates(
 	suppressedWorkerMKNamesOut map[string]map[string]bool,
 	suppressedWorkerMKKeysOut map[schema.NamespaceNameKey]bool,
 	preemptEpochOverridesOut map[int]float64,
-	excludedKeysOut map[schema.NamespaceNameKey]bool,
+	excludedKeysOut *candidateIdentityKeys,
 ) ([]*admittedInitialCandidate, []ScheduledWorkflow, map[int]bool, error) {
 	var activeCandidates []*admittedInitialCandidate
 	var postT0Items []ScheduledWorkflow
@@ -307,16 +335,7 @@ func partitionAdmittedCandidates(
 				}
 			}
 			recordExcludedExec := func() {
-				if excludedKeysOut == nil {
-					return
-				}
-				excludedKeysOut[effWLKey] = true
-				if wInfo.OwnerName != "" {
-					excludedKeysOut[effOwnerKey] = true
-				}
-				if wInfo.PrebuiltWorkloadName != "" {
-					excludedKeysOut[effPrebuiltKey] = true
-				}
+				excludedKeysOut.record(effNS, []string{wlName, wInfo.PrebuiltWorkloadName}, []string{wInfo.OwnerName})
 			}
 			if wInfo.FullEndEpoch != nil && *wInfo.FullEndEpoch <= opts.EffectiveStartEpoch+1e-6 {
 				recordExcludedExec()

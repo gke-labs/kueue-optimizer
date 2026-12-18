@@ -357,12 +357,27 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 		return cc, nil
 	}
 
-	if m.apiserverPF != nil {
+	hadOldPF := m.apiserverPF != nil
+	if hadOldPF {
 		if wc := m.WatchCache(); wc != nil {
 			wc.MarkUnhealthy()
 		}
-		m.apiserverPF.Close()
+		oldPF := m.apiserverPF
 		m.apiserverPF = nil
+		if m.closeAPIServerPFHook != nil {
+			m.closeAPIServerPFHook(oldPF)
+		} else {
+			oldPF.Close()
+		}
+		if cc != nil {
+			cc.CloseIdleConnections()
+		}
+		// Mark unhealthy again strictly after tearing down the old port-forward and idle
+		// sockets so no List executed over the old tunnel during teardown can satisfy the
+		// bumped relistEpoch.
+		if wc := m.WatchCache(); wc != nil {
+			wc.MarkUnhealthy()
+		}
 	}
 	if timeout <= 0 {
 		timeout = 60 * time.Second
@@ -486,6 +501,10 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 		}
 		if oldWC != nil {
 			oldWC.Stop()
+		}
+	} else if hadOldPF {
+		if wc := m.WatchCache(); wc != nil {
+			wc.MarkUnhealthy()
 		}
 	}
 	return readyCC, nil

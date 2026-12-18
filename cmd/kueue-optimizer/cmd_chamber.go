@@ -196,6 +196,6 @@ func runChamberLocalKubeconfig(ctx context.Context, args []string, stdout, stder
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "Wrote %s (PKI source: cluster, server: https://127.0.0.1:%d)\n", kcPath, port)
+	fmt.Fprintf(stdout, "Wrote %s (PKI source: cluster, server: https://127.0.0.1:%d)\n", kcPath, mgr.APIServerPort)
 	return 0
 }

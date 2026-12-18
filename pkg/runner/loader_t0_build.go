@@ -121,7 +121,7 @@ func buildInitialWorkloadsAndPods(
 		suppressedWorkerMKNamesByNS = map[string]map[string]bool{}
 	}
 	postT0SuppressedMKKeys := map[schema.NamespaceNameKey]bool{}
-	excludedCandidateKeys := map[schema.NamespaceNameKey]bool{}
+	var excludedCandidateKeys candidateIdentityKeys
 	preemptEpochOverrides := map[int]float64{}
 	nextPostT0Seq := 1
 	for _, sw := range scheduledWorkflows {
@@ -133,7 +133,7 @@ func buildInitialWorkloadsAndPods(
 	activeCandidates, postT0Items, supersededPreemptSeqs, err := partitionAdmittedCandidates(
 		admittedCandidates, scheduledNotAdmittedOwners, execIndex, nextPostT0Seq, opts,
 		suppressedWorkerMKKeys, suppressedWorkerMKNamesByNS, postT0SuppressedMKKeys, preemptEpochOverrides,
-		excludedCandidateKeys,
+		&excludedCandidateKeys,
 	)
 	if err != nil {
 		return nil, nil, nil, nil, 0, err
@@ -155,13 +155,26 @@ func buildInitialWorkloadsAndPods(
 	for k := range postT0SuppressedMKKeys {
 		scheduledNotAdmittedOwners[k] = true
 	}
-	activeCandidateKeys := map[schema.NamespaceNameKey]bool{}
+	var activeCandidateKeys candidateIdentityKeys
 	for _, ac := range activeCandidates {
-		recordCandidateIdentityKeys(activeCandidateKeys, ac)
+		recordCandidateIdentityKeys(&activeCandidateKeys, ac)
 	}
-	for k := range excludedCandidateKeys {
-		if !activeCandidateKeys[k] {
+	var excludedWLNames, excludedOwnerNames, excludedOwnerAnyWLNames []schema.NamespaceNameKey
+	for _, k := range sortedNSNameKeys(excludedCandidateKeys.workloadKeys) {
+		if !activeCandidateKeys.workloadKeys[k] && !activeCandidateKeys.ownerKeys[k] {
 			scheduledNotAdmittedOwners[k] = true
+			excludedWLNames = append(excludedWLNames, k)
+		}
+	}
+	for _, k := range sortedNSNameKeys(excludedCandidateKeys.ownerAnyWLKeys) {
+		if !activeCandidateKeys.ownerKeys[k] && !activeCandidateKeys.workloadKeys[k] {
+			scheduledNotAdmittedOwners[k] = true
+			excludedOwnerAnyWLNames = append(excludedOwnerAnyWLNames, k)
+		}
+	}
+	for _, k := range sortedNSNameKeys(excludedCandidateKeys.ownerKeys) {
+		if !activeCandidateKeys.ownerKeys[k] && !activeCandidateKeys.workloadKeys[k] && !excludedCandidateKeys.ownerAnyWLKeys[k] {
+			excludedOwnerNames = append(excludedOwnerNames, k)
 		}
 	}
 
@@ -185,11 +198,6 @@ func buildInitialWorkloadsAndPods(
 	}
 	for k := range postT0SuppressedMKKeys {
 		appendUnique(k)
-	}
-	for k := range excludedCandidateKeys {
-		if !activeCandidateKeys[k] {
-			appendUnique(k)
-		}
 	}
 
 	// Resolve latest pre-start Pod Update payloads before filtering qualifying initial running pods.
@@ -245,13 +253,16 @@ func buildInitialWorkloadsAndPods(
 		pi.PodNewEvents,
 		pi.PodDeleteEpochs,
 		schema.FilterInitialRunningPodsOptions{
-			T0Epoch:                  opts.windowAnchorEpoch(),
-			EffectiveStartEpoch:      opts.EffectiveStartEpoch,
-			InitialWindowSec:         &iwCopy,
-			NotAdmittedWorkflowNames: notAdmittedWFNames,
-			EarliestAdmitByNS:        earliestAdmitByNS,
-			StrictTimestamps:         true,
-			PodIncarnations:          resolvedPodIncs,
+			T0Epoch:                       opts.windowAnchorEpoch(),
+			EffectiveStartEpoch:           opts.EffectiveStartEpoch,
+			InitialWindowSec:              &iwCopy,
+			NotAdmittedWorkflowNames:      notAdmittedWFNames,
+			ExcludedWorkloadNames:         excludedWLNames,
+			ExcludedOwnerNames:            excludedOwnerNames,
+			ExcludedOwnerNamesAnyWorkload: excludedOwnerAnyWLNames,
+			EarliestAdmitByNS:             earliestAdmitByNS,
+			StrictTimestamps:              true,
+			PodIncarnations:               resolvedPodIncs,
 		},
 	)
 	if err != nil {

@@ -148,6 +148,7 @@ type ChamberManager struct {
 	registryPF                          *k8sclient.ServicePortForward
 	registryPFPort                      int
 	registryPortResolved                bool
+	registryPortAdoptAttempted          bool
 	resolvedKueueImage                  string
 	resolvedExtensionImages             map[string]string
 	renderedControllerManagerConfigYAML string
@@ -164,6 +165,7 @@ type ChamberManager struct {
 	promBaseURLOverride     string
 	registryBaseURLOverride string
 	deployChamberHook       func(ctx context.Context, initialNodes []map[string]any, setInitialNodes bool) error
+	closeAPIServerPFHook    func(pf *k8sclient.ServicePortForward)
 }
 
 func hasDeployKustomization(root string) bool {

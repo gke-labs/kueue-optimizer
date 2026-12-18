@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -274,17 +275,18 @@ func TestPass7InitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
 	// without dropping a newer active incarnation sharing the same owner name.
 	finEp := t0 - 3.0
 	preEp := t0 - 2.0
-	excluded := map[schema.NamespaceNameKey]bool{}
+	var excluded candidateIdentityKeys
 	active, _, _, err := partitionAdmittedCandidates(
 		[]*admittedInitialCandidate{
 			{Namespace: "ns1", Kind: "Job", Name: "fin-job", FirstSeenEpoch: t0 - 10, ExecInfo: &schema.WorkloadExecutionInfo{WorkloadName: "wl-fin", FullEndEpoch: &finEp}},
 			{Namespace: "ns1", Kind: "Job", Name: "pre-job", FirstSeenEpoch: t0 - 10, ExecInfo: &schema.WorkloadExecutionInfo{WorkloadName: "wl-pre", AdmittedEpochs: []float64{t0 - 10}, PreemptedEpochs: []float64{preEp}}},
+			{Namespace: "ns1", Kind: "Job", Name: "unlinked-job", FirstSeenEpoch: t0 - 10, DeletedEpoch: &delEp},
 			{Namespace: "ns1", Kind: "Job", Name: "recreated", IncarnationIndex: 0, FirstSeenEpoch: t0 - 10, DeletedEpoch: &delEp, ScrapedWorkloadName: "wl-rec-0"},
 			{Namespace: "ns1", Kind: "Job", Name: "recreated", IncarnationIndex: 1, FirstSeenEpoch: t0 - 1, ScrapedWorkloadName: "wl-rec-1"},
 		},
 		map[schema.NamespaceNameKey]bool{}, nil, 1,
 		initialBuildOptions{T0Epoch: t0, EffectiveStartEpoch: t0, InitialWindowSec: 1, Speedup: 1},
-		nil, nil, nil, nil, excluded,
+		nil, nil, nil, nil, &excluded,
 	)
 	if err != nil {
 		t.Fatalf("partitionAdmittedCandidates: %v", err)
@@ -292,10 +294,21 @@ func TestPass7InitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
 	if len(active) != 1 || active[0].Name != "recreated" || active[0].IncarnationIndex != 1 {
 		t.Fatalf("expected only active recreated inc 1, got %+v", active)
 	}
-	for _, want := range []string{"fin-job", "wl-fin", "pre-job", "wl-pre", "wl-rec-0"} {
-		if !excluded[schema.NamespaceNameKey{Namespace: "ns1", Name: want}] {
-			t.Fatalf("expected %q in excludedKeysOut, got %+v", want, excluded)
+	for _, want := range []string{"wl-fin", "wl-pre", "wl-rec-0"} {
+		if !excluded.workloadKeys[schema.NamespaceNameKey{Namespace: "ns1", Name: want}] {
+			t.Fatalf("expected %q in excluded.workloadKeys, got %+v", want, excluded)
 		}
+	}
+	for _, want := range []string{"fin-job", "pre-job", "unlinked-job", "recreated"} {
+		if !excluded.ownerKeys[schema.NamespaceNameKey{Namespace: "ns1", Name: want}] {
+			t.Fatalf("expected %q in excluded.ownerKeys, got %+v", want, excluded)
+		}
+	}
+	if !excluded.ownerAnyWLKeys[schema.NamespaceNameKey{Namespace: "ns1", Name: "unlinked-job"}] {
+		t.Fatalf("expected unlinked-job in excluded.ownerAnyWLKeys, got %+v", excluded)
+	}
+	if excluded.ownerAnyWLKeys[schema.NamespaceNameKey{Namespace: "ns1", Name: "recreated"}] {
+		t.Fatalf("did not expect workload-linked recreated in excluded.ownerAnyWLKeys, got %+v", excluded)
 	}
 }
 
@@ -485,5 +498,438 @@ func TestPass7SlopAndCleanupFixes(t *testing.T) {
 	}))
 	if inUse, _ := IsKueueInfraObjectStillInUse(context.Background(), emptyMgr.ChamberClient(), ScheduledInfraEvent{ObjectKind: "Cohort", Name: "other"}, depsCycle); inUse {
 		t.Fatalf("expected unrelated cohort 'other' not in use on cycle")
+	}
+}
+
+func TestPass8ExecuteInfraEventIgnoresResubmittedInit(t *testing.T) {
+	var deletesMu sync.Mutex
+	deletedPaths := map[string]bool{}
+	workerMgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodDelete {
+			deletesMu.Lock()
+			deletedPaths[r.URL.Path] = true
+			deletesMu.Unlock()
+			_, _ = w.Write([]byte(`{"status":"Success"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	wk := [2]string{"default", "t0-local"}
+	iwl := InitialWorkloadPodGroup{
+		Namespace:        "default",
+		WorkloadName:     "t0-local",
+		LocalQueueName:   "lq-1",
+		ClusterQueueName: "cq-1",
+		Pods:             []InitialPodSpec{{Name: "p0", Namespace: "default", RemainingDurationSec: 30}},
+	}
+	s := &multiKueueReplaySession{
+		pollIntervalSec: 0.5,
+		health:          newWorkerHealth(),
+		chambers:        map[string]*chamber.ChamberManager{"worker-1": workerMgr},
+		bundles:         map[string]*ScenarioBundle{"worker-1": {}},
+		createHeaps:     map[string]*minHeap[ScheduledWorkflow]{"worker-1": newMinHeap[ScheduledWorkflow](nil, lessScheduledWorkflow)},
+		progress:        map[string]*clusterProgress{"worker-1": newClusterProgress([]string{"default"}, map[[2]string]bool{wk: true})},
+		activeInitialWLs: map[string][]InitialWorkloadPodGroup{
+			"worker-1": {iwl},
+		},
+		localResubmitWLByKey: map[string]map[[2]string]InitialWorkloadPodGroup{
+			"worker-1": {wk: iwl},
+		},
+		cancelledUnsubmitted:  map[string]map[OwnerKey]bool{"worker-1": {}},
+		submittedNonCancelled: map[string]map[[2]string][3]string{"worker-1": {}},
+		deferredInfraLogged:   map[deferredInfraKey]bool{},
+		queueTracker: map[string]*clusterQueueTrackers{
+			"worker-1": {
+				LQToCQ:       map[[2]string]string{{"default", "lq-1"}: "cq-1"},
+				CQToCohort:   map[string]string{"cq-1": "cohort-1"},
+				CohortParent: map[string]string{},
+				CQToFlavors:  map[string]map[string]bool{"cq-1": {"rf-1": true}},
+			},
+		},
+	}
+	events := []ScheduledInfraEvent{
+		{Seq: 1, EventType: "Deleted", ObjectKind: "LocalQueue", Namespace: "default", Name: "lq-1"},
+		{Seq: 2, EventType: "Deleted", ObjectKind: "Cohort", Name: "cohort-1"},
+		{Seq: 3, EventType: "Deleted", ObjectKind: "ResourceFlavor", Name: "rf-1"},
+	}
+	for _, ev := range events {
+		resched, err := s.executeInfraEvent(context.Background(), "worker-1", ev, 1.0)
+		if err != nil || resched == nil {
+			t.Fatalf("expected %s %s deferred before eviction, got resched=%+v err=%v", ev.ObjectKind, ev.Name, resched, err)
+		}
+	}
+	if err := s.resubmitEvictedLocalT0(context.Background(), "worker-1", map[[2]string]bool{wk: true}, map[[2]string]bool{}, map[[2]string]bool{wk: true}, 2.0); err != nil {
+		t.Fatalf("resubmitEvictedLocalT0: %v", err)
+	}
+	if !s.progress["worker-1"].ResubmittedInit[wk] {
+		t.Fatalf("expected ResubmittedInit set after eviction")
+	}
+	for _, ev := range events {
+		resched, err := s.executeInfraEvent(context.Background(), "worker-1", ev, 3.0)
+		if err != nil || resched != nil {
+			t.Fatalf("expected %s %s deleted after ResubmittedInit, got resched=%+v err=%v", ev.ObjectKind, ev.Name, resched, err)
+		}
+	}
+	deletesMu.Lock()
+	gotCount := len(deletedPaths)
+	deletesMu.Unlock()
+	if gotCount != len(events) {
+		t.Fatalf("expected %d DELETE calls after ResubmittedInit, got %d (%+v)", len(events), gotCount, deletedPaths)
+	}
+}
+
+func makeTestWorkerT0JobLink(ns, jobName, wlName string, isInfinite bool) *t0Link {
+	parent := map[string]any{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]any{"name": jobName, "namespace": ns},
+		"spec": map[string]any{
+			"template": map[string]any{
+				"metadata": map[string]any{},
+				"spec":     map[string]any{"containers": []any{map[string]any{"name": "c"}}},
+			},
+		},
+	}
+	iwl := InitialWorkloadPodGroup{
+		Namespace:    ns,
+		WorkloadName: wlName,
+		OwnerKind:    "Job",
+		OwnerName:    jobName,
+		Pods:         []InitialPodSpec{{Name: jobName + "-0", Namespace: ns, IsInfinite: isInfinite}},
+	}
+	return &t0Link{
+		Link:      MultiKueueInitialLink{ManagerIWL: iwl, WorkerClusterName: "worker-1", Origin: "origin-1"},
+		Kind:      "Job",
+		Name:      jobName,
+		MgrParent: parent,
+		MgrWorkload: map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "Workload",
+			"metadata":   map[string]any{"name": wlName, "namespace": ns},
+			"spec":       map[string]any{"podSets": []any{map[string]any{"name": "main", "count": 1}}},
+		},
+	}
+}
+
+func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
+	wb := &MultiKueueWorkerBundle{ClusterName: "worker-1", Bundle: &ScenarioBundle{}}
+
+	// Nil client is handled cleanly without panicking.
+	if got := discoverPartialHeldPods(context.Background(), nil, []*t0Link{makeTestWorkerT0JobLink("default", "job-a", "wl-a", false)}); got != nil {
+		t.Fatalf("discoverPartialHeldPods(nil) = %+v, want nil", got)
+	}
+	if _, _, err := bootstrapWorkerT0Links(context.Background(), nil, wb, []*t0Link{makeTestWorkerT0JobLink("default", "job-a", "wl-a", false)}, 100, time.Second, nil, nil); err == nil {
+		t.Fatalf("expected error for nil worker manager")
+	}
+
+	// (a) waitForWorkerAdoption fails with canceled ctx -> discovery uses uncanceled bounded ctx.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	var podScanCalls atomic.Int32
+	wMgrA := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/workloads"):
+			cancelA()
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/default/pods"):
+			podScanCalls.Add(1)
+			if r.Context().Err() != nil {
+				t.Errorf("pod discovery request arrived with canceled context: %v", r.Context().Err())
+			}
+			_, _ = w.Write([]byte(`{"items":[` +
+				`{"metadata":{"name":"job-a-held","annotations":{"` + T0CompletionHoldAnnotation + `":"true"}}},` +
+				`{"metadata":{"name":"job-a-plain"}},` +
+				`{"metadata":{"name":"job-a-deleting","deletionTimestamp":"2026-01-01T00:00:00Z","annotations":{"` + T0CompletionHoldAnnotation + `":"true"}}}` +
+				`]}`))
+		default:
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		}
+	}))
+	var cbMu sync.Mutex
+	var cbPodsA [][2]string
+	gotA, _, errA := bootstrapWorkerT0Links(ctxA, wMgrA, wb, []*t0Link{makeTestWorkerT0JobLink("default", "job-a", "wl-a", false)}, 100, 5*time.Second, func(pods [][2]string) {
+		cbMu.Lock()
+		cbPodsA = append(cbPodsA, pods...)
+		cbMu.Unlock()
+	}, nil)
+	if !errors.Is(errA, context.Canceled) {
+		t.Fatalf("expected context.Canceled from waitForWorkerAdoption, got %v", errA)
+	}
+	if podScanCalls.Load() != 1 {
+		t.Fatalf("expected 1 pod discovery GET after canceled adoption wait, got %d", podScanCalls.Load())
+	}
+	if len(gotA) != 1 || gotA[0] != ([2]string{"default", "job-a-held"}) {
+		t.Fatalf("returned partial held pods = %+v, want [default/job-a-held]", gotA)
+	}
+	if len(cbPodsA) != 1 || cbPodsA[0] != ([2]string{"default", "job-a-held"}) {
+		t.Fatalf("callback partial held pods = %+v, want [default/job-a-held]", cbPodsA)
+	}
+
+	// (b) ApplyManifestsParallel fails partway -> still discovers partially spawned held pods.
+	wMgrB := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/jobs/job-fail") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"rejected"}`))
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/namespaces/default/pods") {
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"job-ok-0","annotations":{"` + T0CompletionHoldAnnotation + `":"true"}}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+	}))
+	var cbPodsB [][2]string
+	itemsB := []*t0Link{
+		makeTestWorkerT0JobLink("default", "job-ok", "wl-ok", false),
+		makeTestWorkerT0JobLink("default", "job-fail", "wl-fail", false),
+	}
+	gotB, _, errB := bootstrapWorkerT0Links(context.Background(), wMgrB, wb, itemsB, 100, 5*time.Second, func(pods [][2]string) {
+		cbMu.Lock()
+		cbPodsB = append(cbPodsB, pods...)
+		cbMu.Unlock()
+	}, nil)
+	if errB == nil {
+		t.Fatalf("expected error from partial ApplyManifestsParallel failure")
+	}
+	if len(gotB) != 1 || gotB[0] != ([2]string{"default", "job-ok-0"}) {
+		t.Fatalf("returned partial held pods = %+v, want [default/job-ok-0]", gotB)
+	}
+	if len(cbPodsB) != 1 || cbPodsB[0] != ([2]string{"default", "job-ok-0"}) {
+		t.Fatalf("callback partial held pods = %+v, want [default/job-ok-0]", cbPodsB)
+	}
+
+	// (c) Infinite-only link failing in ApplyManifestsParallel skips pod discovery scan.
+	var infScanCalls atomic.Int32
+	wMgrC := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/jobs/job-inf") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"rejected"}`))
+			return
+		}
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pods") {
+			infScanCalls.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+	}))
+	if gotC, _, errC := bootstrapWorkerT0Links(context.Background(), wMgrC, wb, []*t0Link{makeTestWorkerT0JobLink("default", "job-inf", "wl-inf", true)}, 100, time.Second, nil, nil); errC == nil || len(gotC) != 0 {
+		t.Fatalf("expected error and 0 held pods for infinite-only failure, got (%+v, %v)", gotC, errC)
+	}
+	if infScanCalls.Load() != 0 {
+		t.Fatalf("expected 0 pod discovery calls for infinite-only failure, got %d", infScanCalls.Load())
+	}
+
+	// (d) bootstrapMultiKueueInitialWorkloads populates res.HeldPodsByWorker on error.
+	mgrD := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/workloads") {
+			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"wl-fail","namespace":"default","ownerReferences":[{"kind":"Job","name":"job-fail"}]},"spec":{"podSets":[{"name":"main","count":1}]}}]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"job-fail","namespace":"default"}}`))
+	}))
+	mkBundleD := &MultiKueueScenarioBundle{
+		Management: &ScenarioBundle{},
+		Workers:    map[string]*MultiKueueWorkerBundle{"worker-1": wb},
+		InitialLinks: []MultiKueueInitialLink{
+			{
+				WorkerClusterName: "worker-1",
+				Origin:            "origin-1",
+				ManagerIWL: InitialWorkloadPodGroup{
+					Namespace:         "default",
+					WorkloadName:      "synth-wl-fail",
+					OwnerKind:         "Job",
+					OwnerName:         "job-fail",
+					RawParentManifest: makeTestWorkerT0JobLink("default", "job-fail", "wl-fail", false).MgrParent,
+					Pods:              []InitialPodSpec{{Name: "job-fail-0", Namespace: "default", IsInfinite: false}},
+				},
+			},
+		},
+	}
+	fedD := &chamber.MultiKueueFederation{Manager: mgrD, Workers: map[string]*chamber.ChamberManager{"worker-1": wMgrB}}
+	resD, errD := bootstrapMultiKueueInitialWorkloads(context.Background(), fedD, mkBundleD, 100, time.Second, nil, nil, nil)
+	if errD == nil {
+		t.Fatalf("expected error from bootstrapMultiKueueInitialWorkloads")
+	}
+	if resD == nil || len(resD.HeldPodsByWorker["worker-1"]) != 1 || resD.HeldPodsByWorker["worker-1"][0] != ([2]string{"default", "job-ok-0"}) {
+		t.Fatalf("expected HeldPodsByWorker populated on error, got %+v", resD)
+	}
+}
+
+func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
+	t0 := 1767225600.0
+	finEp := t0 - 5.0
+	delEp := t0 - 5.0
+	opts := initialBuildOptions{
+		T0Epoch:                t0,
+		EffectiveStartEpoch:    t0,
+		InitialWindowSec:       1,
+		Speedup:                1,
+		MinPodDurationSec:      0.1,
+		InfinitePodDurationSec: 3600,
+		InfraPodsNamespace:     "infra",
+	}
+
+	// (a) Unenriched trace: finished Job/train (and unlinked Job/prep) must not drop train-2-abc or train-helper/prep-helper.
+	piUn := &parsedInfra{
+		Nodes: map[string]map[string]any{
+			"n0": {"status": map[string]any{"allocatable": map[string]any{"cpu": "16", "memory": "32Gi"}}},
+		},
+		CQs: map[string]map[string]any{"cq": {"metadata": map[string]any{"name": "cq"}}},
+		LQsByKey: map[schema.NamespaceNameKey]map[string]any{
+			{Namespace: "default", Name: "lq"}: {
+				"metadata": map[string]any{"name": "lq", "namespace": "default"},
+				"spec":     map[string]any{"clusterQueue": "cq"},
+			},
+		},
+		PodIncarnations: []schema.InitialPodEntry{
+			{Namespace: "default", PodName: "train", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
+			{Namespace: "default", PodName: "train-2-abc", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
+			{Namespace: "default", PodName: "train-helper", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
+			{Namespace: "default", PodName: "prep-helper", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
+		},
+	}
+	initWLsUn, _, initPodsUn, _, _, err := buildInitialWorkloadsAndPods(
+		piUn,
+		[]*admittedInitialCandidate{
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "train", LocalQueueName: "lq", FirstSeenEpoch: t0 - 20, ExecInfo: &schema.WorkloadExecutionInfo{WorkloadName: "job-train-old", FullEndEpoch: &finEp}},
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "prep", LocalQueueName: "lq", FirstSeenEpoch: t0 - 20, DeletedEpoch: &delEp},
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "train-2", LocalQueueName: "lq", FirstSeenEpoch: t0 - 10},
+		},
+		nil, nil, nil, nil, opts, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("buildInitialWorkloadsAndPods(unenriched): %v", err)
+	}
+	if len(initWLsUn) != 1 || initWLsUn[0].OwnerName != "train-2" || len(initWLsUn[0].Pods) != 1 {
+		t.Fatalf("expected live Job/train-2 with 1 pod, got %+v", initWLsUn)
+	}
+	unmanaged := map[string]bool{}
+	for _, p := range initPodsUn {
+		unmanaged[asString(asMap(p.Manifest["metadata"])["annotations"].(map[string]any)["kueue-optimizer.gke.io/original-name"])] = true
+	}
+	if len(unmanaged) != 2 || !unmanaged["train-helper"] || !unmanaged["prep-helper"] {
+		t.Fatalf("expected unmanaged train-helper and prep-helper preserved (and exact 'train' excluded), got %+v", unmanaged)
+	}
+
+	// (b) Enriched trace: deleted inc=0 of Job/foo (job-foo-old) does not drop execution-time-only inc=1 (job-foo-new),
+	// while job-foo-old's own pod and an unlinked deleted Job/bar's pod remain excluded.
+	piEn := &parsedInfra{
+		Nodes:    piUn.Nodes,
+		CQs:      piUn.CQs,
+		LQsByKey: piUn.LQsByKey,
+		PodIncarnations: []schema.InitialPodEntry{
+			{Namespace: "default", PodName: "foo-old-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-old", "placement": "n0"}},
+			{Namespace: "default", PodName: "foo-new-0", EvEpoch: t0 - 2, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-new", "placement": "n0"}},
+			{Namespace: "default", PodName: "bar-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "bar", "workloadName": "job-bar-0", "placement": "n0"}},
+		},
+	}
+	execEn := &schema.ExecutionTimeIndex{
+		ByWorkloadName: map[schema.NamespaceNameKey]*schema.WorkloadExecutionInfo{
+			{Namespace: "default", Name: "job-foo-old"}: {Namespace: "default", WorkloadName: "job-foo-old", OwnerKind: "Job", OwnerName: "foo", LocalQueueName: "lq", ClusterQueueName: "cq"},
+			{Namespace: "default", Name: "job-foo-new"}: {Namespace: "default", WorkloadName: "job-foo-new", OwnerKind: "Job", OwnerName: "foo", LocalQueueName: "lq", ClusterQueueName: "cq", AdmittedEpochs: []float64{t0 - 2}},
+		},
+	}
+	initWLsEn, _, initPodsEn, _, _, err := buildInitialWorkloadsAndPods(
+		piEn,
+		[]*admittedInitialCandidate{
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "foo", IncarnationIndex: 0, FirstSeenEpoch: t0 - 20, DeletedEpoch: &delEp, ScrapedWorkloadName: "job-foo-old"},
+			{Namespace: "default", OrigNamespace: "default", Kind: "Job", Name: "bar", IncarnationIndex: 0, FirstSeenEpoch: t0 - 20, DeletedEpoch: &delEp},
+		},
+		nil, nil, nil, execEn, opts, nil, nil,
+	)
+	if err != nil {
+		t.Fatalf("buildInitialWorkloadsAndPods(enriched): %v", err)
+	}
+	if len(initWLsEn) != 1 || initWLsEn[0].OwnerName != "foo" || initWLsEn[0].ScrapedWorkloadName != "job-foo-new" {
+		t.Fatalf("expected only job-foo-new, got %+v", initWLsEn)
+	}
+	if len(initPodsEn) != 0 {
+		t.Fatalf("expected no leaked infra pods from excluded workloads, got %+v", initPodsEn)
+	}
+}
+
+func TestPass8BuildLocalResubmitMapNilResubmitItem(t *testing.T) {
+	var writes atomic.Int32
+	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+			writes.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	worker := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
+			writes.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[` +
+			`{"metadata":{"namespace":"default","name":"t0-pg","annotations":{"kueue.x-k8s.io/is-group-workload":"true"}},"status":{"conditions":[{"type":"Evicted","status":"True"},{"type":"Finished","status":"True","reason":"Evicted"}]}},` +
+			`{"metadata":{"namespace":"default","name":"t0-big-c1"},"status":{"conditions":[{"type":"Evicted","status":"True"}]}}` +
+			`]}`))
+	}))
+	pgKey := [2]string{"default", "t0-pg"}
+	chunkKey := [2]string{"default", "t0-big-c1"}
+	infKey := [2]string{"default", "t0-inf"}
+	mkBundle := &MultiKueueScenarioBundle{
+		Management:  &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+		WorkerOrder: []string{"worker-1"},
+		Workers: map[string]*MultiKueueWorkerBundle{
+			"worker-1": {
+				ClusterName: "worker-1",
+				Bundle:      &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+				LocalInitialWorkloads: []InitialWorkloadPodGroup{
+					{Namespace: "default", WorkloadName: "t0-pg", OwnerKind: "PodGroup", Pods: []InitialPodSpec{{Name: "p0", RemainingDurationSec: 10}}},
+					{Namespace: "default", WorkloadName: "t0-big-c1", OwnerKind: "Job", ChunkIndex: 1, ChunkCount: 2, Pods: []InitialPodSpec{{Name: "p1", RemainingDurationSec: 10}}},
+					{Namespace: "default", WorkloadName: "t0-inf", OwnerKind: "PodGroup", Pods: []InitialPodSpec{{Name: "p2", IsInfinite: true}}},
+				},
+			},
+		},
+	}
+	var sharedBuf bytes.Buffer
+	fed := &chamber.MultiKueueFederation{Manager: mgr, Workers: map[string]*chamber.ChamberManager{"worker-1": worker}}
+	s, err := newMultiKueueReplaySession(fed, mkBundle, MultiKueueReplayOptions{
+		StatusIntervalSec: 1,
+		Out:               &sharedBuf,
+		ErrOut:            &sharedBuf,
+		FiniteInitialWorkloadKeys: map[string]map[[2]string]bool{
+			"worker-1": {pgKey: true, chunkKey: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("newMultiKueueReplaySession: %v", err)
+	}
+	if s.out != s.errOut {
+		t.Fatalf("expected aliased Out/ErrOut to share a single syncWriter in replay session")
+	}
+	resubMap := s.localResubmitWLByKey["worker-1"]
+	if _, ok := resubMap[pgKey]; !ok {
+		t.Fatalf("expected finite PodGroup with nil ResubmitItem in localResubmitWLByKey")
+	}
+	if _, ok := resubMap[chunkKey]; !ok {
+		t.Fatalf("expected finite chunk>=1 workload with nil ResubmitItem in localResubmitWLByKey")
+	}
+	if _, ok := resubMap[infKey]; ok {
+		t.Fatalf("did not expect infinite workload with nil ResubmitItem in localResubmitWLByKey")
+	}
+	if s.progress["worker-1"].AllDone() {
+		t.Fatalf("expected AllDone()=false before eviction observation")
+	}
+
+	s.t0Start = time.Now()
+	if err := s.observeProgress(context.Background()); err != nil {
+		t.Fatalf("observeProgress: %v", err)
+	}
+	if writes.Load() != 0 {
+		t.Fatalf("expected 0 write requests for nil ResubmitItem workloads, got %d", writes.Load())
+	}
+	if !s.progress["worker-1"].ResubmittedInit[pgKey] || !s.progress["worker-1"].ResubmittedInit[chunkKey] {
+		t.Fatalf("expected ResubmittedInit set for both evicted workloads, got %+v", s.progress["worker-1"].ResubmittedInit)
+	}
+	if !s.progress["worker-1"].AllDone() || !s.allWorkloadsFinished() {
+		t.Fatalf("expected AllDone() and allWorkloadsFinished() true after eviction of nil-ResubmitItem finite workloads")
 	}
 }

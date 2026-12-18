@@ -212,8 +212,7 @@ func attachNodeTimelinesToEndSnapshots(endSnapshots map[string]map[string]any, n
 // RunMultiKueueTestrunner executes the full MultiKueue runner lifecycle (cleanup, dry-run, or live run).
 // Returns (exitCode, usageError, runtimeError).
 func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, errOut io.Writer) (int, error, error) {
-	out = schema.NewSyncWriter(out)
-	errOut = schema.NewSyncWriter(errOut)
+	out, errOut = schema.NewSyncWriterPair(out, errOut)
 	if opts.CleanupWorkloads {
 		return 2, errors.New("--cleanup-workloads is not supported for MultiKueue scenario directories; use --cleanup to tear down the management and worker chambers"), nil
 	}
