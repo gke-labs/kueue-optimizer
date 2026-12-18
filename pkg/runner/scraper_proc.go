@@ -379,6 +379,15 @@ func WaitForScraperT0Barrier(
 	expectedNodes, expectedCQs, expectedMultiKueueClusters int,
 	timeout time.Duration,
 ) error {
+	return waitForScraperT0Barrier(ctx, handle, expectedNodes, expectedCQs, expectedMultiKueueClusters, timeout, 7500*time.Millisecond)
+}
+
+func waitForScraperT0Barrier(
+	ctx context.Context,
+	handle *ScraperProcessHandle,
+	expectedNodes, expectedCQs, expectedMultiKueueClusters int,
+	timeout, jsonlFallbackQuiescence time.Duration,
+) error {
 	if timeout <= 0 {
 		timeout = 45 * time.Second
 	}
@@ -400,7 +409,6 @@ func WaitForScraperT0Barrier(
 	totalEvents := 0
 	var fileOffset int64
 	lastGrowth := time.Now()
-	const jsonlFallbackQuiescence = 7500 * time.Millisecond
 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -426,7 +434,6 @@ func WaitForScraperT0Barrier(
 				totalEvents = 0
 			}
 			if curSize > fileOffset {
-				lastGrowth = time.Now()
 				if f, openErr := os.Open(infraPath); openErr == nil {
 					if _, seekErr := f.Seek(fileOffset, 0); seekErr == nil {
 						rawChunk := make([]byte, curSize-fileOffset)
@@ -476,7 +483,10 @@ func WaitForScraperT0Barrier(
 								}
 							}
 						}
-						fileOffset += consumed
+						if consumed > 0 {
+							fileOffset += consumed
+							lastGrowth = time.Now()
+						}
 					}
 					_ = f.Close()
 				}

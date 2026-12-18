@@ -305,7 +305,7 @@ func BootstrapInitialDeployments(
 	patchBatch := func(tasks []patchTask) error {
 		var mu sync.Mutex
 		var firstErr error
-		runParallel(ctx, len(tasks), min(16, len(tasks)), func(c context.Context, i int) {
+		if err := runParallel(ctx, len(tasks), min(16, len(tasks)), func(c context.Context, i int) {
 			t := tasks[i]
 			_, _, err := CheckedAPIRequest(
 				c, client, "PATCH",
@@ -320,7 +320,9 @@ func BootstrapInitialDeployments(
 				}
 				mu.Unlock()
 			}
-		})
+		}); err != nil && firstErr == nil {
+			firstErr = err
+		}
 		return firstErr
 	}
 

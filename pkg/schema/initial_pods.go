@@ -277,12 +277,9 @@ func FilterInitialRunningPods(
 		}
 		pOwner := asString(pl["ownerName"])
 		pWL := asString(pl["workloadName"])
-		if pOwner != "" {
-			if notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pOwner}] {
-				continue
-			}
-		} else if pWL != "" {
-			if notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pWL}] {
+		if pOwner != "" || pWL != "" {
+			if (pOwner != "" && notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pOwner}]) ||
+				(pWL != "" && notAdmittedExact[NamespaceNameKey{Namespace: pNS, Name: pWL}]) {
 				continue
 			}
 		} else if !hasEnrichedLinkage {

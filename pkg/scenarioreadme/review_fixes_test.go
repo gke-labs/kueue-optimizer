@@ -890,3 +890,126 @@ func TestPass6ScenarioReadmeFixes(t *testing.T) {
 		t.Errorf("expected cq-empty-rg row in ClusterQueue table")
 	}
 }
+
+func TestPass7ScenarioReadmeFixes(t *testing.T) {
+	// 1. (#21) parsePodGroupTotalCount rejects zero, negative, and non-integer values.
+	for _, raw := range []string{"", "0", "-1", "-42", "abc"} {
+		if got := parsePodGroupTotalCount(map[string]any{"kueue.x-k8s.io/pod-group-total-count": raw}, nil); got != nil {
+			t.Errorf("parsePodGroupTotalCount(%q) = %d, want nil", raw, *got)
+		}
+	}
+	if got := parsePodGroupTotalCount(map[string]any{"kueue.x-k8s.io/pod-group-total-count": "2"}, nil); got == nil || *got != 2 {
+		t.Errorf("parsePodGroupTotalCount(\"2\") = %v, want 2", got)
+	}
+
+	t0 := "2026-08-01T00:00:00Z"
+	t10 := "2026-08-01T00:00:10Z"
+	scDir := filepath.Join(t.TempDir(), "pass7-readme")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "8", "32Gi", "110", nil, nil)},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "Cohort",
+			"metadata": map[string]any{"name": "cohort-pad"},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue",
+			"metadata": map[string]any{"name": "cq-pad"},
+			"spec":     map[string]any{"cohortName": " cohort-pad "},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion":  "kueue.x-k8s.io/v1beta2",
+			"kind":        "WorkloadPriorityClass",
+			"metadata":    map[string]any{"name": "wpc-desc"},
+			"value":       100,
+			"description": "tier | alpha\nline2\r\nline3",
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion":  "scheduling.k8s.io/v1",
+			"kind":        "PriorityClass",
+			"metadata":    map[string]any{"name": "k8s-desc"},
+			"value":       50,
+			"description": "k8s | beta\nnext",
+		}},
+	})
+
+	makePGPod := func(name, pgName, created, totalCount string) map[string]any {
+		return map[string]any{
+			"apiVersion": "v1", "kind": "Pod",
+			"metadata": map[string]any{
+				"name": name, "namespace": "team-a", "creationTimestamp": created,
+				"labels": map[string]any{
+					"kueue.x-k8s.io/queue-name":     "lq",
+					"kueue.x-k8s.io/pod-group-name": pgName,
+				},
+				"annotations": map[string]any{
+					"kueue.x-k8s.io/pod-group-total-count":              totalCount,
+					"kueue-optimizer.gke.io/pod-execution-time-seconds": "30",
+				},
+			},
+			"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+			},
+		}
+	}
+	jNoLQ := makeTestJob("j-no-lq", "team-a", "", "1", "2Gi", map[string]any{
+		"kueue-optimizer.gke.io/pod-execution-time-seconds": "30",
+	})
+	jNoLQLabels := jNoLQ["metadata"].(map[string]any)["labels"].(map[string]any)
+	delete(jNoLQLabels, "kueue.x-k8s.io/queue-name")
+	jNoLQLabels["kueue.x-k8s.io/priority-class"] = "wpc-desc"
+
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), []map[string]any{
+		// pod-group-total-count "0" then "2" (>0.5s later): must stay 1 PodGroup and backfill 2.
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pgz-0", "namespace": "team-a", "localQueueName": "lq", "object": makePGPod("pgz-0", "pg-zero", t0, "0")}},
+		{"timestamp": t10, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pgz-1", "namespace": "team-a", "localQueueName": "lq", "object": makePGPod("pgz-1", "pg-zero", t10, "2")}},
+		// pod-group-total-count "-1" then "3" (>0.5s later): must stay 1 PodGroup and backfill 3.
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pgn-0", "namespace": "team-a", "localQueueName": "lq", "object": makePGPod("pgn-0", "pg-neg", t0, "-1")}},
+		{"timestamp": t10, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pgn-1", "namespace": "team-a", "localQueueName": "lq", "object": makePGPod("pgn-1", "pg-neg", t10, "3")}},
+		// Job with no LocalQueue -> renders <none> HTML-escaped inside <summary><code>.
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Job", "name": "j-no-lq", "namespace": "team-a", "localQueueName": "", "object": jNoLQ}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	var pgZero, pgNeg []*ParsedWorkload
+	for _, w := range a.UnadmittedWFs {
+		switch w.Name {
+		case "pg-zero":
+			pgZero = append(pgZero, w)
+		case "pg-neg":
+			pgNeg = append(pgNeg, w)
+		}
+	}
+	if len(pgZero) != 1 || pgZero[0].TotalPods != 2 || pgZero[0].PGTotalCount == nil || *pgZero[0].PGTotalCount != 2 {
+		t.Errorf("pg-zero split or failed backfill: count=%d entries=%+v", len(pgZero), pgZero)
+	}
+	if len(pgNeg) != 1 || pgNeg[0].TotalPods != 2 || pgNeg[0].PGTotalCount == nil || *pgNeg[0].PGTotalCount != 3 {
+		t.Errorf("pg-neg split or failed backfill: count=%d entries=%+v", len(pgNeg), pgNeg)
+	}
+
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	if !strings.Contains(md, "LocalQueue <code>team-a/&lt;none&gt;</code>") {
+		t.Errorf("expected HTML-escaped <none> in LocalQueue summary")
+	}
+	if strings.Contains(md, "LocalQueue <code>team-a/<none></code>") {
+		t.Errorf("found unescaped <none> tag in LocalQueue summary")
+	}
+	for _, want := range []string{
+		`| ` + "`wpc-desc`" + ` | **` + "`100`" + `** | ` + "`kueue.x-k8s.io/v1beta2`" + ` | tier \| alpha line2 line3 |`,
+		`| ` + "`k8s-desc`" + ` | **` + "`50`" + `** | ` + "`scheduling.k8s.io/v1`" + ` | k8s \| beta next |`,
+		`**1** (` + "`cq-pad`" + `)`,
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("rendered README missing %q", want)
+		}
+	}
+}

@@ -271,6 +271,8 @@ func SetupAndActivateFederation(
 	skipDeploy bool,
 	out, errOut io.Writer,
 ) (*FederationT0State, error) {
+	out = schema.NewSyncWriter(out)
+	errOut = schema.NewSyncWriter(errOut)
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
@@ -340,7 +342,14 @@ func SetupAndActivateFederation(
 	var setupErr error
 	defer func() {
 		if setupErr != nil {
-			if rErr := ReleaseT0PodCompletionHold(ctx, federation, state); rErr != nil && errOut != nil {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(baseCtx), 15*time.Second)
+			rErr := ReleaseT0PodCompletionHold(relCtx, federation, state)
+			relCancel()
+			if rErr != nil && errOut != nil {
 				fmt.Fprintf(errOut, "WARNING: could not clean up t0 completion holds: %v\n", rErr)
 			}
 		}
@@ -353,7 +362,7 @@ func SetupAndActivateFederation(
 		err        error
 	}
 	localResults := make([]localRes, len(workers))
-	runParallel(ctx, len(workers), min(24, len(workers)), func(c context.Context, i int) {
+	localRunErr := runParallel(ctx, len(workers), min(24, len(workers)), func(c context.Context, i int) {
 		w := workers[i]
 		fk, hp, err := bootstrapWorkerLocalInitialState(
 			c, federation.Workers[w], mkBundle.Workers[w], bootstrapRefTime,
@@ -362,14 +371,22 @@ func SetupAndActivateFederation(
 		localResults[i] = localRes{finiteKeys: fk, heldPods: hp, err: err}
 	})
 	for i, w := range workers {
-		if localResults[i].err != nil {
-			setupErr = localResults[i].err
+		recordWorkerHeldPods(w, localResults[i].heldPods)
+	}
+	for _, lr := range localResults {
+		if lr.err != nil {
+			setupErr = lr.err
 			return state, setupErr
 		}
+	}
+	if localRunErr != nil {
+		setupErr = localRunErr
+		return state, setupErr
+	}
+	for i, w := range workers {
 		for _, fk := range localResults[i].finiteKeys {
 			state.FiniteWorkloadKeys[w][fk] = true
 		}
-		recordWorkerHeldPods(w, localResults[i].heldPods)
 	}
 
 	// Management prerequisites (including MultiKueueConfig + AdmissionCheck before paired t0).
@@ -442,7 +459,7 @@ func SetupAndActivateFederation(
 	// Activate worker queues first, then extract cross-chamber worker kubeconfigs.
 	kubeconfigs := make([]string, len(workers))
 	kcErrs := make([]error, len(workers))
-	runParallel(ctx, len(workers), min(24, len(workers)), func(c context.Context, i int) {
+	kcRunErr := runParallel(ctx, len(workers), min(24, len(workers)), func(c context.Context, i int) {
 		wName := workers[i]
 		wMgr := federation.Workers[wName]
 		qDocs := docsOfKind(mkBundle.Workers[wName].Bundle, "ClusterQueue", "LocalQueue")
@@ -459,6 +476,10 @@ func SetupAndActivateFederation(
 			setupErr = err
 			return state, err
 		}
+	}
+	if kcRunErr != nil {
+		setupErr = kcRunErr
+		return state, kcRunErr
 	}
 
 	secretDocs := make([]map[string]any, 0, len(workers))

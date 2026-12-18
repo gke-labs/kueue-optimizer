@@ -131,6 +131,8 @@ type ChamberManager struct {
 	pfMu                                sync.Mutex
 	mu                                  sync.Mutex
 	closeGen                            atomic.Uint64
+	closeCtx                            context.Context
+	closeCancel                         context.CancelFunc
 	out                                 io.Writer
 	errOut                              io.Writer
 	dockerRunner                        DockerCmdRunner
@@ -547,6 +549,32 @@ func (m *ChamberManager) HealthComponents() map[string]string {
 	return comps
 }
 
+// withCloseContext derives a context from parent that is immediately canceled if Close()
+// runs for startGen (or if closeGen already advanced past startGen), without acquiring pfMu.
+func (m *ChamberManager) withCloseContext(parent context.Context, startGen uint64) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	m.mu.Lock()
+	if m.closeGen.Load() != startGen {
+		m.mu.Unlock()
+		cancel()
+		return ctx, cancel
+	}
+	if m.closeCtx == nil || m.closeCtx.Err() != nil {
+		m.closeCtx, m.closeCancel = context.WithCancel(context.Background())
+	}
+	closeCtx := m.closeCtx
+	m.mu.Unlock()
+
+	stop := context.AfterFunc(closeCtx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // Close releases all port-forwards, HTTP keep-alive connections, and temporary directories.
 // Ordering is two-phase:
 //  1. Immediately detach and close any active ChamberClient + stop SharedInformers before
@@ -558,13 +586,16 @@ func (m *ChamberManager) Close() {
 	if m == nil {
 		return
 	}
-	// Bump closeGen BEFORE acquiring locks so any concurrent Ensure*Connection goroutine queued
-	// behind pfMu (or mid-dial/mid-probe) sees the generation mismatch and aborts without
-	// recreating temp PKI dirs or leaking live port-forwards / ChamberClients post-Close().
-	// Sequential post-outage reconnects starting after Close() observe the new closeGen cleanly.
-	m.closeGen.Add(1)
-
+	// Bump closeGen and cancel closeCtx under mu (never waiting on pfMu) so any concurrent
+	// Ensure*Connection goroutine queued behind pfMu or blocked inside connectPortForwardLocked
+	// aborts promptly without stalling Close() or leaking live port-forwards / ChamberClients.
+	// Sequential post-outage reconnects starting after Close() observe the new closeGen and
+	// lazily allocate a fresh closeCtx.
 	m.mu.Lock()
+	m.closeGen.Add(1)
+	oldCloseCancel := m.closeCancel
+	m.closeCtx = nil
+	m.closeCancel = nil
 	wc := m.watchCache
 	m.watchCache = nil
 	cc := m.chamberClient
@@ -573,6 +604,9 @@ func (m *ChamberManager) Close() {
 	m.kubeconfigDigest = ""
 	m.mu.Unlock()
 
+	if oldCloseCancel != nil {
+		oldCloseCancel()
+	}
 	if cc != nil {
 		cc.Close()
 	}

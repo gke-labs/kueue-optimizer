@@ -385,3 +385,139 @@ func TestScraperRunWithoutReadyFile(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionSubdirDictionaryReservationAndCleanup(t *testing.T) {
+	ts := time.Date(2026, 12, 18, 14, 0, 0, 0, time.UTC)
+
+	t.Run("concurrent same-second calls reserve distinct 0600 files and syncDictionary writes cleanly", func(t *testing.T) {
+		sharedDictDir := filepath.Join(t.TempDir(), "nested-dicts")
+		dictBase := filepath.Join(sharedDictDir, "mapping.dict")
+		const workers = 16
+		results := make([]string, workers)
+		errs := make([]error, workers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			outDir := t.TempDir()
+			go func(idx int, dir string) {
+				defer wg.Done()
+				<-start
+				cfg := Config{
+					OutputDir:         dir,
+					SessionSubdir:     true,
+					InfraFile:         filepath.Join(dir, "infra.json"),
+					WorkflowsFile:     filepath.Join(dir, "workflows.json"),
+					ExecutionTimeFile: filepath.Join(dir, "execution-time.json"),
+					DictionaryFile:    dictBase,
+				}
+				if err := applySessionSubdir(&cfg, ts); err != nil {
+					errs[idx] = err
+					return
+				}
+				results[idx] = cfg.DictionaryFile
+			}(i, outDir)
+		}
+		close(start)
+		wg.Wait()
+
+		seen := make(map[string]bool, workers)
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				t.Fatalf("worker %d applySessionSubdir failed: %v", i, errs[i])
+			}
+			if results[i] == "" {
+				t.Fatalf("worker %d returned empty DictionaryFile", i)
+			}
+			if seen[results[i]] {
+				t.Fatalf("duplicate reserved dictionary path %q", results[i])
+			}
+			seen[results[i]] = true
+			info, err := os.Lstat(results[i])
+			if err != nil {
+				t.Fatalf("Lstat reserved dict %q: %v", results[i], err)
+			}
+			if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() != 0 {
+				t.Errorf("reserved dict %q: mode=%v size=%d, want regular 0600 empty file", results[i], info.Mode(), info.Size())
+			}
+		}
+
+		// Verify initial writeDictionaryFileAtomic and incremental appendDictionaryEntries work on a reserved empty file.
+		s := newTestScraper(t, Config{
+			HashNames:      true,
+			DictionaryFile: results[0],
+			HashSalt:       []byte("pass7-dict-reservation-salt-0000"),
+		}, nil, nil, nil)
+		_ = s.hasher.HashNameForKind("Job", "job-one")
+		if err := s.syncDictionary(); err != nil {
+			t.Fatalf("initial syncDictionary on reserved file failed: %v", err)
+		}
+		_ = s.hasher.HashNameForKind("Job", "job-two")
+		if err := s.syncDictionary(); err != nil {
+			t.Fatalf("incremental syncDictionary on reserved file failed: %v", err)
+		}
+		raw, err := os.ReadFile(results[0])
+		if err != nil {
+			t.Fatalf("ReadFile reserved dict: %v", err)
+		}
+		content := string(raw)
+		if !strings.Contains(content, "job-one") || !strings.Contains(content, "job-two") {
+			t.Errorf("expected both job-one and job-two in dictionary, got:\n%s", content)
+		}
+	})
+
+	t.Run("rejects directory and special paths without leaving orphaned sessionDir", func(t *testing.T) {
+		existingDir := t.TempDir()
+		for _, bad := range []string{".", "..", "/", existingDir, existingDir + string(os.PathSeparator)} {
+			baseDir := t.TempDir()
+			origInfra := filepath.Join(baseDir, "infra.json")
+			cfg := Config{
+				OutputDir:      baseDir,
+				SessionSubdir:  true,
+				InfraFile:      origInfra,
+				DictionaryFile: bad,
+			}
+			if err := applySessionSubdir(&cfg, ts); err == nil {
+				t.Errorf("applySessionSubdir(%q): expected error, got nil", bad)
+			}
+			entries, err := os.ReadDir(baseDir)
+			if err != nil {
+				t.Fatalf("ReadDir(%q): %v", baseDir, err)
+			}
+			if len(entries) != 0 {
+				t.Errorf("applySessionSubdir(%q) left orphaned entries in %s: %v", bad, baseDir, entries)
+			}
+			if cfg.OutputDir != baseDir || cfg.InfraFile != origInfra {
+				t.Errorf("applySessionSubdir(%q) mutated cfg on failure: %+v", bad, cfg)
+			}
+		}
+	})
+
+	t.Run("removes newly created sessionDir when dictionary allocation fails", func(t *testing.T) {
+		baseDir := t.TempDir()
+		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+			t.Fatalf("WriteFile blocker: %v", err)
+		}
+		origInfra := filepath.Join(baseDir, "infra.json")
+		cfg := Config{
+			OutputDir:      baseDir,
+			SessionSubdir:  true,
+			InfraFile:      origInfra,
+			DictionaryFile: filepath.Join(blockerFile, "dict.txt"),
+		}
+		if err := applySessionSubdir(&cfg, ts); err == nil {
+			t.Fatalf("expected applySessionSubdir to fail when dictionary parent is a regular file")
+		}
+		entries, err := os.ReadDir(baseDir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected orphaned sessionDir to be removed, found: %v", entries)
+		}
+		if cfg.OutputDir != baseDir || cfg.InfraFile != origInfra {
+			t.Errorf("expected cfg to remain unmutated on failure, got: %+v", cfg)
+		}
+	})
+}

@@ -147,11 +147,19 @@ func Generate(outputDir string, out io.Writer) error {
 			sumD += r.Duration
 			tpuS += r.Nodes * TPUsPerNode * r.Duration
 		}
+		avgNodes, avgDurMin, sharePct := 0.0, 0.0, 0.0
+		if count > 0 {
+			avgNodes = float64(sumN) / float64(count)
+			avgDurMin = float64(sumD) / float64(count) / 60.0
+		}
+		if totalTPUS > 0 {
+			sharePct = 100.0 * float64(tpuS) / float64(totalTPUS)
+		}
 		fmt.Fprintf(
 			out,
 			"  %-8s (val=%4d): count=%4d, nodes=[%d..%d] (avg=%.2f), dur=[%ds..%ds] (avg=%.1fm), share=%.1f%% TPU-s\n",
-			pc.Name, pc.Value, count, minN, maxN, float64(sumN)/float64(count),
-			minD, maxD, float64(sumD)/float64(count)/60.0, 100.0*float64(tpuS)/float64(totalTPUS),
+			pc.Name, pc.Value, count, minN, maxN, avgNodes,
+			minD, maxD, avgDurMin, sharePct,
 		)
 	}
 	for _, ch := range []string{"cohort-alpha", "cohort-beta", "cohort-gamma"} {
@@ -169,10 +177,14 @@ func Generate(outputDir string, out io.Writer) error {
 				nom += q.NominalNodes
 			}
 		}
+		offeredCohortPct := 0.0
+		if totalTPUS > 0 {
+			offeredCohortPct = 100.0 * float64(tpuS) / float64(totalTPUS)
+		}
 		fmt.Fprintf(
 			out,
 			"  %-12s: nominal=%3dn (%.1f%%), count=%4d, offered=%.1f%% TPU-s\n",
-			ch, nom, 100.0*float64(nom)/float64(TotalNodes), count, 100.0*float64(tpuS)/float64(totalTPUS),
+			ch, nom, 100.0*float64(nom)/float64(TotalNodes), count, offeredCohortPct,
 		)
 	}
 	return nil

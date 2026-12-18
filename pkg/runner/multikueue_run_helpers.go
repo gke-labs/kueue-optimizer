@@ -113,6 +113,7 @@ func PrintMultiKueueDryRun(mkBundle *MultiKueueScenarioBundle, opts TestrunnerOp
 
 // CleanupMultiKueueChambers tears down the management chamber and all worker chambers for a MultiKueue scenario.
 func CleanupMultiKueueChambers(ctx context.Context, opts TestrunnerOptions, out io.Writer) error {
+	out = schema.NewSyncWriter(out)
 	addrOpts, err := resolveMultiKueueChamberAddressOpts(opts)
 	if err != nil {
 		return err
@@ -279,6 +280,13 @@ func hotSwapReusedChambersKueueImage(ctx context.Context, opts TestrunnerOptions
 	})
 }
 
+func lookupManagerSnapshot(preCollected map[string]map[string]any) map[string]any {
+	if snap := preCollected[schema.ManagerSnapshotKey]; snap != nil {
+		return snap
+	}
+	return preCollected[ManagementClusterKey]
+}
+
 func reportMultiKueueMetrics(
 	ctx context.Context,
 	opts TestrunnerOptions,
@@ -292,6 +300,8 @@ func reportMultiKueueMetrics(
 	t0WorkloadCount int,
 	out, errOut io.Writer,
 ) error {
+	out = schema.NewSyncWriter(out)
+	errOut = schema.NewSyncWriter(errOut)
 	allOffline := make(map[string]bool)
 	for w := range offlineWorkers {
 		allOffline[w] = true
@@ -315,7 +325,7 @@ func reportMultiKueueMetrics(
 	allMgrs := federation.AllManagers()
 	var scrapeEndMu sync.Mutex
 	queryEnd := replayResult.EndEpoch
-	runParallel(ctx, len(allMgrs), len(allMgrs), func(c context.Context, i int) {
+	if err := runParallel(ctx, len(allMgrs), len(allMgrs), func(c context.Context, i int) {
 		m := allMgrs[i]
 		if port, err := m.EnsurePrometheusConnection(c, 30*time.Second); err == nil && port > 0 {
 			if ts, err := m.WaitForPrometheusScrape(c, replayResult.EndEpoch); err == nil && float64(ts) > 0 {
@@ -326,7 +336,9 @@ func reportMultiKueueMetrics(
 				scrapeEndMu.Unlock()
 			}
 		}
-	})
+	}); err != nil {
+		return err
+	}
 
 	workerTargets := make([]metrics.WorkerTarget, 0, len(mkBundle.WorkerOrder))
 	for _, ow := range federation.OrderedWorkers() {
@@ -346,7 +358,7 @@ func reportMultiKueueMetrics(
 		ClusterName:      ManagementClusterKey,
 		ChamberNamespace: federation.Manager.ChamberNamespace,
 		KubeconfigPath:   federation.Manager.KubeconfigPath,
-		Snapshot:         preCollected[ManagementClusterKey],
+		Snapshot:         lookupManagerSnapshot(preCollected),
 	}
 	if mgrPromPort := federation.Manager.EffectivePrometheusPort(); mgrPromPort > 0 {
 		mgrTarget.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", mgrPromPort)

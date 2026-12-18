@@ -386,9 +386,6 @@ func FormatObjAsYAML(obj any) string {
 	if obj == nil {
 		return ""
 	}
-	if s, ok := obj.(string); ok {
-		return s
-	}
 	safe := RedactObjForLogging(obj, "", false)
 	if s, ok := safe.(string); ok {
 		return s

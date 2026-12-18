@@ -260,7 +260,7 @@ featureGates:
 	}))
 	defer hostSrv.Close()
 
-	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL, QPS: 1000, Burst: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +784,7 @@ func TestFeatureGateRecoveryRetriesTransientRestartAndDropsChildOnParentRejectio
 	}))
 	defer hostSrv.Close()
 
-	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	hc, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL, QPS: 1000, Burst: 1000})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1306,5 +1306,481 @@ func TestPass6RegistryListTagsErrorAndWFPRDisableGateReconciliation(t *testing.T
 	}, "test-config")
 	if err == nil || !strings.Contains(err.Error(), "WaitForPodsReadyUnscheduledTimeout") {
 		t.Fatalf("expected waitForPodsReady.enable=false + WaitForPodsReadyUnscheduledTimeout=true to be rejected, got err=%v", err)
+	}
+}
+
+func TestPass7CloseCancelsInFlightConnectPortForwardLocked(t *testing.T) {
+	inGet := make(chan struct{})
+	var sawGet atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sawGet.CompareAndSwap(false, true) {
+			close(inGet)
+		}
+		<-r.Context().Done()
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+	defer srv.Close()
+
+	host, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "chamber-close-dial",
+		HostClient:       host,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dialErrCh := make(chan error, 1)
+	go func() {
+		startGen := mgr.closeGen.Load()
+		mgr.pfMu.Lock()
+		defer mgr.pfMu.Unlock()
+		_, dErr := mgr.connectPortForwardLocked(context.Background(), startGen, portForwardConnectSpec{
+			svcName:        "kwok-kube-apiserver",
+			remotePort:     6443,
+			allowEphemeral: true,
+			startEphemeral: true,
+			timeout:        60 * time.Second,
+			dialTimeout:    30 * time.Second,
+		})
+		dialErrCh <- dErr
+	}()
+
+	<-inGet
+	closeStart := time.Now()
+	closeDone := make(chan struct{})
+	go func() {
+		mgr.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+		if elapsed := time.Since(closeStart); elapsed > 2*time.Second {
+			t.Fatalf("Close() stalled for %v waiting for connectPortForwardLocked", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() stalled behind in-flight connectPortForwardLocked")
+	}
+
+	select {
+	case dErr := <-dialErrCh:
+		if dErr == nil || !strings.Contains(dErr.Error(), "chamber manager closed") {
+			t.Fatalf("connectPortForwardLocked err = %v, want 'chamber manager closed'", dErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("connectPortForwardLocked did not return after Close()")
+	}
+
+	// Sequential post-Close() reopen cycle must observe a fresh uncanceled context.
+	reopenCtx, reopenCancel := mgr.withCloseContext(context.Background(), mgr.closeGen.Load())
+	defer reopenCancel()
+	if err := reopenCtx.Err(); err != nil {
+		t.Fatalf("post-Close withCloseContext returned already-canceled ctx: %v", err)
+	}
+}
+
+func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Pagination via Link: rel="next", repo sorting, trimming, deduplication, escaping,
+	// and skipping HTTP 404 on HEAD manifest while propagating HTTP 500 and ctx cancellation.
+	var sawNestedTags bool
+	var sawEscapedTag bool
+	var mu sync.Mutex
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/_catalog" && r.URL.Query().Get("last") == "":
+			w.Header().Set("Link", `</v2/_catalog?last=b&n=2>; rel="next"`)
+			_, _ = w.Write([]byte(`{"repositories":["/z/img/","b"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/_catalog" && r.URL.Query().Get("last") == "b":
+			_, _ = w.Write([]byte(`{"repositories":["a","b"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/a/tags/list":
+			_, _ = w.Write([]byte(`{"tags":["gone","v1"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/b/tags/list":
+			_, _ = w.Write([]byte(`{"tags":["v?1"]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/z/img/tags/list":
+			mu.Lock()
+			sawNestedTags = true
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"tags":["latest"]}`))
+		case r.Method == http.MethodHead && r.URL.Path == "/v2/a/manifests/gone":
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodHead && r.URL.Path == "/v2/a/manifests/v1":
+			w.Header().Set("Docker-Content-Digest", "sha256:aaa")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead && r.URL.Path == "/v2/b/manifests/v?1":
+			mu.Lock()
+			sawEscapedTag = r.URL.RawQuery == "" && strings.Contains(r.RequestURI, "v%3F1")
+			mu.Unlock()
+			w.Header().Set("Docker-Content-Digest", "sha256:bbb")
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodHead && r.URL.Path == "/v2/z/img/manifests/latest":
+			w.Header().Set("Docker-Content-Digest", "sha256:zzz")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regSrv.Close()
+
+	entries, err := listRegistryImagesWithClient(ctx, regSrv.Client(), regSrv.URL, "localhost:30500")
+	if err != nil {
+		t.Fatalf("listRegistryImagesWithClient: %v", err)
+	}
+	if len(entries) != 3 {
+		t.Fatalf("entries len = %d, want 3: %+v", len(entries), entries)
+	}
+	wantRefs := []string{"localhost:30500/a:v1", "localhost:30500/b:v?1", "localhost:30500/z/img:latest"}
+	for i, want := range wantRefs {
+		if entries[i].ImageRef != want {
+			t.Errorf("entries[%d].ImageRef = %q, want %q", i, entries[i].ImageRef, want)
+		}
+	}
+	if !sawNestedTags || !sawEscapedTag {
+		t.Errorf("expected nested repo path and escaped tag (sawNestedTags=%v sawEscapedTag=%v)", sawNestedTags, sawEscapedTag)
+	}
+
+	regHead500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/_catalog":
+			_, _ = w.Write([]byte(`{"repositories":["kueue"]}`))
+		case "/v2/kueue/tags/list":
+			_, _ = w.Write([]byte(`{"tags":["v1"]}`))
+		case "/v2/kueue/manifests/v1":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regHead500.Close()
+	if got, err := listRegistryImagesWithClient(ctx, regHead500.Client(), regHead500.URL, "localhost:30500"); err == nil {
+		t.Fatalf("listRegistryImagesWithClient swallowed HTTP 500 on HEAD manifest: %+v", got)
+	}
+
+	// 2. AdoptExistingRegistryNodePort always marks registryPortResolved = true (404, 403, found, explicit).
+	cs := fake.NewClientset(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "kwok-registry", Namespace: "has-reg"},
+		Spec:       corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 5000, NodePort: 30777}}},
+	})
+	var listSvcCalls atomic.Int32
+	cs.PrependReactor("list", "services", func(_ k8stesting.Action) (bool, k8sruntime.Object, error) {
+		listSvcCalls.Add(1)
+		return false, nil, nil
+	})
+	cs.PrependReactor("get", "services", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		if action.GetNamespace() == "forbidden-reg" {
+			return true, nil, apierrors.NewForbidden(corev1.Resource("services"), "kwok-registry", errors.New("denied"))
+		}
+		return false, nil, nil
+	})
+	host := k8sclient.NewHostClientFromClients(nil, cs, nil)
+
+	checkResolved := func(t *testing.T, m *ChamberManager) {
+		t.Helper()
+		m.mu.Lock()
+		resolved := m.registryPortResolved
+		m.mu.Unlock()
+		if !resolved {
+			t.Fatalf("expected registryPortResolved == true for namespace %q", m.ChamberNamespace)
+		}
+	}
+
+	mMiss, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "missing-reg", HostClient: host})
+	defer mMiss.Close()
+	defPort := mMiss.EffectiveRegistryPort()
+	if got := mMiss.AdoptExistingRegistryNodePort(ctx); got != defPort {
+		t.Fatalf("AdoptExistingRegistryNodePort(404) = %d, want %d", got, defPort)
+	}
+	checkResolved(t, mMiss)
+	// EnsureRegistryConnection must NOT fall back to cluster-wide ListAllServices once resolved.
+	cCtx, cCancel := context.WithCancel(ctx)
+	cCancel()
+	_, _ = mMiss.EnsureRegistryConnection(cCtx, time.Second)
+	if listSvcCalls.Load() != 0 {
+		t.Fatalf("EnsureRegistryConnection listed cluster Services %d time(s) after AdoptExistingRegistryNodePort miss", listSvcCalls.Load())
+	}
+
+	m403, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "forbidden-reg", HostClient: host})
+	defer m403.Close()
+	if got := m403.AdoptExistingRegistryNodePort(ctx); got != m403.EffectiveRegistryPort() {
+		t.Fatalf("AdoptExistingRegistryNodePort(403) = %d", got)
+	}
+	checkResolved(t, m403)
+
+	mFound, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "has-reg", HostClient: host})
+	defer mFound.Close()
+	if got := mFound.AdoptExistingRegistryNodePort(ctx); got != 30777 {
+		t.Fatalf("AdoptExistingRegistryNodePort(found) = %d, want 30777", got)
+	}
+	checkResolved(t, mFound)
+
+	exp := 30888
+	mExp, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "has-reg", RegistryPort: &exp, HostClient: host})
+	defer mExp.Close()
+	if got := mExp.AdoptExistingRegistryNodePort(ctx); got != 30888 {
+		t.Fatalf("AdoptExistingRegistryNodePort(explicit) = %d, want 30888", got)
+	}
+	checkResolved(t, mExp)
+}
+
+func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ParseKueueConfigurationPayload strict bool + null preemptionStrategies + non-negative backoffLimitCount.
+	invalidDocs := []struct {
+		name string
+		doc  map[string]any
+	}{
+		{"fairSharing.enable string", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration", "fairSharing": map[string]any{"enable": "false"}}},
+		{"fairSharing.enable int", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration", "fairSharing": map[string]any{"enable": 1}}},
+		{"waitForPodsReady.enable string", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration", "waitForPodsReady": map[string]any{"enable": "no"}}},
+		{"negative backoffLimitCount", map[string]any{"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration", "waitForPodsReady": map[string]any{"requeuingStrategy": map[string]any{"backoffLimitCount": -1}}}},
+	}
+	for _, tc := range invalidDocs {
+		if _, err := ParseKueueConfigurationPayload(tc.doc, tc.name); err == nil {
+			t.Errorf("%s: expected validation error, got nil", tc.name)
+		}
+	}
+	parsedNulls, err := ParseKueueConfigurationPayload(map[string]any{
+		"apiVersion": "config.kueue.x-k8s.io/v1beta2",
+		"kind":       "Configuration",
+		"fairSharing": map[string]any{
+			"enable":               nil,
+			"preemptionStrategies": nil,
+		},
+		"waitForPodsReady": map[string]any{
+			"enable":            nil,
+			"requeuingStrategy": map[string]any{"backoffLimitCount": 0},
+		},
+	}, "nulls")
+	if err != nil {
+		t.Fatalf("expected null enable/preemptionStrategies and backoffLimitCount=0 to succeed, got %v", err)
+	}
+	if !parsedNulls.FairSharingEnabled {
+		t.Errorf("expected FairSharingEnabled=true when enable is nil")
+	}
+
+	// 2. FormatGoDurationSeconds clamps (0, 0.1) to "100ms" instead of "0s".
+	durCases := map[float64]string{
+		-1:     "0s",
+		0:      "0s",
+		0.0001: "100ms",
+		0.0009: "100ms",
+		0.05:   "100ms",
+		0.1:    "100ms",
+		0.25:   "250ms",
+		1.0:    "1s",
+	}
+	for in, want := range durCases {
+		if got := FormatGoDurationSeconds(in); got != want {
+			t.Errorf("FormatGoDurationSeconds(%v) = %q, want %q", in, got, want)
+		}
+	}
+
+	// 3. status_cluster.go: sum accelUsed across multi-flavor reservations and honor RequestTimeout when FastFail=false.
+	var slowHits atomic.Int32
+	var slowAttemptCount atomic.Int32
+	statusSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues" {
+			if slowHits.Load() == 1 {
+				slowAttemptCount.Add(1)
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(5 * time.Second):
+					return
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []any{map[string]any{
+					"metadata": map[string]any{"name": "cq-multi"},
+					"status": map[string]any{
+						"admittedWorkloads": 2,
+						"pendingWorkloads":  0,
+						"flavorsReservation": []any{
+							map[string]any{"name": "flv-a", "resources": []any{map[string]any{"name": "nvidia.com/gpu", "total": "4"}}},
+							map[string]any{"name": "flv-b", "resources": []any{map[string]any{"name": "nvidia.com/gpu", "total": "8"}}},
+						},
+					},
+				}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer statusSrv.Close()
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: statusSrv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc.Close()
+	mgr, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "ch-status", ChamberClient: cc})
+	defer mgr.Close()
+
+	snap := queryClusterStatusCore(ctx, mgr, clusterStatusQuerySpec{
+		IncludeClusterQueues: true,
+		AccelResource:        "nvidia.com/gpu",
+	})
+	if len(snap.CQSummary) != 1 || snap.CQSummary[0] != "cq-multi[adm=2,pend=0,gpu=12]" {
+		t.Fatalf("multi-flavor CQSummary = %v, want [cq-multi[adm=2,pend=0,gpu=12]]", snap.CQSummary)
+	}
+
+	slowHits.Store(1)
+	slowStart := time.Now()
+	slowCtx, slowCancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer slowCancel()
+	slowSnap := queryClusterStatusCore(slowCtx, mgr, clusterStatusQuerySpec{
+		IncludeClusterQueues: true,
+		FastFail:             false,
+		RequestTimeout:       60 * time.Millisecond,
+	})
+	if slowSnap.Reachable || time.Since(slowStart) > 2*time.Second || slowAttemptCount.Load() < 2 {
+		t.Fatalf("expected FastFail=false RequestTimeout=60ms to fire multiple per-attempt timeouts (reachable=%v attempts=%d elapsed=%v)", slowSnap.Reachable, slowAttemptCount.Load(), time.Since(slowStart))
+	}
+
+	// 4. StripDescriptions preserves schema property named "description" and strips string docs,
+	// and deploy/base/manifests/kueue-crds.yaml retains WorkloadPriorityClass.description.
+	schemaDoc := map[string]any{
+		"description": "top-level doc to strip",
+		"properties": map[string]any{
+			"description": map[string]any{
+				"description": "field doc to strip",
+				"type":        "string",
+				"maxLength":   2048,
+			},
+			"properties": map[string]any{
+				"description": "nested property named properties doc to strip",
+				"type":        "object",
+				"properties": map[string]any{
+					"description": map[string]any{"type": "string"},
+				},
+			},
+		},
+	}
+	StripDescriptions(schemaDoc)
+	if _, exists := schemaDoc["description"]; exists {
+		t.Errorf("top-level string description was not stripped")
+	}
+	props := schemaDoc["properties"].(map[string]any)
+	descProp, ok := props["description"].(map[string]any)
+	if !ok || descProp["type"] != "string" {
+		t.Fatalf("properties.description schema field was stripped: %+v", props)
+	}
+	if _, exists := descProp["description"]; exists {
+		t.Errorf("inner doc string inside properties.description was not stripped")
+	}
+	nestedProps := props["properties"].(map[string]any)
+	if _, exists := nestedProps["description"]; exists {
+		t.Errorf("doc string on field literally named properties was not stripped")
+	}
+	if _, ok := nestedProps["properties"].(map[string]any)["description"].(map[string]any); !ok {
+		t.Errorf("nested properties.description was lost")
+	}
+
+	crdRaw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "base", "manifests", "kueue-crds.yaml"))
+	if err != nil {
+		t.Fatalf("read kueue-crds.yaml: %v", err)
+	}
+	crdDocs, err := k8sclient.ParseYAMLDocuments(string(crdRaw))
+	if err != nil {
+		t.Fatalf("parse kueue-crds.yaml: %v", err)
+	}
+	foundWPCDesc := false
+	for _, d := range crdDocs {
+		meta, _ := d["metadata"].(map[string]any)
+		if meta["name"] != "workloadpriorityclasses.kueue.x-k8s.io" {
+			continue
+		}
+		versions := d["spec"].(map[string]any)["versions"].([]any)
+		vProps := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)
+		if dp, ok := vProps["description"].(map[string]any); ok && dp["type"] == "string" {
+			foundWPCDesc = true
+		}
+	}
+	if !foundWPCDesc {
+		t.Fatalf("WorkloadPriorityClass CRD in deploy/base/manifests/kueue-crds.yaml is missing properties.description")
+	}
+
+	// 5. CleanupChamberKueueResourcesViaAPI with DeleteAllQueues=false waits on ExtraNamespaces too.
+	var muClean sync.Mutex
+	var getPaths []string
+	cleanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			muClean.Lock()
+			getPaths = append(getPaths, r.URL.Path)
+			muClean.Unlock()
+			_, _ = w.Write([]byte(`{"items":[]}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer cleanSrv.Close()
+	ccClean, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: cleanSrv.URL}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ccClean.Close()
+	mgrClean, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "ch-clean", ChamberClient: ccClean})
+	defer mgrClean.Close()
+	if err := CleanupChamberKueueResourcesViaAPI(ctx, mgrClean, CleanupChamberKueueResourcesOptions{
+		WorkloadNamespace: "ns-a",
+		ExtraNamespaces:   []string{"ns-b"},
+		DeleteAllQueues:   false,
+		WaitTimeout:       time.Second,
+	}); err != nil {
+		t.Fatalf("CleanupChamberKueueResourcesViaAPI: %v", err)
+	}
+	joined := strings.Join(getPaths, "\n")
+	for _, want := range []string{
+		"/api/v1/namespaces/ns-a/pods",
+		"/api/v1/namespaces/ns-b/pods",
+		"/apis/kueue.x-k8s.io/v1beta2/namespaces/ns-a/workloads",
+		"/apis/kueue.x-k8s.io/v1beta2/namespaces/ns-b/workloads",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected cleanup to wait on %s; saw GETs:\n%s", want, joined)
+		}
+	}
+
+	// 6. startOrRestartAPIServerPFLocked marks attached watchCache unhealthy when restarting apiserverPF.
+	csWC := fake.NewSimpleClientset()
+	schemeWC := k8sruntime.NewScheme()
+	dynWC := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(schemeWC, map[k8sschema.GroupVersionResource]string{
+		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
+		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
+	})
+	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, dynWC, false)
+	if err := wc.Start(ctx, 5*time.Second); err != nil {
+		t.Fatalf("wc.Start: %v", err)
+	}
+	defer wc.Stop()
+	// Block subsequent pod watch so unhealthy state remains observable after restart.
+	csWC.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		return true, nil, errors.New("watch offline")
+	})
+	if !wc.IsHealthy() {
+		t.Fatalf("expected wc healthy before restart")
+	}
+	mgrPF, _ := NewChamberManager(ChamberOptions{
+		ChamberNamespace: "ch-pf-reset",
+		HostClient:       k8sclient.NewHostClientFromClients(nil, fake.NewClientset(), nil),
+	})
+	defer mgrPF.Close()
+	mgrPF.SetWatchCache(wc)
+	mgrPF.pfMu.Lock()
+	mgrPF.apiserverPF = k8sclient.NewServicePortForward()
+	_, _ = mgrPF.startOrRestartAPIServerPFLocked(ctx, filepath.Join(t.TempDir(), "missing"), "", nil, mgrPF.closeGen.Load(), 50*time.Millisecond)
+	mgrPF.pfMu.Unlock()
+	if wc.IsHealthy() {
+		t.Fatalf("expected startOrRestartAPIServerPFLocked to mark WatchCache unhealthy when tearing down apiserverPF")
 	}
 }

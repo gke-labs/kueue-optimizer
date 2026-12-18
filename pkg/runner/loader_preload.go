@@ -49,26 +49,6 @@ type LoadScenarioOptions struct {
 	IsMultiKueueWorker              bool
 	PreloadedInputs                 *PreloadedScenarioInputs
 	AdmissionCheckPolicy            *chamber.ExtensionAdmissionCheckPolicy
-	defaultsApplied                 bool
-}
-
-// DefaultLoadScenarioOptions returns LoadScenarioOptions pre-populated with canonical defaults.
-// When constructed via DefaultLoadScenarioOptions, setting positive numeric fields explicitly to 0
-// fails LoadScenarioBundle validation instead of silently reverting to defaults.
-func DefaultLoadScenarioOptions() LoadScenarioOptions {
-	iw := 1.0
-	skip := true
-	return LoadScenarioOptions{
-		Speedup:                1.0,
-		MinPodDurationSec:      0.1,
-		InfinitePodDurationSec: DefaultInfinitePodDurationSec,
-		DefaultExecSec:         schema.DefaultFallbackExecSec,
-		InitialWindowSec:       &iw,
-		SkipInitialOffset:      &skip,
-		InfraPodsNamespace:     schema.DefaultInfraPodsNamespace,
-		MissingDurationPolicy:  "impute",
-		defaultsApplied:        true,
-	}
 }
 
 // PreloadScenarioInputs parses and validates a scenario directory's JSONL trace files once for reuse.
@@ -193,19 +173,17 @@ func computeTimelineBounds(
 }
 
 func applyLoadScenarioDefaults(opts *LoadScenarioOptions) {
-	if !opts.defaultsApplied {
-		if opts.Speedup == 0 {
-			opts.Speedup = 1.0
-		}
-		if opts.MinPodDurationSec == 0 {
-			opts.MinPodDurationSec = 0.1
-		}
-		if opts.InfinitePodDurationSec == 0 {
-			opts.InfinitePodDurationSec = DefaultInfinitePodDurationSec
-		}
-		if opts.DefaultExecSec == 0 {
-			opts.DefaultExecSec = schema.DefaultFallbackExecSec
-		}
+	if opts.Speedup == 0 {
+		opts.Speedup = 1.0
+	}
+	if opts.MinPodDurationSec == 0 {
+		opts.MinPodDurationSec = 0.1
+	}
+	if opts.InfinitePodDurationSec == 0 {
+		opts.InfinitePodDurationSec = DefaultInfinitePodDurationSec
+	}
+	if opts.DefaultExecSec == 0 {
+		opts.DefaultExecSec = schema.DefaultFallbackExecSec
 	}
 	if opts.InitialWindowSec == nil {
 		iw := 1.0
@@ -257,7 +235,7 @@ func expandPostT0FastLWSDeletions(schedWFs []ScheduledWorkflow, schedDels []Sche
 	expandedDels := make([]ScheduledWorkflowDeletion, 0, len(schedDels))
 	for _, d := range schedDels {
 		ok := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
-		if reps := expandedReplicasByOwner[ok]; d.ObjectKind == "LeaderWorkerSet" && d.InitialWorkloadName == "" && len(reps) > 1 {
+		if reps := expandedReplicasByOwner[ok]; d.ObjectKind == "LeaderWorkerSet" && !isInitialWorkloadDeletion(d) && len(reps) > 1 {
 			for i, repSW := range reps {
 				cp := d
 				if i > 0 {
@@ -278,6 +256,17 @@ func expandPostT0FastLWSDeletions(schedWFs []ScheduledWorkflow, schedDels []Sche
 		expandedDels = append(expandedDels, d)
 	}
 	return expandedDels
+}
+
+func cloneScheduledWorkflows(in []ScheduledWorkflow) []ScheduledWorkflow {
+	out := make([]ScheduledWorkflow, len(in))
+	for i, w := range in {
+		if w.Manifest != nil {
+			w.Manifest = schema.DeepCopyMap(w.Manifest)
+		}
+		out[i] = w
+	}
+	return out
 }
 
 func cloneScheduledDeletions(in []ScheduledWorkflowDeletion) []ScheduledWorkflowDeletion {

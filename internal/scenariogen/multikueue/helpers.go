@@ -355,7 +355,7 @@ type ClusterQueueOptions struct {
 	AdmissionMode       string
 }
 
-// MakeClusterQueue builds a ClusterQueue object matching mk_helpers.make_cluster_queue.
+// MakeClusterQueue builds a ClusterQueue object from opts.
 func MakeClusterQueue(opts ClusterQueueOptions) common.OrderedObj {
 	tpuQ := opts.TPUQuota
 	cpuQ := 256

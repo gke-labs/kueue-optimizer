@@ -270,6 +270,18 @@ func ExtractCQFlavorsAndCohort(cqDoc map[string]any) (string, map[string]bool) {
 	return cohort, flavors
 }
 
+// ExtractCohortParent returns the parent cohort name from a Cohort doc (spec.parentName or legacy spec.parent).
+func ExtractCohortParent(cohortDoc map[string]any) string {
+	if cohortDoc == nil {
+		return ""
+	}
+	spec := asMap(cohortDoc["spec"])
+	if spec == nil {
+		return ""
+	}
+	return strings.TrimSpace(firstNonEmpty(asString(spec["parentName"]), asString(spec["parent"])))
+}
+
 // CheckedAPIRequest executes an API request against client and returns an error on unexpected non-2xx responses.
 func CheckedAPIRequest(
 	ctx context.Context,

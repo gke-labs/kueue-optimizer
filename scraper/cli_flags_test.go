@@ -511,3 +511,39 @@ func TestNewScraperInvalidKueueNamespaceFallsBackWithoutPanic(t *testing.T) {
 			inKubeSys, inKueueSys, inTeam)
 	}
 }
+
+func TestParseFlagsDictionaryFilePathValidation(t *testing.T) {
+	outDir := t.TempDir()
+	existingDir := t.TempDir()
+	missingParent := filepath.Join(t.TempDir(), "dicts")
+
+	invalidPaths := []struct {
+		name string
+		path string
+	}{
+		{name: "trailing separator on existing dir", path: existingDir + string(os.PathSeparator)},
+		{name: "trailing separator on nonexistent dir", path: missingParent + string(os.PathSeparator)},
+		{name: "existing directory without trailing slash", path: existingDir},
+		{name: "dot", path: "."},
+		{name: "dotdot", path: ".."},
+		{name: "root slash", path: "/"},
+		{name: "trailing dot segment", path: filepath.Join(missingParent, "sub") + "/."},
+		{name: "trailing dotdot segment", path: filepath.Join(missingParent, "sub") + "/.."},
+	}
+	for _, tc := range invalidPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			_, _, _, err := parseFlags("cluster-scraper", []string{
+				"--hash-names",
+				"--output-dir", outDir,
+				"--dictionary-file", tc.path,
+			}, &stderr)
+			if err == nil {
+				t.Fatalf("expected parseFlags to reject --dictionary-file=%q", tc.path)
+			}
+			if !strings.Contains(err.Error(), "not a directory") || !strings.Contains(stderr.String(), "--dictionary-file") {
+				t.Errorf("expected clear directory error, err=%v stderr=%q", err, stderr.String())
+			}
+		})
+	}
+}

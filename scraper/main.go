@@ -327,7 +327,14 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	execTimePath := resolveOutputPath(outputDir, executionTimeFile)
 	resolvedDict := ""
 	if trimmedDict != "" {
-		resolvedDict = filepath.Clean(trimmedDict)
+		var err error
+		resolvedDict, err = validateDictionaryFilePath(trimmedDict)
+		if err != nil {
+			if errOut != nil {
+				_, _ = fmt.Fprintln(errOut, err.Error())
+			}
+			return Config{}, 0, 0, err
+		}
 		if isPathInsideDir(resolvedDict, effectiveOutputDir) ||
 			isPathInsideDir(resolvedDict, filepath.Dir(infraPath)) ||
 			isPathInsideDir(resolvedDict, filepath.Dir(workflowsPath)) ||
@@ -377,13 +384,48 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	return cfg, qps, burst, nil
 }
 
+// validateDictionaryFilePath verifies that a non-empty --dictionary-file argument names a file
+// path rather than a directory or special path segment (".", "..", "/", or trailing separator),
+// checking the raw value before filepath.Clean strips trailing separators or dot segments.
+func validateDictionaryFilePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	sep := string(os.PathSeparator)
+	if trimmed == "" ||
+		strings.HasSuffix(trimmed, sep) ||
+		strings.HasSuffix(trimmed, "/") ||
+		strings.HasSuffix(trimmed, sep+".") ||
+		strings.HasSuffix(trimmed, "/.") ||
+		strings.HasSuffix(trimmed, sep+"..") ||
+		strings.HasSuffix(trimmed, "/..") {
+		return "", fmt.Errorf("--dictionary-file (%s) must be a file path, not a directory", trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if cleaned == "/" || cleaned == sep || base == "" || base == "." || base == ".." || base == "/" || base == sep {
+		return "", fmt.Errorf("--dictionary-file (%s) must be a file path, not a directory", trimmed)
+	}
+	if info, err := os.Stat(cleaned); err == nil && info.IsDir() {
+		return "", fmt.Errorf("--dictionary-file (%s) must be a file path, not a directory", cleaned)
+	}
+	return cleaned, nil
+}
+
 // applySessionSubdir creates a unique UTC timestamped subdirectory inside cfg.OutputDir
 // when cfg.SessionSubdir is enabled, rebases trace output paths inside cfg.OutputDir into
-// that session directory, and suffixes cfg.DictionaryFile (when set) with the session name
+// that session directory, and atomically reserves a session-suffixed cfg.DictionaryFile (when set)
 // so Pod restarts never truncate earlier traces or overwrite earlier per-session dictionaries.
 func applySessionSubdir(cfg *Config, now time.Time) error {
 	if cfg == nil || !cfg.SessionSubdir {
 		return nil
+	}
+	trimmedDict := strings.TrimSpace(cfg.DictionaryFile)
+	cleanedDict := ""
+	if trimmedDict != "" {
+		var err error
+		cleanedDict, err = validateDictionaryFilePath(trimmedDict)
+		if err != nil {
+			return err
+		}
 	}
 	baseDir := strings.TrimSpace(cfg.OutputDir)
 	if baseDir == "" {
@@ -424,37 +466,62 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 		}
 		return filepath.Join(sessionDir, rel)
 	}
-	cfg.InfraFile = rebase(cfg.InfraFile)
-	cfg.WorkflowsFile = rebase(cfg.WorkflowsFile)
-	cfg.ExecutionTimeFile = rebase(cfg.ExecutionTimeFile)
-	if cfg.DictionaryFile != "" {
-		dictDir := filepath.Dir(cfg.DictionaryFile)
-		dictBase := filepath.Base(cfg.DictionaryFile)
+	rebasedInfra := rebase(cfg.InfraFile)
+	rebasedWorkflows := rebase(cfg.WorkflowsFile)
+	rebasedExecTime := rebase(cfg.ExecutionTimeFile)
+	sessionDict := cfg.DictionaryFile
+	if cleanedDict != "" {
+		cleanupSessionDir := func() {
+			_ = os.Remove(sessionDir)
+		}
+		dictDir := filepath.Dir(cleanedDict)
+		if dictDir != "" && dictDir != "." {
+			if err := os.MkdirAll(dictDir, 0o755); err != nil {
+				cleanupSessionDir()
+				return fmt.Errorf("create dictionary directory %s: %w", dictDir, err)
+			}
+		} else {
+			dictDir = "."
+		}
+		dictBase := filepath.Base(cleanedDict)
 		ext := filepath.Ext(dictBase)
 		stem := strings.TrimSuffix(dictBase, ext)
 		if stem == "" {
 			stem = dictBase
 			ext = ""
 		}
-		var sessionDict string
+		var reservedDict string
 		for attempt := 0; attempt < 1000; attempt++ {
 			candName := fmt.Sprintf("%s-%s%s", stem, sessionName, ext)
 			if attempt > 0 {
 				candName = fmt.Sprintf("%s-%s-%d%s", stem, sessionName, attempt, ext)
 			}
 			cand := filepath.Join(dictDir, candName)
-			if _, statErr := os.Lstat(cand); errors.Is(statErr, os.ErrNotExist) {
-				sessionDict = cand
+			f, openErr := os.OpenFile(cand, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if openErr == nil {
+				if closeErr := f.Close(); closeErr != nil {
+					_ = os.Remove(cand)
+					cleanupSessionDir()
+					return fmt.Errorf("close reserved session dictionary file %s: %w", cand, closeErr)
+				}
+				reservedDict = cand
 				break
-			} else if statErr != nil {
-				return fmt.Errorf("check session dictionary path %s: %w", cand, statErr)
+			}
+			if !errors.Is(openErr, os.ErrExist) {
+				cleanupSessionDir()
+				return fmt.Errorf("reserve session dictionary path %s: %w", cand, openErr)
 			}
 		}
-		if sessionDict == "" {
-			return fmt.Errorf("failed to allocate unique session dictionary file alongside %s", cfg.DictionaryFile)
+		if reservedDict == "" {
+			cleanupSessionDir()
+			return fmt.Errorf("failed to allocate unique session dictionary file alongside %s", cleanedDict)
 		}
-		cfg.DictionaryFile = sessionDict
+		sessionDict = reservedDict
 	}
+	cfg.InfraFile = rebasedInfra
+	cfg.WorkflowsFile = rebasedWorkflows
+	cfg.ExecutionTimeFile = rebasedExecTime
+	cfg.DictionaryFile = sessionDict
 	cfg.OutputDir = sessionDir
 	return nil
 }

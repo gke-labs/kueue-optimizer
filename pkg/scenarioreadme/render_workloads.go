@@ -17,6 +17,7 @@ package scenarioreadme
 import (
 	"cmp"
 	"fmt"
+	"html"
 	"maps"
 	"slices"
 	"strings"
@@ -381,7 +382,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			}
 			md = append(md,
 				"<details>",
-				fmt.Sprintf("<summary><b>LocalQueue <code>%s/%s</code> → ClusterQueue %s</b> (%s workloads)</summary>", lqK.Namespace, lqK.Name, targetCQHTML, schema.FormatCommaInt(int64(len(subset)))),
+				fmt.Sprintf("<summary><b>LocalQueue <code>%s/%s</code> → ClusterQueue %s</b> (%s workloads)</summary>", html.EscapeString(lqK.Namespace), html.EscapeString(lqK.Name), targetCQHTML, schema.FormatCommaInt(int64(len(subset)))),
 				"",
 				fmt.Sprintf("| Priority Class | Priority Value | Workloads | Share of LQ | Total Pods | Duration (`P50 / AVG / P90 / P99`) | Cluster `%s` Saturation | Cluster `%s` Saturation |", detCol1, detCol2),
 				"| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |",

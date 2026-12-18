@@ -157,7 +157,7 @@ func classifyTypedWorkloadForSaturation(
 		tFinish = resolveTypedPodsFinishEpoch(pods, endEpoch)
 	}
 
-	if isFinishedTrue && (tFinish <= startEpoch || tAdmit >= endEpoch) {
+	if isFinishedTrue && tFinish <= startEpoch {
 		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
 	}
 
@@ -168,14 +168,15 @@ func classifyTypedWorkloadForSaturation(
 	}
 
 	// Case 1: Fully completed (succeeded) during the evaluation window.
-	if (isFinishedTrue &&
+	if ((isFinishedTrue &&
 		!isEvictedTrue &&
 		!isPreemptedTrue &&
 		!isFailedFinish &&
 		(isSucceededFinish || !hasFailedPods) &&
 		(len(pods) == 0 || succeededPods >= 1) &&
-		tFinish <= evalEndWithTol) || allPodsRecovered {
-		if tFinish <= startEpoch || tAdmit >= endEpoch {
+		tFinish <= evalEndWithTol) || allPodsRecovered) &&
+		tAdmit <= endEpoch+1e-6 {
+		if tFinish <= startEpoch {
 			return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
 		}
 		effResSec := make(map[string]float64)
@@ -230,7 +231,7 @@ func classifyTypedWorkloadForSaturation(
 		!isFailedFinish &&
 		(!isFinishedTrue || tFinish > evalEndWithTol) &&
 		hasActivePods &&
-		tAdmit < endEpoch {
+		tAdmit <= endEpoch+1e-6 {
 		effResSec := make(map[string]float64)
 		fullResSec := make(map[string]float64)
 		ensurePodsByPS()
@@ -294,16 +295,6 @@ func classifyTypedWorkloadForSaturation(
 		outcome = "admitted_pending_pods"
 	}
 	return WorkloadSaturationClassification{Outcome: outcome, PodCount: wlPodCount}
-}
-
-// ClassifyWorkloadForSaturation classifies one Kueue Workload and computes its per-PodSet
-// effective and full-duration resource-seconds over [startEpoch, endEpoch].
-func ClassifyWorkloadForSaturation(
-	wl map[string]any,
-	assocPods []map[string]any,
-	startEpoch, endEpoch float64,
-) WorkloadSaturationClassification {
-	return classifyTypedWorkloadForSaturation(decodeTypedWorkload(wl), decodeTypedPodSlice(assocPods), startEpoch, endEpoch)
 }
 
 func resolveTypedPodsFinishEpoch(pods []*corev1.Pod, fallback float64) float64 {

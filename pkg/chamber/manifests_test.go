@@ -398,10 +398,6 @@ images:
 	if _, err := BuildMultiKueueConfigManifest("mk-empty", nil); err == nil {
 		t.Errorf("expected error for 0 clusters in MultiKueueConfig")
 	}
-	js := BuildJobSetManifest(JobSetOptions{Name: "js-1", Namespace: "ai-lab", LocalQueueName: "lq-1", Pods: 4, CPU: 2, MemGi: 8, PodExecutionSeconds: 10})
-	if schema.AsString(js["kind"]) != "JobSet" {
-		t.Errorf("unexpected JobSet kind: %v", js["kind"])
-	}
 	if schema.AsString(BuildRuntimeClassManifest("rc", "gvisor")["handler"]) != "gvisor" {
 		t.Errorf("unexpected RuntimeClass manifest")
 	}

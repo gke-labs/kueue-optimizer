@@ -121,7 +121,7 @@ func buildPodSetSpecAndMembers(
 		scrapedPSAs, psHint, groupIndex, ctx.TotalGroups,
 	)
 
-	wfExtraTols := tolerationsFromWorkflowObj(cand.RawObj, cand.Kind)
+	wfExtraTols := tolerationsFromCandidate(cand)
 	groupExtraTols := append([]map[string]any(nil), wfExtraTols...)
 	psMemberSpecs := make([]InitialPodSpec, 0, len(pts))
 
@@ -477,7 +477,7 @@ func materializeInitialWorkloadChunks(
 
 	rawMeta := asMap(cand.RawObj["metadata"])
 	pcName, prioVal, err := resolveCandidatePriority(
-		cand, pi, asMap(rawMeta["labels"]), asMap(rawMeta["annotations"]), nil,
+		cand, pi, asMap(rawMeta["labels"]), asMap(rawMeta["annotations"]),
 	)
 	if err != nil {
 		return nil, err

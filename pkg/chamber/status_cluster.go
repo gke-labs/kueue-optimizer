@@ -24,6 +24,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -200,6 +201,8 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			to = 3 * time.Second
 		}
 		reqOpts = k8sclient.FastFailRequestOptions(to)
+	} else if spec.RequestTimeout > 0 {
+		reqOpts.Timeout = spec.RequestTimeout
 	}
 	liveOK := false
 	liveRESTOK := false
@@ -247,17 +250,25 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 
 				accelUsed := ""
 				if spec.AccelResource != "" {
+					var accelSum resource.Quantity
+					foundAccel := false
 					for _, flv := range schema.SliceOfMaps(st["flavorsReservation"]) {
 						for _, rm := range schema.SliceOfMaps(flv["resources"]) {
 							if schema.AnyToString(rm["name"]) == spec.AccelResource {
-								parts := strings.Split(spec.AccelResource, "/")
-								tot := schema.AnyToString(rm["total"])
+								foundAccel = true
+								tot := strings.TrimSpace(schema.AnyToString(rm["total"]))
 								if tot == "" {
-									tot = "0"
+									continue
 								}
-								accelUsed = fmt.Sprintf(",%s=%s", parts[len(parts)-1], tot)
+								if q, qErr := resource.ParseQuantity(tot); qErr == nil {
+									accelSum.Add(q)
+								}
 							}
 						}
+					}
+					if foundAccel {
+						parts := strings.Split(spec.AccelResource, "/")
+						accelUsed = fmt.Sprintf(",%s=%s", parts[len(parts)-1], accelSum.String())
 					}
 				}
 				snap.CQSummary = append(snap.CQSummary, fmt.Sprintf("%s[adm=%d,pend=%d%s]", name, adm, pend, accelUsed))

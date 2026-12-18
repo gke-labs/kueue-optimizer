@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"slices"
@@ -444,4 +445,27 @@ func ComputeMedian(vals []float64) float64 {
 	copy(cp, vals)
 	slices.Sort(cp)
 	return ComputePercentile(cp, 0.50, 0.0)
+}
+
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
+// NewSyncWriter wraps w so concurrent Write calls from multiple goroutines are serialized.
+// Returns nil when w is nil, and returns w unchanged if already wrapped.
+func NewSyncWriter(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	if _, ok := w.(*syncWriter); ok {
+		return w
+	}
+	return &syncWriter{w: w}
 }

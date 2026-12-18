@@ -368,9 +368,6 @@ func ObjToPrettyYAML(obj any) string {
 			}
 			return strings.Join(parts, "\n---\n") + "\n"
 		}
-		if strings.HasSuffix(stripped, "\n") {
-			return stripped
-		}
 		return stripped + "\n"
 	}
 	if conv, ok, err := normalizeStructForYAML(obj); err != nil {

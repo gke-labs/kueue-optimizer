@@ -17,6 +17,8 @@ package metrics
 import (
 	"math"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 func TestFailedFinishConditionR2_17AndZeroFailedRegex(t *testing.T) {
@@ -126,7 +128,7 @@ func TestSaturationC35C36R2_19AndSurgeCapping(t *testing.T) {
 		"metadata": map[string]any{"name": "train", "namespace": "ai-lab"},
 		"status":   map[string]any{"phase": "Running", "startTime": iso(100)},
 	}
-	byWL, byName, _ := PartitionAndIndexPods([]map[string]any{standalonePod})
+	byWL, byName, _ := partitionAndIndexTypedPods([]corev1.Pod{*decodeTypedPod(standalonePod)})
 	if len(byWL[NamespacedKey{Namespace: "ai-lab", Name: "train"}]) != 0 {
 		t.Errorf("#19 standalone Pod/train leaked into podsByWLKey")
 	}

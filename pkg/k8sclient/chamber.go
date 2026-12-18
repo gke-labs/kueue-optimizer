@@ -133,8 +133,10 @@ type ChamberClient struct {
 	reconnectFn func(context.Context) error
 
 	reconnectMu       sync.Mutex
-	reconnectGen      atomic.Uint64
+	reconnectGen      uint64
+	reconnectInFlight chan struct{}
 	lastReconnectErr  error
+	closedCh          chan struct{}
 	mu                sync.RWMutex
 	wrappedTransports []*reconnectRoundTripper
 	closed            atomic.Bool
@@ -251,33 +253,79 @@ func closeHTTPClientIdle(hc *http.Client) {
 	hc.CloseIdleConnections()
 }
 
+func (c *ChamberClient) runReconnectLeader(ctx context.Context, ch chan struct{}) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.reconnectMu.Lock()
+			c.lastReconnectErr = fmt.Errorf("reconnect panic: %v", r)
+			c.reconnectGen++
+			c.reconnectInFlight = nil
+			close(ch)
+			c.reconnectMu.Unlock()
+			panic(r)
+		}
+		c.reconnectMu.Lock()
+		c.lastReconnectErr = err
+		c.reconnectGen++
+		c.reconnectInFlight = nil
+		close(ch)
+		c.reconnectMu.Unlock()
+	}()
+	return c.reconnectFn(ctx)
+}
+
 func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
 	if c == nil || c.closed.Load() || c.reconnectFn == nil {
 		return nil
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	seenGen := c.reconnectGen.Load()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	c.reconnectMu.Lock()
-	defer c.reconnectMu.Unlock()
-	if c.closed.Load() {
-		return nil
+	seenGen := c.reconnectGen
+	for {
+		if c.closed.Load() {
+			c.reconnectMu.Unlock()
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			c.reconnectMu.Unlock()
+			return err
+		}
+		// Singleflight deduplication: if another goroutine completed a successful reconnect while
+		// we waited, reuse that success instead of running N serial port-forward reconnects.
+		// Never poison healthy waiters with a prior caller's failure (e.g. a canceled or
+		// short-deadline context): let the waiting caller attempt reconnect with its own ctx.
+		if c.reconnectGen != seenGen && c.lastReconnectErr == nil {
+			c.reconnectMu.Unlock()
+			return nil
+		}
+		if c.reconnectInFlight != nil {
+			waitCh := c.reconnectInFlight
+			if c.closedCh == nil {
+				c.closedCh = make(chan struct{})
+			}
+			closedCh := c.closedCh
+			c.reconnectMu.Unlock()
+			select {
+			case <-waitCh:
+				c.reconnectMu.Lock()
+				continue
+			case <-closedCh:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		c.reconnectInFlight = ch
+		c.reconnectMu.Unlock()
+		return c.runReconnectLeader(ctx, ch)
 	}
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	// Singleflight deduplication: if another goroutine completed a successful reconnect while
-	// we waited on reconnectMu, reuse that success instead of running N serial port-forward
-	// reconnects. Never poison healthy waiters with a prior caller's failure (e.g. a canceled
-	// or short-deadline context): let the waiting caller attempt reconnect with its own ctx.
-	if c.reconnectGen.Load() != seenGen && c.lastReconnectErr == nil {
-		return nil
-	}
-	err := c.reconnectFn(ctx)
-	c.lastReconnectErr = err
-	c.reconnectGen.Add(1)
-	return err
 }
 
 // NewChamberClientFromKubeconfig loads a chamber kubeconfig file and returns a ChamberClient.
@@ -315,6 +363,7 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 	cc := &ChamberClient{
 		baseURL:               baseURL,
 		reconnectFn:           reconnectFn,
+		closedCh:              make(chan struct{}),
 		rateLimiter:           flowcontrol.NewTokenBucketRateLimiter(chamberClientQPS, chamberClientBurst),
 		workloadNamespace:     "default",
 		retryBaseDelay:        defaultChamberRetryBaseDelay,
@@ -454,6 +503,15 @@ func (c *ChamberClient) Close() {
 		return
 	}
 	c.closed.Store(true)
+	c.reconnectMu.Lock()
+	if c.closedCh != nil {
+		select {
+		case <-c.closedCh:
+		default:
+			close(c.closedCh)
+		}
+	}
+	c.reconnectMu.Unlock()
 	c.CloseIdleConnections()
 }
 
@@ -611,14 +669,14 @@ func (c *ChamberClient) APIRequest(
 }
 
 func (c *ChamberClient) baseRetryDelay() time.Duration {
-	if c.retryBaseDelay > 0 {
+	if c != nil && c.retryBaseDelay > 0 {
 		return c.retryBaseDelay
 	}
 	return defaultChamberRetryBaseDelay
 }
 
 func (c *ChamberClient) baseReconnectDelay() time.Duration {
-	if c.reconnectBackoffDelay > 0 {
+	if c != nil && c.reconnectBackoffDelay > 0 {
 		return c.reconnectBackoffDelay
 	}
 	return defaultChamberReconnectDelay
@@ -657,8 +715,10 @@ func computeRetryAfterDelay(rawHeader string, attempt int, baseDelay time.Durati
 	}
 	if sec, err := strconv.ParseFloat(trimmed, 64); err == nil {
 		if !math.IsNaN(sec) && !math.IsInf(sec, 0) && sec >= 0 {
-			d := time.Duration(sec * float64(time.Second))
-			return min(maxRetryAfterDelay, d)
+			if sec >= maxRetryAfterDelay.Seconds() {
+				return maxRetryAfterDelay
+			}
+			return min(maxRetryAfterDelay, time.Duration(sec*float64(time.Second)))
 		}
 	}
 	if t, err := http.ParseTime(trimmed); err == nil {

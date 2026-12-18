@@ -40,7 +40,7 @@ help: ## Show available targets
 
 .PHONY: build-cli
 build-cli: ## Build the unified Go kueue-optimizer CLI binary ($(KUEUE_OPTIMIZER_BIN))
-	@go build -o $(KUEUE_OPTIMIZER_BIN) ./cmd/kueue-optimizer
+	@GOWORK=off go build -o $(KUEUE_OPTIMIZER_BIN) ./cmd/kueue-optimizer
 
 .PHONY: set-namespace
 set-namespace: build-cli ## Update the target namespace and Prometheus scrape interval in Kustomize manifests
@@ -84,7 +84,7 @@ undeploy: build-cli ## Remove the kueue-optimizer chamber from NAMESPACE (verifi
 	$(KUEUE_OPTIMIZER_BIN) chamber delete --namespace $(NAMESPACE)
 
 .PHONY: local-kubeconfig
-local-kubeconfig: build-cli ## Generate ./kwok-$(NAMESPACE).kubeconfig from cluster Secret/kwok-pki (or ad-hoc) for use with `make port-forward`
+local-kubeconfig: build-cli ## Generate ./kwok-$(NAMESPACE).kubeconfig from cluster Secret/kwok-pki for use with `make port-forward`
 	$(KUEUE_OPTIMIZER_BIN) chamber local-kubeconfig --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT)
 
 .PHONY: port-forward
@@ -105,7 +105,7 @@ testrunner-clean: build-cli ## Tear down chamber(s) deployed by testrunner (for 
 
 .PHONY: scraper-build
 scraper-build: ## Build the Go Kubernetes & Kueue cluster scraper binary (./scraper/cluster-scraper)
-	cd ./scraper && go build -o cluster-scraper .
+	cd ./scraper && GOWORK=off go build -o cluster-scraper .
 
 .PHONY: scraper-image
 scraper-image: ## Build the minimal non-root container image for in-cluster cluster-scraper deployment
@@ -117,7 +117,7 @@ scraper-manifests-check: build-cli ## Verify all in-cluster scraper Kustomize ov
 
 .PHONY: scraper-test
 scraper-test: ## Run race-enabled unit tests for the Go Kubernetes & Kueue cluster scraper
-	cd ./scraper && go test -race -count=1 -v ./...
+	cd ./scraper && KUBECONFIG=/dev/null GOWORK=off go test -race -count=1 -v ./...
 
 .PHONY: scraper-fmt-check
 scraper-fmt-check: ## Verify all Go source files under ./scraper are formatted with gofmt
@@ -161,7 +161,7 @@ scenario-readmes-check: build-cli ## Verify all auto-generated scenario README.m
 
 .PHONY: go-test
 go-test: ## Run race-enabled Go unit tests across ./cmd, ./pkg, and ./internal without touching any ambient kubeconfig
-	KUBECONFIG=/dev/null go test -race -count=1 ./...
+	KUBECONFIG=/dev/null GOWORK=off go test -race -count=1 ./...
 
 .PHONY: fmt-check
 fmt-check: scraper-fmt-check ## Verify all Go source files across ./cmd, ./pkg, ./internal, and ./scraper are formatted with gofmt
@@ -182,8 +182,8 @@ mod-tidy-check: ## Verify root and ./scraper Go modules are tidy and build stand
 
 .PHONY: vet
 vet: ## Run go vet across the root module and ./scraper
-	go vet ./...
-	cd ./scraper && go vet ./...
+	GOWORK=off go vet ./...
+	cd ./scraper && GOWORK=off go vet ./...
 
 .PHONY: test
 test: go-test scraper-test ## Run all Go unit tests (root module and ./scraper)

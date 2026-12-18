@@ -28,6 +28,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
@@ -253,10 +254,12 @@ func simulateWorkerClusterOutage(
 	wallElapsed float64,
 	st *outageState,
 ) error {
+	out := schema.NewSyncWriter(st.out)
+	errOut := schema.NewSyncWriter(st.errOut)
 	wMgr, ok := federation.Workers[clusterName]
 	if !ok || wMgr == nil {
-		if st.out != nil {
-			fmt.Fprintf(st.out, "  ! [t=%.2fs wall] Ignoring cluster-outage event for unknown worker '%s'\n", wallElapsed, clusterName)
+		if out != nil {
+			fmt.Fprintf(out, "  ! [t=%.2fs wall] Ignoring cluster-outage event for unknown worker '%s'\n", wallElapsed, clusterName)
 		}
 		return nil
 	}
@@ -305,8 +308,8 @@ func simulateWorkerClusterOutage(
 				}
 			}
 		}
-		if st.out != nil {
-			fmt.Fprintf(st.out, "  * [t=%.2fs wall] Recovered worker cluster '%s' (scaled %s/deployment/kwok-kube-apiserver back to 1 replica)\n", wallElapsed, clusterName, ns)
+		if out != nil {
+			fmt.Fprintf(out, "  * [t=%.2fs wall] Recovered worker cluster '%s' (scaled %s/deployment/kwok-kube-apiserver back to 1 replica)\n", wallElapsed, clusterName, ns)
 		}
 		return nil
 	}
@@ -377,13 +380,13 @@ func simulateWorkerClusterOutage(
 	}
 	if err := waitPodsDeleted(ctx, host, ns, "app.kubernetes.io/component=kube-apiserver", 25*time.Second, st.isStopRequested); err != nil {
 		if st.isStopRequested == nil || !st.isStopRequested() {
-			if st.errOut != nil {
-				fmt.Fprintf(st.errOut, "  ! [t=%.2fs wall] WARNING: waiting for %s/kwok-kube-apiserver pod termination: %v\n", wallElapsed, ns, err)
+			if errOut != nil {
+				fmt.Fprintf(errOut, "  ! [t=%.2fs wall] WARNING: waiting for %s/kwok-kube-apiserver pod termination: %v\n", wallElapsed, ns, err)
 			}
 		}
 	}
-	if st.out != nil {
-		fmt.Fprintf(st.out, "  ! [t=%.2fs wall] Simulated TOTAL WORKER CLUSTER FAILURE on '%s' (scaled %s/deployment/kwok-kube-apiserver to 0 replicas)\n", wallElapsed, clusterName, ns)
+	if out != nil {
+		fmt.Fprintf(out, "  ! [t=%.2fs wall] Simulated TOTAL WORKER CLUSTER FAILURE on '%s' (scaled %s/deployment/kwok-kube-apiserver to 0 replicas)\n", wallElapsed, clusterName, ns)
 	}
 	return nil
 }

@@ -23,7 +23,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,8 +30,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -103,57 +100,6 @@ func parseTypedResourceList(rl corev1.ResourceList) map[string]float64 {
 		}
 	}
 	return out
-}
-
-func decodeTypedObject[T any](m map[string]any) *T {
-	if len(m) == 0 {
-		return nil
-	}
-	var obj T
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &obj); err == nil {
-		return &obj
-	}
-	if b, err := json.Marshal(m); err == nil {
-		if json.Unmarshal(b, &obj) == nil {
-			return &obj
-		}
-	}
-	return nil
-}
-
-func decodeTypedWorkload(m map[string]any) *kueuev1beta2.Workload {
-	return decodeTypedObject[kueuev1beta2.Workload](m)
-}
-
-func decodeTypedPod(m map[string]any) *corev1.Pod {
-	return decodeTypedObject[corev1.Pod](m)
-}
-
-func decodeTypedPodSlice(rawPods []map[string]any) []*corev1.Pod {
-	if len(rawPods) == 0 {
-		return nil
-	}
-	cache := make(map[uintptr]*corev1.Pod, len(rawPods))
-	out := make([]*corev1.Pod, 0, len(rawPods))
-	for _, m := range rawPods {
-		if m == nil {
-			continue
-		}
-		ptr := reflect.ValueOf(m).Pointer()
-		if cached, ok := cache[ptr]; ok {
-			out = append(out, cached)
-			continue
-		}
-		if p := decodeTypedPod(m); p != nil {
-			cache[ptr] = p
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func decodeTypedNode(m map[string]any) *corev1.Node {
-	return decodeTypedObject[corev1.Node](m)
 }
 
 // SaturationTableHeaders defines the exact column headers for Section 5.4 / MultiKueue Section 5 tables.
@@ -248,20 +194,6 @@ type SaturationComponents struct {
 	Acc       *SaturationAccumulator
 }
 
-// LoadOrFetchClusterSnapshot loads a pre-captured test-end snapshot JSON file, or falls back to
-// querying the live chamber apiserver via k8sclient.ChamberClient using explicit kubeconfigPath or
-// `<rootDir>/kwok-<chamberNamespace>.kubeconfig`. Never reads ambient KUBECONFIG env or /tmp paths.
-func LoadOrFetchClusterSnapshot(
-	ctx context.Context,
-	snapshotJSONPath string,
-	chamberNamespace string,
-	kubeconfigPath string,
-	rootDir string,
-) map[string]any {
-	snap, _ := loadOrFetchClusterSnapshotWithError(ctx, snapshotJSONPath, chamberNamespace, kubeconfigPath, rootDir)
-	return snap
-}
-
 func loadOrFetchClusterSnapshotWithError(
 	ctx context.Context,
 	snapshotJSONPath string,
@@ -330,17 +262,6 @@ func FetchClusterSnapshotFromClientWithError(ctx context.Context, client *k8scli
 		return nil, err
 	}
 	return client.CaptureClusterSaturationSnapshotWithError(ctx, 0, true, 15*time.Second, nil, nil)
-}
-
-// FetchClusterSnapshotFromClient fetches nodes (fail-fast), Kueue workloads (v1beta2 -> v1beta1
-// on 404 only), and pods from an existing *k8sclient.ChamberClient. Returns nil on ctx cancellation
-// or any list failure so callers never record a bogus 0.00% saturation from a partial snapshot.
-func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.ChamberClient) map[string]any {
-	snap, err := FetchClusterSnapshotFromClientWithError(ctx, client)
-	if err != nil {
-		return nil
-	}
-	return snap
 }
 
 func parseCapacityMapping(rawCap map[string]any) map[string]float64 {
@@ -468,23 +389,6 @@ func integrateTypedClusterCapacity(
 		}
 	}
 	return capResSec, avgCap
-}
-
-// IntegrateClusterCapacity integrates physical cluster capacity (resource-seconds) over [startEpoch, endEpoch],
-// returning (capResSec, avgCap). Uses piecewise-constant nodeTimeline when provided; otherwise integrates
-// surviving nodes clipped to [creationTimestamp, deletionTimestamp].
-func IntegrateClusterCapacity(
-	nodes []map[string]any,
-	startEpoch, endEpoch float64,
-	nodeTimeline []map[string]any,
-) (map[string]float64, map[string]float64) {
-	typedNodes := make([]corev1.Node, 0, len(nodes))
-	for _, m := range nodes {
-		if n := decodeTypedNode(m); n != nil {
-			typedNodes = append(typedNodes, *n)
-		}
-	}
-	return integrateTypedClusterCapacity(typedNodes, startEpoch, endEpoch, nodeTimeline)
 }
 
 // CompletedEffectiveDuration returns (dEff, dFull) for a completed workload/pod within [startEpoch, endEpoch].
@@ -749,18 +653,4 @@ func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch f
 	}
 	typedSnap := k8sclient.DecodeTypedClusterSnapshot(snapshot)
 	return computeTypedSaturationComponents(typedSnap, startEpoch, endEpoch)
-}
-
-// ComputeEffectiveClusterSaturation computes Section 5.4 effective uninterrupted cluster saturation
-// rows and subtitle across all cluster resources.
-func ComputeEffectiveClusterSaturation(snapshot map[string]any, startEpoch, endEpoch float64) ([][]string, string) {
-	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
-	if !ok {
-		return [][]string{}, ""
-	}
-	comp := ComputeSaturationComponents(snapshot, startEpoch, endEpoch)
-	if comp == nil {
-		return [][]string{}, ""
-	}
-	return FormatSaturationReport(comp.CapResSec, comp.AvgCap, comp.Acc, evalDuration)
 }

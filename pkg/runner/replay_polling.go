@@ -96,6 +96,7 @@ type singleClusterReplayState struct {
 
 	lqToCQ                map[[2]string]string
 	cqToCohort            map[string]string
+	cohortParent          map[string]string
 	cqToFlavors           map[string]map[string]bool
 	submittedNonCancelled map[[2]string][3]string
 	deferredInfraLogged   map[int]bool
@@ -168,6 +169,7 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 		recreatedNames:              make(map[[2]string]bool),
 		lqToCQ:                      make(map[[2]string]string),
 		cqToCohort:                  make(map[string]string),
+		cohortParent:                make(map[string]string),
 		cqToFlavors:                 make(map[string]map[string]bool),
 		submittedNonCancelled:       make(map[[2]string][3]string),
 		deferredInfraLogged:         make(map[int]bool),
@@ -247,6 +249,7 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 	qt := buildQueueTrackers(bundle)
 	s.lqToCQ = qt.LQToCQ
 	s.cqToCohort = qt.CQToCohort
+	s.cohortParent = qt.CohortParent
 	s.cqToFlavors = qt.CQToFlavors
 	for _, ip := range bundle.InitialPods {
 		addStringSet(s.knownStandalonePodNamesByNS, ip.Namespace, ip.Name)

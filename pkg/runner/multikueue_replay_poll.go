@@ -111,10 +111,14 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 			if lq == "" {
 				lq = "-"
 			}
+			scope := "worker-local"
+			if key == ManagementClusterKey {
+				scope = "management-local"
+			}
 			fmt.Fprintf(
 				s.out,
-				"  ~ [t=%.2fs wall / %s] Initial worker-local t0 PodGroup '%s/%s' evicted -> dynamically re-submitted %s '%s/%s' (queue=%s, pods=%d, pod_exec=%.2fs)\n",
-				wallElapsed, key, iwl.Namespace, iwl.WorkloadName, it.ObjectKind, it.Namespace, it.Name, lq, it.PodCount, it.CompressedDurationSec,
+				"  ~ [t=%.2fs wall / %s] Initial %s t0 PodGroup '%s/%s' evicted -> dynamically re-submitted %s '%s/%s' (queue=%s, pods=%d, pod_exec=%.2fs)\n",
+				wallElapsed, key, scope, iwl.Namespace, iwl.WorkloadName, it.ObjectKind, it.Namespace, it.Name, lq, it.PodCount, it.CompressedDurationSec,
 			)
 		}
 	}
@@ -212,11 +216,13 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		err error
 	}
 	results := make([]pollRes, len(targets))
-	runParallel(ctx, len(targets), max(1, len(targets)), func(c context.Context, i int) {
+	if runErr := runParallel(ctx, len(targets), max(1, len(targets)), func(c context.Context, i int) {
 		t := targets[i]
 		obs, err := pollWorkloadsDetailed(c, s.chambers[t.key], t.prog.Namespaces, t.isWorker, 5*time.Second)
 		results[i] = pollRes{obs: obs, err: err}
-	})
+	}); runErr != nil {
+		return runErr
+	}
 
 	polledRaw := make(map[string][]map[string]any)
 	for i, t := range targets {
@@ -241,6 +247,12 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 			}
 			continue
 		}
+		if r.obs == nil {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			continue
+		}
 		if !t.isWorker {
 			s.mgrPollFailures = 0
 		} else {
@@ -249,7 +261,7 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		polledRaw[t.key] = r.obs.RawWorkloads
 		t.prog.Observe(r.obs.Finished, r.obs.WorkloadByOwner, r.obs.Present, now)
 		s.probeVanishedUnseenWorkflows(ctx, t.key, t.prog, now, t.isWorker)
-		if t.isWorker {
+		if len(s.localResubmitWLByKey[t.key]) > 0 {
 			if err := s.resubmitEvictedLocalT0(ctx, t.key, r.obs.Present, r.obs.Finished, r.obs.Evicted, wallElapsed); err != nil {
 				return err
 			}
@@ -301,10 +313,12 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		}
 	}
 	if len(activeTplWorkers) > 0 {
-		runParallel(ctx, len(activeTplWorkers), len(activeTplWorkers), func(c context.Context, i int) {
+		if err := runParallel(ctx, len(activeTplWorkers), len(activeTplWorkers), func(c context.Context, i int) {
 			w := activeTplWorkers[i]
 			stripPostT0TemplateHoldsOnWorker(c, s.chambers[w], s.progress[w].Namespaces, 5*time.Second)
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }

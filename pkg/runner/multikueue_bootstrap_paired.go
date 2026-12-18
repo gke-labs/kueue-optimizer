@@ -160,6 +160,8 @@ func buildMgrT0Parent(mIWL InitialWorkloadPodGroup) map[string]any {
 	meta["labels"] = labels
 	if len(anns) > 0 {
 		meta["annotations"] = anns
+	} else {
+		delete(meta, "annotations")
 	}
 	kind := asString(doc["kind"])
 	if kind == "" {

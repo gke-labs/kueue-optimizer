@@ -341,7 +341,7 @@ func parsePodGroupTotalCount(annotations, labels map[string]any) *int {
 	if pgTotRaw == "" {
 		return nil
 	}
-	if n, err := strconv.Atoi(pgTotRaw); err == nil {
+	if n, err := strconv.Atoi(pgTotRaw); err == nil && n > 0 {
 		return &n
 	}
 	return nil

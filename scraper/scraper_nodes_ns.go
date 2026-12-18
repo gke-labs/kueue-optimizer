@@ -186,8 +186,8 @@ func rawNodeSchedulingSig(node *corev1.Node, hashEnabled bool) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Scraper) nodeFastPathGen() (uint64, bool) {
-	return protectedValueSetGen(s.hasher), true
+func (s *Scraper) nodeFastPathGen() uint64 {
+	return protectedValueSetGen(s.hasher)
 }
 
 func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt time.Time, rv string) string {
@@ -199,7 +199,7 @@ func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt tim
 	}
 	listRV := parseResourceVersion(rv)
 	hashEnabled := s.hasher.IsEnabled()
-	sigGen, canFastPath := s.nodeFastPathGen()
+	sigGen := s.nodeFastPathGen()
 	current := make(map[string]cachedObject, len(items))
 	for i := range items {
 		node := &items[i]
@@ -207,10 +207,7 @@ func (s *Scraper) reconcileNodesList(items []corev1.Node, now, listStartedAt tim
 		if node.Name == "" || payload == nil {
 			continue
 		}
-		var rawSig string
-		if canFastPath {
-			rawSig = rawNodeSchedulingSig(node, hashEnabled)
-		}
+		rawSig := rawNodeSchedulingSig(node, hashEnabled)
 		current[node.Name] = cachedObject{
 			name:            node.Name,
 			digest:          canonicalDigest(payload),
@@ -247,42 +244,39 @@ func (s *Scraper) handleNodeWatchEventAt(eventType watch.EventType, node *corev1
 		return
 	}
 	var (
-		rawSig      string
-		sigGen      uint64
-		canFastPath bool
+		rawSig string
+		sigGen uint64
 	)
 	if eventType == watch.Added || eventType == watch.Modified {
-		sigGen, canFastPath = s.nodeFastPathGen()
-		if canFastPath {
-			rawSig = rawNodeSchedulingSig(node, s.hasher.IsEnabled())
-			if eventType == watch.Modified {
-				eventRV := parseResourceVersion(node.ResourceVersion)
-				s.mu.Lock()
-				if kindCache, ok := s.infraCache["Node"]; ok {
-					if prev, existed := kindCache[node.Name]; existed {
-						if isOlderRV(node.ResourceVersion, prev.resourceVersion) {
-							s.mu.Unlock()
-							return
+		sigGen = s.nodeFastPathGen()
+		rawSig = rawNodeSchedulingSig(node, s.hasher.IsEnabled())
+		if eventType == watch.Modified {
+			eventRV := parseResourceVersion(node.ResourceVersion)
+			s.mu.Lock()
+			if kindCache, ok := s.infraCache["Node"]; ok {
+				if prev, existed := kindCache[node.Name]; existed {
+					if isOlderRV(node.ResourceVersion, prev.resourceVersion) {
+						s.mu.Unlock()
+						return
+					}
+					if prev.rawSig != "" && prev.rawSig == rawSig && prev.rawSigGen == sigGen {
+						if delMap, ok := s.deletedInfra["Node"]; ok {
+							delete(delMap, node.Name)
 						}
-						if prev.rawSig != "" && prev.rawSig == rawSig && prev.rawSigGen == sigGen {
-							if delMap, ok := s.deletedInfra["Node"]; ok {
-								delete(delMap, node.Name)
-							}
-							if node.ResourceVersion != "" {
-								prev.resourceVersion = node.ResourceVersion
-							}
-							if eventRV > prev.rv {
-								prev.rv = eventRV
-							}
-							prev.observedAt = now
-							kindCache[node.Name] = prev
-							s.mu.Unlock()
-							return
+						if node.ResourceVersion != "" {
+							prev.resourceVersion = node.ResourceVersion
 						}
+						if eventRV > prev.rv {
+							prev.rv = eventRV
+						}
+						prev.observedAt = now
+						kindCache[node.Name] = prev
+						s.mu.Unlock()
+						return
 					}
 				}
-				s.mu.Unlock()
 			}
+			s.mu.Unlock()
 		}
 	}
 	payload, delPayloadFn, ok := sanitizeInfraWatchPayload(eventType, func() map[string]any {

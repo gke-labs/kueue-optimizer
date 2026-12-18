@@ -134,7 +134,6 @@ type parsedInfra struct {
 	podNewEvents       map[schema.NamespaceNameKey]schema.InitialPodEvent
 	podDeleteEpochs    map[schema.NamespaceNameKey]float64
 	podIncarnations    []schema.InitialPodEntry
-	infraTimestamps    []float64
 }
 
 type podIncMut struct {
@@ -183,9 +182,6 @@ func parseInfraEvents(
 			continue
 		}
 		ep := parseEpoch(ev["timestamp"])
-		if ep != nil {
-			out.infraTimestamps = append(out.infraTimestamps, *ep)
-		}
 		inInitialWindow := t0Epoch == nil || ep == nil || *ep <= (*t0Epoch+initialWindowSec+1e-6)
 		evType := schema.AsString(ev["eventType"])
 		pl := schema.AsMap(ev["payload"])

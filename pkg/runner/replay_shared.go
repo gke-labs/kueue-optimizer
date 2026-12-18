@@ -104,16 +104,18 @@ func advanceScheduleDeadline(next, now time.Time, step time.Duration) time.Time 
 }
 
 type clusterQueueTrackers struct {
-	LQToCQ      map[[2]string]string
-	CQToCohort  map[string]string
-	CQToFlavors map[string]map[string]bool
+	LQToCQ       map[[2]string]string
+	CQToCohort   map[string]string
+	CohortParent map[string]string
+	CQToFlavors  map[string]map[string]bool
 }
 
 func buildQueueTrackers(bundle *ScenarioBundle) *clusterQueueTrackers {
 	qt := &clusterQueueTrackers{
-		LQToCQ:      make(map[[2]string]string),
-		CQToCohort:  make(map[string]string),
-		CQToFlavors: make(map[string]map[string]bool),
+		LQToCQ:       make(map[[2]string]string),
+		CQToCohort:   make(map[string]string),
+		CohortParent: make(map[string]string),
+		CQToFlavors:  make(map[string]map[string]bool),
 	}
 	if bundle == nil {
 		return qt
@@ -134,6 +136,10 @@ func buildQueueTrackers(bundle *ScenarioBundle) *clusterQueueTrackers {
 			}
 		case "ClusterQueue":
 			qt.CQToCohort[name], qt.CQToFlavors[name] = ExtractCQFlavorsAndCohort(doc)
+		case "Cohort":
+			if parent := ExtractCohortParent(doc); parent != "" {
+				qt.CohortParent[name] = parent
+			}
 		}
 	}
 	return qt

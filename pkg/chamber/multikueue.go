@@ -263,17 +263,6 @@ func (t *MultiKueueTopology) sumWorkers(fn func(WorkerChamberSpec) int) int {
 	return sum
 }
 
-func (t *MultiKueueTopology) minWorkers(fn func(WorkerChamberSpec) int) int {
-	if len(t.Workers) == 0 {
-		return 0
-	}
-	m := fn(t.Workers[0])
-	for _, w := range t.Workers[1:] {
-		m = min(m, fn(w))
-	}
-	return m
-}
-
 // TotalCPU returns aggregate CPU cores across all worker chambers.
 func (t *MultiKueueTopology) TotalCPU() int { return t.sumWorkers(WorkerChamberSpec.TotalCPU) }
 
@@ -284,17 +273,6 @@ func (t *MultiKueueTopology) TotalMemoryGB() int {
 
 // TotalPods returns aggregate pod capacity across all worker chambers.
 func (t *MultiKueueTopology) TotalPods() int { return t.sumWorkers(WorkerChamberSpec.TotalPods) }
-
-// MinWorkerCPU returns the minimum total CPU across worker chambers.
-func (t *MultiKueueTopology) MinWorkerCPU() int { return t.minWorkers(WorkerChamberSpec.TotalCPU) }
-
-// MinWorkerMemoryGB returns the minimum total memory GiB across worker chambers.
-func (t *MultiKueueTopology) MinWorkerMemoryGB() int {
-	return t.minWorkers(WorkerChamberSpec.TotalMemoryGB)
-}
-
-// MinWorkerPods returns the minimum total pod capacity across worker chambers.
-func (t *MultiKueueTopology) MinWorkerPods() int { return t.minWorkers(WorkerChamberSpec.TotalPods) }
 
 // MultiKueueTopologyOptions configures BuildMultiKueueTopology.
 type MultiKueueTopologyOptions struct {

@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -1107,10 +1108,11 @@ func TestPass5MetricsFixes(t *testing.T) {
 		t.Errorf("wait stats cross-section mismatch: %+v (want preempted=1, notAdmitted=1)", ws)
 	}
 	starv := ComputeStarvationSummary(snap, 100, 200)
-	// Both preemptReAdmitAfterEnd (re-admitted at t=201 > endEpoch) and unadmittedAtBoundary (created at t=200)
-	// were unadmitted at endEpoch=200.
-	if starv == nil || starv.UnadmittedCount != 2 {
-		t.Errorf("starvation boundary mismatch at endEpoch=200: %+v (want UnadmittedCount=2)", starv)
+	// preemptReAdmitAfterEnd was re-admitted after endEpoch (overwriting both Admitted and Evicted
+	// timestamps), so it must NOT be counted or inflate MaxUnadmittedWaitSec with prior runtime.
+	// Only unadmittedAtBoundary (created at t=200) is counted with 0s wait.
+	if starv == nil || starv.UnadmittedCount != 1 || starv.MaxUnadmittedWaitSec != 0.0 {
+		t.Errorf("starvation boundary mismatch at endEpoch=200: %+v (want UnadmittedCount=1 MaxUnadmittedWaitSec=0)", starv)
 	}
 	starvBoundaryOnly := ComputeStarvationSummary(&k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, unadmittedAtBoundary}}, 100, 200)
 	if starvBoundaryOnly == nil || starvBoundaryOnly.UnadmittedCount != 1 {
@@ -1201,3 +1203,298 @@ func TestPass6MetricsFixes(t *testing.T) {
 		t.Errorf("out-of-window resource leaked into resMap")
 	}
 }
+
+func TestPass7MetricsFixes(t *testing.T) {
+	// 1. (#12) Cross-section parity at endEpoch and for workloads admitted-and-finished after endEpoch.
+	mkWL := func(name string, created, admit, finish float64, conds ...any) map[string]any {
+		allConds := []any{}
+		if admit >= 0 {
+			allConds = append(allConds, map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(admit)})
+		}
+		if finish >= 0 {
+			allConds = append(allConds, map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(finish)})
+		}
+		allConds = append(allConds, conds...)
+		return makeWorkload(name, "ns",
+			[]any{makePodSet("main", 1, "4", nil, nil)},
+			allConds,
+			map[string]any{"creationTimestamp": iso(created)},
+			nil,
+		)
+	}
+	succPodAfter := []map[string]any{{
+		"metadata": map[string]any{"name": "p-succ", "namespace": "ns"},
+		"status":   map[string]any{"phase": "Succeeded", "startTime": iso(205)},
+	}}
+	if cls := ClassifyWorkloadForSaturation(mkWL("wl-af-tol", 120, 201, 202), nil, 100, 200); cls.Outcome != "pending" {
+		t.Errorf("admitted+finished after endEpoch (within evalEndWithTol): got %q, want pending", cls.Outcome)
+	}
+	if cls := ClassifyWorkloadForSaturation(mkWL("wl-af-late", 120, 205, 210), succPodAfter, 100, 200); cls.Outcome != "pending" {
+		t.Errorf("admitted+finished after endEpoch (past evalEndWithTol): got %q, want pending", cls.Outcome)
+	}
+	if cls := ClassifyWorkloadForSaturation(
+		mkWL("wl-af-preempt", 120, 201, 205, map[string]any{"type": "Evicted", "status": "False", "reason": "Preempted", "lastTransitionTime": iso(201)}),
+		nil, 100, 200,
+	); cls.Outcome != "excluded_interrupted" {
+		t.Errorf("preempted then re-admitted+finished after endEpoch: got %q, want excluded_interrupted", cls.Outcome)
+	}
+	if cls := ClassifyWorkloadForSaturation(mkWL("wl-post-created", 205, 206, 207), nil, 100, 200); cls.Outcome != "out_of_window" {
+		t.Errorf("created after endEpoch: got %q, want out_of_window", cls.Outcome)
+	}
+	if dEff, dFull := RunningEffectiveDuration(200, 100, 200, nil); dEff != 0 || dFull != 0 || math.IsNaN(dEff) || math.IsNaN(dFull) {
+		t.Errorf("RunningEffectiveDuration at endEpoch: got (%v, %v), want (0, 0)", dEff, dFull)
+	}
+	runPodAtEnd := []map[string]any{{
+		"metadata": map[string]any{"name": "p-run", "namespace": "ns"},
+		"status":   map[string]any{"phase": "Running", "startTime": iso(200)},
+	}}
+	wlAtEnd := mkWL("wl-at-end", 120, 200, -1)
+	if cls := ClassifyWorkloadForSaturation(wlAtEnd, nil, 100, 200); cls.Outcome != "active_at_end" || cls.EffResSec["cpu"] != 0 || math.IsNaN(cls.EffResSec["cpu"]) {
+		t.Errorf("admitted at endEpoch (no pods): got %+v, want active_at_end with cpu=0", cls)
+	}
+	if cls := ClassifyWorkloadForSaturation(wlAtEnd, runPodAtEnd, 100, 200); cls.Outcome != "active_at_end" || cls.EffResSec["cpu"] != 0 || math.IsNaN(cls.EffResSec["cpu"]) {
+		t.Errorf("admitted at endEpoch (running pod): got %+v, want active_at_end with cpu=0", cls)
+	}
+	if cls := ClassifyWorkloadForSaturation(mkWL("wl-at-end-fin-late", 120, 200, 205), succPodAfter, 100, 200); cls.Outcome != "active_at_end" || cls.EffResSec["cpu"] != 0 || math.IsNaN(cls.EffResSec["cpu"]) {
+		t.Errorf("admitted at endEpoch, finished after evalEndWithTol: got %+v, want active_at_end with cpu=0", cls)
+	}
+	if cls := ClassifyWorkloadForSaturation(mkWL("wl-at-end-fin-tol", 120, 200, 201), nil, 100, 200); cls.Outcome != "completed" || cls.EffResSec["cpu"] != 0 || math.IsNaN(cls.EffResSec["cpu"]) {
+		t.Errorf("admitted at endEpoch, finished within evalEndWithTol: got %+v, want completed with cpu=0", cls)
+	}
+	snap12 := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{
+		*decodeTypedWorkload(wlAtEnd),
+		*decodeTypedWorkload(mkWL("wl-af-late-2", 120, 205, 210)),
+	}}
+	ws12 := ComputeExactWorkloadWaitTimes(snap12, 100, 200, nil)
+	if ws12 == nil || ws12.Overall == nil || ws12.Overall.Count != 1 || ws12.Overall.MaxSec != 80 || ws12.ExcludedNotAdmittedCount != 1 {
+		t.Errorf("WaitStats parity at/after endEpoch: got %+v", ws12)
+	}
+	st12 := ComputeStarvationSummary(snap12, 100, 200)
+	if st12 == nil || st12.UnadmittedCount != 1 || math.Abs(st12.MaxUnadmittedWaitSec-80.0) > 1e-6 {
+		t.Errorf("Starvation parity at/after endEpoch: got %+v", st12)
+	}
+
+	// 2. (#13) ComputeStarvationSummary excludes post-end re-admitted preempted workloads and post-end evictions.
+	pastExec := int32(60)
+	starvSnap := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-preempt-readmit", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(110, 0).UTC())},
+			Status: kueuev1beta2.WorkloadStatus{
+				AccumulatedPastExecutionTimeSeconds: &pastExec,
+				Conditions: []metav1.Condition{
+					{Type: "Evicted", Status: metav1.ConditionFalse, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(205, 0).UTC())},
+					{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(205, 0).UTC())},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-evicted-after-end", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(110, 0).UTC())},
+			Status: kueuev1beta2.WorkloadStatus{
+				Conditions: []metav1.Condition{
+					{Type: "Admitted", Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(time.Unix(205, 0).UTC())},
+					{Type: "Evicted", Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(205, 0).UTC())},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-evicted-before-end", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(110, 0).UTC())},
+			Status: kueuev1beta2.WorkloadStatus{
+				Conditions: []metav1.Condition{
+					{Type: "Admitted", Status: metav1.ConditionFalse, LastTransitionTime: metav1.NewTime(time.Unix(170, 0).UTC())},
+					{Type: "Evicted", Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(170, 0).UTC())},
+				},
+			},
+		},
+	}}
+	st13 := ComputeStarvationSummary(starvSnap, 100, 200)
+	if st13 == nil || st13.UnadmittedCount != 1 || math.Abs(st13.MaxUnadmittedWaitSec-30.0) > 1e-6 {
+		t.Errorf("Starvation #13 mismatch: got %+v, want UnadmittedCount=1 MaxUnadmittedWaitSec=30", st13)
+	}
+
+	// 3. (#14) indexQuotaSeriesByResource must not record recordCQCohort for out-of-window or NaN/Inf-only series.
+	end := 200.0
+	cqCohort := make(map[string]string)
+	indexQuotaSeriesByResource([]Series{
+		{Metric: map[string]string{"cluster_queue": "cq-1", "cohort": "stale-oow", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{50, "4"}, {250, "4"}}},
+		{Metric: map[string]string{"cluster_queue": "cq-1", "cohort": "live", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{150, "4"}}},
+		{Metric: map[string]string{"cluster_queue": "cq-1", "cohort": "poison-nan", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{160, "NaN"}, {170, "+Inf"}}},
+		{Metric: map[string]string{"cluster_queue": "cq-oow", "cohort": "ghost", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{50, "4"}}},
+		{Metric: map[string]string{"cluster_queue": "cq-nan", "cohort": "ghost", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{150, "NaN"}}},
+	}, 100, "cluster_queue", &end, false, cqCohort, true)
+	if cqCohort["cq-1"] != "live" || len(cqCohort) != 1 {
+		t.Errorf("recordCQCohort poisoned by out-of-window/NaN series: got %+v, want map[cq-1:live]", cqCohort)
+	}
+
+	// 4. (#18) CollectMultiKueueMetrics synchronizes concurrent ErrOut writes to an unsynchronized *bytes.Buffer.
+	badKC := filepath.Join(t.TempDir(), "bad.kubeconfig")
+	if err := os.WriteFile(badKC, []byte("not: [valid: kubeconfig"), 0o600); err != nil {
+		t.Fatalf("write bad kubeconfig: %v", err)
+	}
+	const numWorkers = 12
+	targets := make([]WorkerTarget, 0, numWorkers)
+	for i := 0; i < numWorkers; i++ {
+		name := "worker-" + strconv.Itoa(i+1)
+		wt := WorkerTarget{
+			ClusterName:      name,
+			ChamberNamespace: "ns-" + name,
+		}
+		if i < 4 {
+			wt.KubeconfigPath = badKC
+		}
+		targets = append(targets, wt)
+	}
+	var errBuf bytes.Buffer
+	var logBuf bytes.Buffer
+	if _, err := CollectMultiKueueMetrics(context.Background(), MultiKueueCollectOptions{
+		WorkerTargets: targets,
+		StartEpoch:    100,
+		EndEpoch:      200,
+		Step:          1,
+		ErrOut:        &errBuf,
+		LogOut:        &logBuf,
+		PromClientFactory: func(_ context.Context, _ PrometheusClientOptions) PromQuerier {
+			return errPromQuerier{err: errors.New("synthetic prom failure")}
+		},
+	}); err != nil {
+		t.Fatalf("CollectMultiKueueMetrics failed: %v", err)
+	}
+	if got := strings.Count(errBuf.String(), "Prometheus metrics unavailable"); got != numWorkers {
+		t.Errorf("concurrent ErrOut Prometheus warning count: got %d, want %d\n%s", got, numWorkers, errBuf.String())
+	}
+	if got := strings.Count(errBuf.String(), "Failed to capture cluster saturation snapshot"); got != 4 {
+		t.Errorf("concurrent ErrOut snapshot warning count: got %d, want 4\n%s", got, errBuf.String())
+	}
+
+	// 5. (Slop #6) Multi-hop cohort ancestry deduplication (missing intermediate cohort) and cycle safety.
+	cohRows, _ := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cohort_subtree_quota": {
+			{Metric: map[string]string{"cohort": "root", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cohort": "leaf", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "4"}, {200, "4"}}},
+			{Metric: map[string]string{"cohort": "cyc-a", "flavor": "f", "resource": "gpu"}, Values: []SamplePair{{100, "4"}}},
+			{Metric: map[string]string{"cohort": "cyc-b", "flavor": "f", "resource": "gpu"}, Values: []SamplePair{{100, "4"}}},
+		},
+		"kueue_cohort_subtree_resource_reservations": {
+			{Metric: map[string]string{"cohort": "root", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "6"}, {200, "6"}}},
+			{Metric: map[string]string{"cohort": "leaf", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "2"}, {200, "2"}}},
+			{Metric: map[string]string{"cohort": "cyc-a", "flavor": "f", "resource": "gpu"}, Values: []SamplePair{{100, "2"}}},
+			{Metric: map[string]string{"cohort": "cyc-b", "flavor": "f", "resource": "gpu"}, Values: []SamplePair{{100, "2"}}},
+		},
+		"kueue_cohort_info": {
+			{Metric: map[string]string{"cohort": "leaf", "parent_cohort": "mid"}, Values: []SamplePair{{100, "1"}}},
+			{Metric: map[string]string{"cohort": "mid", "parent_cohort": "root"}, Values: []SamplePair{{100, "1"}}},
+			{Metric: map[string]string{"cohort": "cyc-a", "parent_cohort": "cyc-b"}, Values: []SamplePair{{100, "1"}}},
+			{Metric: map[string]string{"cohort": "cyc-b", "parent_cohort": "cyc-a"}, Values: []SamplePair{{100, "1"}}},
+		},
+	}, 100, &end)
+	foundCPUTot := false
+	for _, r := range cohRows {
+		if r[0] == "Cohort Quotas (All)" && r[1] == "cpu" {
+			foundCPUTot = true
+			if r[5] != "60.00%" {
+				t.Errorf("multi-hop cohort total double-counted leaf: got %v, want AVG 60.00%%", r)
+			}
+		}
+	}
+	if !foundCPUTot {
+		t.Errorf("missing Cohort Quotas (All) cpu row: %+v", cohRows)
+	}
+
+	// 6. (Slop #7) Pending demand indexing rejects NaN/Inf timestamps and trims whitespace around values.
+	_, fairTrim := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-busy", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-nan-ts", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-inf-ts", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-trim", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-busy", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-nan-ts", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-inf-ts", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-trim", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}}},
+		},
+		"kueue_cluster_queue_resource_pending": {
+			{Metric: map[string]string{"cluster_queue": "cq-nan-ts", "resource": "cpu"}, Values: []SamplePair{{math.NaN(), "5"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-trim", "resource": "cpu"}, Values: []SamplePair{{150, " 3 "}}},
+		},
+		"kueue_pending_workloads": {
+			{Metric: map[string]string{"cluster_queue": "cq-inf-ts"}, Values: []SamplePair{{math.Inf(1), "4"}}},
+		},
+	}, 100, nil)
+	if len(fairTrim.ByResource) != 1 || fairTrim.ByResource[0].ActiveCQCount != 2 {
+		t.Errorf("pending demand NaN/Inf timestamp or TrimSpace mismatch: got %+v, want ActiveCQCount=2 (cq-busy + cq-trim)", fairTrim.ByResource)
+	}
+	_, fairPendingTrim := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-busy", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-trim-pw", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-busy", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-trim-pw", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}}},
+		},
+		"kueue_pending_workloads": {
+			{Metric: map[string]string{"cluster_queue": "cq-trim-pw"}, Values: []SamplePair{{150, " 2 "}}},
+		},
+	}, 100, &end)
+	if len(fairPendingTrim.ByResource) != 1 || fairPendingTrim.ByResource[0].ActiveCQCount != 2 {
+		t.Errorf("kueue_pending_workloads TrimSpace mismatch: got %+v, want ActiveCQCount=2", fairPendingTrim.ByResource)
+	}
+
+	// 7. (Slop #8) Multi-slice PSA supplement must not overcount "pods" when psaPodCount > totalPodsCur.
+	wlMultiPSA := makeWorkload("wl-multi-psa-pods", "ns",
+		[]any{
+			makePodSet("ps-a", 1, "2", nil, nil),
+			makePodSet("ps-b", 1, "2", nil, nil),
+		},
+		nil, nil,
+		map[string]any{
+			"admission": map[string]any{
+				"podSetAssignments": []any{
+					map[string]any{"name": "combined", "count": 4, "resourceUsage": map[string]any{"cpu": "8", "pods": "4"}},
+				},
+			},
+		},
+	)
+	sl := ExtractWorkloadPodSetSlices(wlMultiPSA, nil)
+	if len(sl) != 2 || sl[0].PodCount != 3 || sl[1].PodCount != 1 || sl[0].Resources["pods"] != 3 || sl[1].Resources["pods"] != 1 {
+		t.Errorf("multi-slice PSA pods overcount: got %+v, want pods 3 and 1 (total 4)", sl)
+	}
+
+	// 8. (Slop #9) WriteReportJSON disables HTML escaping and writes a trailing newline.
+	mkJSONPath := filepath.Join(t.TempDir(), "mk-report.json")
+	if err := WriteReportJSON(mkJSONPath, &MultiKueueReport{
+		Metadata: MultiKueueReportMetadata{
+			QueueingStrategy:   "<none>",
+			CollectionWarnings: []string{"a < b & c > d"},
+		},
+	}); err != nil {
+		t.Fatalf("WriteReportJSON failed: %v", err)
+	}
+	rawJSON, err := os.ReadFile(mkJSONPath)
+	if err != nil {
+		t.Fatalf("read WriteReportJSON output: %v", err)
+	}
+	textJSON := string(rawJSON)
+	if !strings.HasSuffix(textJSON, "\n") {
+		t.Errorf("WriteReportJSON output missing trailing newline")
+	}
+	if strings.Contains(textJSON, `\u003c`) || strings.Contains(textJSON, `\u003e`) || strings.Contains(textJSON, `\u0026`) {
+		t.Errorf("WriteReportJSON escaped HTML characters: %s", textJSON)
+	}
+	if !strings.Contains(textJSON, `"<none>"`) || !strings.Contains(textJSON, `"a < b & c > d"`) {
+		t.Errorf("WriteReportJSON missing literal HTML characters: %s", textJSON)
+	}
+}
+
+type errPromQuerier struct{ err error }
+
+func (e errPromQuerier) QueryInstant(context.Context, string, float64) ([]Series, error) {
+	return nil, e.err
+}
+
+func (e errPromQuerier) QueryRange(context.Context, string, float64, float64, float64) ([]Series, error) {
+	return nil, e.err
+}
+
+func (errPromQuerier) Close() {}

@@ -209,6 +209,16 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	return nil
 }
 
+func isDeadlineOrRateLimitTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	// client-go's flowcontrol.Wait wraps golang.org/x/time/rate's deadline error without
+	// wrapping context.DeadlineExceeded; avoid letting a tail-of-window limiter timeout
+	// overwrite an earlier actionable recovery/list error.
+	return errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), "would exceed context deadline")
+}
+
 func (m *ChamberManager) waitForAllChamberDeployments(
 	ctx context.Context,
 	baseDst string,
@@ -294,13 +304,13 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 					recCtx, recCancel := context.WithTimeout(ctx, min(30*time.Second, recRem))
 					recErr := m.maybeRecoverKueueFeatureGates(recCtx, baseDst, fgState)
 					recCancel()
-					if recErr != nil && (lastRecoveryErr == nil || !errors.Is(recErr, context.DeadlineExceeded)) {
+					if recErr != nil && (lastRecoveryErr == nil || !isDeadlineOrRateLimitTimeout(recErr)) {
 						lastRecoveryErr = recErr
 					}
 				}
 			}
 		} else if listErr != nil {
-			if lastListErr == nil || !errors.Is(listErr, context.DeadlineExceeded) {
+			if lastListErr == nil || !isDeadlineOrRateLimitTimeout(listErr) {
 				lastListErr = listErr
 			}
 		}

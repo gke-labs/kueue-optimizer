@@ -17,11 +17,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/spf13/pflag"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -56,56 +59,151 @@ func runRegistryCmd(ctx context.Context, args []string, stdout, stderr io.Writer
 	return dispatchSubcommand(ctx, "registry subcommand", registryRootUsage, args, stdout, stderr, registrySubcommands)
 }
 
+func writeRegistryJSONError(stdout io.Writer, namespace, errMsg string) {
+	raw, _ := json.MarshalIndent(map[string]any{
+		"namespace": namespace,
+		"running":   false,
+		"error":     errMsg,
+	}, "", "  ")
+	fmt.Fprintln(stdout, string(raw))
+}
+
+// scanRegistryJSONHint scans raw registry-status args before "--" so --json and an
+// optional --namespace/-n are still honored if flag binding or parsing fails early.
+func scanRegistryJSONHint(args []string) (bool, string) {
+	wantJSON := false
+	nsHint := ""
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			break
+		}
+		switch tok {
+		case "-n", "--namespace":
+			if i+1 < len(args) {
+				nsHint = args[i+1]
+				i++
+			}
+			continue
+		case "--port", "--registry-port", "--registry-memory-limit", "--resource-profile":
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		case "--json":
+			wantJSON = true
+			continue
+		}
+		if name, val, ok := strings.Cut(tok, "="); ok {
+			switch name {
+			case "-n", "--namespace":
+				nsHint = val
+			case "--json":
+				if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
+					wantJSON = b
+				}
+			}
+		} else if strings.HasPrefix(tok, "-n") && len(tok) > 2 {
+			nsHint = tok[2:]
+		}
+	}
+	return wantJSON, nsHint
+}
+
 func withRegistryManager(
-	ctx context.Context,
 	name string,
 	usage string,
 	posArgDesc string,
-	resolvePort bool,
+	jsonFlag *bool,
 	args []string,
 	stdout, stderr io.Writer,
 	bindExtra func(fs *cliFlagSet),
 	fn func(mgr *chamber.ChamberManager, posArg string) int,
 ) int {
+	wantJSON, nsHint := false, ""
+	if jsonFlag != nil {
+		wantJSON, nsHint = scanRegistryJSONHint(args)
+	}
+	parsed := false
+	isJSON := func() bool {
+		if jsonFlag == nil {
+			return false
+		}
+		if parsed {
+			return *jsonFlag
+		}
+		return wantJSON
+	}
+
 	fs := newFlagSet(name)
-	target, err := bindRegistryTargetFlags(fs, "Host-cluster container request profile for staged kwok-registry: 'default' or 'small'")
+	var target *registryTargetOpts
+	fail := func(code int, msg string) int {
+		if isJSON() {
+			ns := ""
+			switch {
+			case target != nil && fs.Changed("namespace"):
+				ns = target.namespace
+			case nsHint != "":
+				ns = nsHint
+			case target != nil:
+				ns = target.namespace
+			default:
+				ns = schema.EnvStr("NAMESPACE", schema.DefaultChamberNamespace)
+			}
+			if strings.TrimSpace(ns) == "" {
+				ns = schema.DefaultChamberNamespace
+			}
+			writeRegistryJSONError(stdout, ns, msg)
+		} else {
+			fmt.Fprintf(stderr, "ERROR: %s\n", msg)
+		}
+		return code
+	}
+
+	var err error
+	target, err = bindRegistryTargetFlags(fs, "Host-cluster container request profile for staged kwok-registry: 'default' or 'small'")
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 2
+		return fail(2, err.Error())
 	}
 	if bindExtra != nil {
 		bindExtra(fs)
 	}
 
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			printFlagUsage(stdout, usage, fs.FlagSet)
+			return 0
+		}
+		return fail(2, err.Error())
+	}
+	parsed = true
+
 	var posArg string
 	if posArgDesc == "" {
-		if done, code := parseFlagsStrict(fs, args, stdout, stderr, usage, 0); done {
-			return code
+		if fs.NArg() > 0 {
+			return fail(2, fmt.Sprintf("unexpected positional arguments: %v", fs.Args()))
 		}
 	} else {
-		if done, code := parseFlags(fs, args, stdout, stderr, usage); done {
-			return code
-		}
 		if fs.NArg() != 1 {
-			fmt.Fprintf(stderr, "ERROR: %s requires exactly 1 positional %s argument\n", name, posArgDesc)
-			return 2
+			return fail(2, fmt.Sprintf("%s requires exactly 1 positional %s argument", name, posArgDesc))
 		}
 		posArg = fs.Arg(0)
 	}
 
-	mgr, err := target.newChamberManager(stdout, stderr)
+	mgrOut, mgrErrOut := stdout, stderr
+	if isJSON() {
+		mgrOut = io.Discard
+	}
+	opts, err := target.toChamberOptions(mgrOut, mgrErrOut)
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return fail(2, err.Error())
+	}
+	mgr, err := chamber.NewChamberManager(opts)
+	if err != nil {
+		return fail(1, err.Error())
 	}
 	defer mgr.Close()
 
-	if resolvePort {
-		if _, err := mgr.ResolveClusterRegistryPort(ctx, true); err != nil {
-			fmt.Fprintf(stderr, "ERROR: %v\n", err)
-			return 1
-		}
-	}
 	return fn(mgr, posArg)
 }
 
@@ -145,7 +243,7 @@ func runRegistryGCAndPrint(ctx context.Context, mgr *chamber.ChamberManager, std
 func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	asJSON := false
 	const usage = "Usage:\n  kueue-optimizer registry status [flags]"
-	return withRegistryManager(ctx, "registry status", usage, "", false, args, stdout, stderr,
+	return withRegistryManager("registry status", usage, "", &asJSON, args, stdout, stderr,
 		func(fs *cliFlagSet) {
 			fs.BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
 		},
@@ -158,12 +256,7 @@ func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Wri
 func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManager, asJSON bool, stdout, stderr io.Writer) int {
 	emitErr := func(errMsg string) int {
 		if asJSON {
-			raw, _ := json.MarshalIndent(map[string]any{
-				"namespace": mgr.ChamberNamespace,
-				"running":   false,
-				"error":     errMsg,
-			}, "", "  ")
-			fmt.Fprintln(stdout, string(raw))
+			writeRegistryJSONError(stdout, mgr.ChamberNamespace, errMsg)
 		} else {
 			fmt.Fprintf(stderr, "ERROR: %s\n", errMsg)
 		}
@@ -198,7 +291,7 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 		return 1
 	}
 
-	regPort := mgr.AdoptExistingRegistryNodePort(ctx)
+	_ = mgr.AdoptExistingRegistryNodePort(ctx)
 	readyReplicas := int(dep.Status.ReadyReplicas)
 	var (
 		memUsage *chamber.RegistryMemoryUsage
@@ -215,6 +308,7 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 			images = listed
 		}
 	}
+	regPort := mgr.EffectiveRegistryPort()
 
 	if asJSON {
 		var memJSON any = map[string]any{}
@@ -286,7 +380,7 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 
 func runRegistryStage(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usage = "Usage:\n  kueue-optimizer registry stage [flags]"
-	return withRegistryManager(ctx, "registry stage", usage, "", false, args, stdout, stderr, nil,
+	return withRegistryManager("registry stage", usage, "", nil, args, stdout, stderr, nil,
 		func(mgr *chamber.ChamberManager, _ string) int {
 			endpoint, err := mgr.StageRegistryOnly(ctx, 180*time.Second)
 			if err != nil {
@@ -304,7 +398,7 @@ func runRegistryPush(ctx context.Context, args []string, stdout, stderr io.Write
 	tag := ""
 	setKueue := false
 	const usage = "Usage:\n  kueue-optimizer registry push <source-image> [flags]"
-	return withRegistryManager(ctx, "registry push", usage, "<source-image>", false, args, stdout, stderr,
+	return withRegistryManager("registry push", usage, "<source-image>", nil, args, stdout, stderr,
 		func(fs *cliFlagSet) {
 			fs.StringVar(&repo, "repo", "kueue", "Target repository name in chamber registry")
 			fs.StringVar(&tag, "tag", "", "Target tag in chamber registry (default: source tag or 'adhoc')")
@@ -327,7 +421,7 @@ func runRegistryBuildKueue(ctx context.Context, args []string, stdout, stderr io
 	var buildArgs []string
 	setKueue := false
 	const usage = "Usage:\n  kueue-optimizer registry build-kueue <kueue-dir> [flags]"
-	return withRegistryManager(ctx, "registry build-kueue", usage, "<kueue-dir>", false, args, stdout, stderr,
+	return withRegistryManager("registry build-kueue", usage, "<kueue-dir>", nil, args, stdout, stderr,
 		func(fs *cliFlagSet) {
 			fs.StringVar(&tag, "tag", "adhoc", "Target tag in chamber registry")
 			fs.StringVar(&dockerfile, "dockerfile", "", "Optional path to Dockerfile (defaults to <kueue-dir>/Dockerfile)")
@@ -348,7 +442,7 @@ func runRegistryBuildKueue(ctx context.Context, args []string, stdout, stderr io
 func runRegistryDelete(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	runGC := true
 	const usage = "Usage:\n  kueue-optimizer registry delete <image-ref> [flags]"
-	return withRegistryManager(ctx, "registry delete", usage, "<image-ref>", false, args, stdout, stderr,
+	return withRegistryManager("registry delete", usage, "<image-ref>", nil, args, stdout, stderr,
 		func(fs *cliFlagSet) {
 			addBoolPairFlag(fs, &runGC, "gc", true, "Run registry garbage-collect after manifest deletion (default: true)")
 		},
@@ -379,7 +473,7 @@ func runRegistryDelete(ctx context.Context, args []string, stdout, stderr io.Wri
 
 func runRegistryGC(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usage = "Usage:\n  kueue-optimizer registry gc [flags]"
-	return withRegistryManager(ctx, "registry gc", usage, "", false, args, stdout, stderr, nil,
+	return withRegistryManager("registry gc", usage, "", nil, args, stdout, stderr, nil,
 		func(mgr *chamber.ChamberManager, _ string) int {
 			return runRegistryGCAndPrint(ctx, mgr, stdout, stderr)
 		},
@@ -388,14 +482,14 @@ func runRegistryGC(ctx context.Context, args []string, stdout, stderr io.Writer)
 
 func runRegistryPortForward(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	const usage = "Usage:\n  kueue-optimizer registry port-forward [flags]"
-	return withRegistryManager(ctx, "registry port-forward", usage, "", true, args, stdout, stderr, nil,
+	return withRegistryManager("registry port-forward", usage, "", nil, args, stdout, stderr, nil,
 		func(mgr *chamber.ChamberManager, _ string) int {
 			host, err := mgr.EnsureHostClient()
 			if err != nil {
 				fmt.Fprintf(stderr, "ERROR: %v\n", err)
 				return 1
 			}
-			regPort := mgr.EffectiveRegistryPort()
+			regPort := mgr.AdoptExistingRegistryNodePort(ctx)
 			fmt.Fprintf(stdout,
 				"==> Port-forwarding per-chamber registry in '%s' on http://localhost:%d -> svc/kwok-registry:5000 (Ctrl-C to stop)...\n",
 				mgr.ChamberNamespace, regPort,

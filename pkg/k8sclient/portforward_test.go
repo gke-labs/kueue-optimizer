@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -340,7 +341,10 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	if got := buf.String(); got != "34567890" {
 		t.Fatalf("lockedBuffer sliding window = %q, want 34567890", got)
 	}
-	_, _ = buf.Write([]byte("abcdefghijklmnop"))
+	n, err := buf.Write([]byte("abcdefghijklmnop"))
+	if err != nil || n != 16 {
+		t.Fatalf("lockedBuffer oversized Write = (%d, %v), want (16, nil)", n, err)
+	}
 	if got := buf.String(); got != "ijklmnop" {
 		t.Fatalf("lockedBuffer oversized write = %q, want ijklmnop", got)
 	}
@@ -375,5 +379,36 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	}
 	if shouldFallbackToSPDY(errors.New("unrelated")) {
 		t.Fatal("expected shouldFallbackToSPDY to return false for unrelated error")
+	}
+
+	// Hanging HTTP upgrade handshake must be bounded by restCfg.Timeout without hanging indefinitely.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+	hangURL, err := url.Parse("http://" + ln.Addr().String() + "/api/v1/namespaces/ch/pods/p/portforward")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer, err := newPortForwardDialer(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, hangURL)
+	if err != nil {
+		t.Fatalf("newPortForwardDialer(timeout): %v", err)
+	}
+	dialStart := time.Now()
+	if conn, _, dErr := dialer.Dial("portforward.k8s.io"); dErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected hanging port-forward upgrade to time out")
+	} else if elapsed := time.Since(dialStart); elapsed > 2*time.Second {
+		t.Fatalf("hanging port-forward upgrade took %v, want bounded near 120ms (err=%v)", elapsed, dErr)
 	}
 }

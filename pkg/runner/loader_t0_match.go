@@ -23,6 +23,29 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+func recordCandidateIdentityKeys(dst map[schema.NamespaceNameKey]bool, c *admittedInitialCandidate) {
+	if dst == nil || c == nil {
+		return
+	}
+	if c.Name != "" {
+		dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.Name}] = true
+	}
+	if c.ExecInfo != nil {
+		if c.ExecInfo.WorkloadName != "" {
+			dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.ExecInfo.WorkloadName}] = true
+		}
+		if c.ExecInfo.OwnerName != "" {
+			dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.ExecInfo.OwnerName}] = true
+		}
+	}
+	if c.ScrapedWorkloadName != "" {
+		dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.ScrapedWorkloadName}] = true
+	}
+	if c.PrebuiltWorkloadName != "" {
+		dst[schema.NamespaceNameKey{Namespace: c.Namespace, Name: c.PrebuiltWorkloadName}] = true
+	}
+}
+
 func partitionAdmittedCandidates(
 	admittedCandidates []*admittedInitialCandidate,
 	scheduledNotAdmittedOwners map[schema.NamespaceNameKey]bool,
@@ -33,6 +56,7 @@ func partitionAdmittedCandidates(
 	suppressedWorkerMKNamesOut map[string]map[string]bool,
 	suppressedWorkerMKKeysOut map[schema.NamespaceNameKey]bool,
 	preemptEpochOverridesOut map[int]float64,
+	excludedKeysOut map[schema.NamespaceNameKey]bool,
 ) ([]*admittedInitialCandidate, []ScheduledWorkflow, map[int]bool, error) {
 	var activeCandidates []*admittedInitialCandidate
 	var postT0Items []ScheduledWorkflow
@@ -190,6 +214,7 @@ func partitionAdmittedCandidates(
 			for _, pSeq := range cand.preemptSeqs() {
 				supersededPreemptSeqs[pSeq] = true
 			}
+			recordCandidateIdentityKeys(excludedKeysOut, cand)
 			recordKnown(cand)
 			continue
 		}
@@ -197,6 +222,7 @@ func partitionAdmittedCandidates(
 			for _, pSeq := range cand.preemptSeqs() {
 				supersededPreemptSeqs[pSeq] = true
 			}
+			recordCandidateIdentityKeys(excludedKeysOut, cand)
 			recordKnown(cand)
 			continue
 		}
@@ -207,6 +233,7 @@ func partitionAdmittedCandidates(
 			for _, pSeq := range cand.preemptSeqs() {
 				supersededPreemptSeqs[pSeq] = true
 			}
+			recordCandidateIdentityKeys(excludedKeysOut, cand)
 			recordKnown(cand)
 			continue
 		}
@@ -227,6 +254,7 @@ func partitionAdmittedCandidates(
 					preemptEpochOverridesOut[pSeq] = *activeIntEp
 				}
 			}
+			recordCandidateIdentityKeys(excludedKeysOut, cand)
 			recordKnown(cand)
 			continue
 		}
@@ -274,15 +302,30 @@ func partitionAdmittedCandidates(
 					continue
 				}
 			}
+			recordExcludedExec := func() {
+				if excludedKeysOut == nil {
+					return
+				}
+				excludedKeysOut[effWLKey] = true
+				if wInfo.OwnerName != "" {
+					excludedKeysOut[effOwnerKey] = true
+				}
+				if wInfo.PrebuiltWorkloadName != "" {
+					excludedKeysOut[effPrebuiltKey] = true
+				}
+			}
 			if wInfo.FullEndEpoch != nil && *wInfo.FullEndEpoch <= opts.EffectiveStartEpoch+1e-6 {
+				recordExcludedExec()
 				continue
 			}
 			if wInfo.TerminalEndEpoch != nil &&
 				*wInfo.TerminalEndEpoch <= opts.EffectiveStartEpoch+1e-6 &&
 				!(len(wInfo.AdmittedEpochs) > 0 && slices.Max(wInfo.AdmittedEpochs) > *wInfo.TerminalEndEpoch+1e-6) {
+				recordExcludedExec()
 				continue
 			}
 			if !wasReadmittedAfterPreStartInterruptions(wInfo, opts.EffectiveStartEpoch, nil) {
+				recordExcludedExec()
 				continue
 			}
 			ownerKind := wInfo.OwnerKind
@@ -384,7 +427,7 @@ func matchInitialPodsToCandidates(
 				origPNS = strings.TrimSpace(asString(asMap(pe.Payload["metadata"])["namespace"]))
 			}
 			if origPNS == "" {
-				origPNS = pe.Namespace
+				origPNS = "default"
 			}
 			var wInfo *schema.WorkloadExecutionInfo
 			if execIndex != nil {
@@ -459,8 +502,8 @@ func matchInitialPodsToCandidates(
 				continue
 			}
 			maxPods := 1000000
-			if len(cand.RawObj) > 0 {
-				psGroups := extractWorkflowPodSetTemplates(cand.RawObj, cand.Kind)
+			if len(cand.RawObj) > 0 || len(cand.MemberObjs) > 0 {
+				psGroups := extractCandidatePodSetTemplates(cand)
 				if len(psGroups) > 0 {
 					maxPods = 0
 					for _, g := range psGroups {
@@ -554,14 +597,14 @@ func matchInitialPodsToCandidates(
 		accelCursor := map[nsProfileKey]int{}
 
 		for cIdx, cand := range candidates {
-			if len(matchedPodsByCand[cIdx]) > 0 || len(cand.RawObj) == 0 {
+			if len(matchedPodsByCand[cIdx]) > 0 || (len(cand.RawObj) == 0 && len(cand.MemberObjs) == 0) {
 				continue
 			}
 			lqChk, cqChk := resolveCQAndLQForCandidate(cand, pi, opts.ManageJobsWithoutQueueName)
 			if lqChk == "" || cqChk == "" {
 				continue
 			}
-			psGroups := extractWorkflowPodSetTemplates(cand.RawObj, cand.Kind)
+			psGroups := extractCandidatePodSetTemplates(cand)
 			if len(psGroups) == 0 {
 				continue
 			}

@@ -23,7 +23,7 @@ Every **`kueue-optimizer` chamber** runs a complete virtual control plane in its
 | Role | Default Host Namespace | Default Ports (`base=16443`) | Virtual Cluster Responsibilities |
 | :--- | :--- | :--- | :--- |
 | **Management (`mgr`)** | `kueue-optimizer-mk-mgr` | API `16443`, Prom `19090`, Reg `30500` | Holds worker `external-kubeconfig` `Secret`s in `kueue-system`, `MultiKueueCluster`s, `MultiKueueConfig`, `AdmissionCheck` (`kueue.x-k8s.io/multikueue`), fleet `ClusterQueue` (`nominalQuota = sum(workers)` + `admissionChecksStrategy`), `LocalQueue`, and accepts submitted `JobSet`s |
-| **Worker `i` (`1..N`)** | `kueue-optimizer-mk-worker-01..NN` | API `16443+i`, Prom `19090+i`, Reg `30500+i` | Hosts simulated KWOK `Node`s (`8 x 4` CPU / `16Gi` each by default), mirrored `Namespace` (`ai-lab`) + `LocalQueue` (`ai-lab-lq`), worker `ResourceFlavor`, worker `ClusterQueue` (`nominalQuota = single-worker capacity`, no MultiKueue `AdmissionCheck`), and executes dispatched `JobSet`s + `Pod`s |
+| **Worker `i` (`1..N`)** | `kueue-optimizer-mk-worker-01..NN` | API `16443+i`, Prom `19090+i`, Reg `30500+i` | Hosts simulated KWOK `Node`s (defined by each worker's `infra.json`, or by `MultiKueueTopologyOptions` in the Go API), mirrored `Namespace` and `LocalQueue` (matching the management chamber, e.g., `mk-workloads` / `lq-mk` in `mk01`), worker `ResourceFlavor`, worker `ClusterQueue` (`nominalQuota = single-worker capacity`, no MultiKueue `AdmissionCheck`), and executes dispatched `JobSet`s + `Pod`s |
 
 ### How Cross-Chamber Connectivity Works Automatically
 
@@ -69,11 +69,11 @@ kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig \
 
 # 3. Check worker nodes and worker ClusterQueue:
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-worker-01.kubeconfig get nodes,clusterqueues
-kubectl --kubeconfig=kwok-kueue-optimizer-mk-worker-01.kubeconfig -n ai-lab get localqueues
+kubectl --kubeconfig=kwok-kueue-optimizer-mk-worker-01.kubeconfig -n mk-workloads get localqueues
 
 # 4. Submit any JobSet to the management cluster and watch MultiKueue push it to a worker:
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig apply -f my-jobset.yaml
-kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig -n ai-lab get jobsets,workloads -w
+kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig -n mk-workloads get jobsets,workloads -w
 ```
 
 ### Option B: Programmatic Go API (`pkg/chamber`)
@@ -99,10 +99,14 @@ for _, w := range topology.Workers {
     workerNodes[w.ClusterName] = nodes
 }
 
-_, err = chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFederationOptions{
+res, err := chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFederationOptions{
     WorkerInitialNodes: workerNodes,
 })
+defer res.Cleanup()
 defer federation.CleanupChambers(ctx, true, 0)
+if err != nil {
+    return err
+}
 
 conn, err := chamber.ConfigureMultiKueueFederation(ctx, federation, chamber.ConfigureMultiKueueFederationOptions{})
 // Submit JobSets via federation.Manager.ChamberClient().ApplyManifestsParallel(...)
@@ -196,6 +200,6 @@ For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding
 | :--- | :--- | :--- |
 | `MultiKueueCluster` `Active=False` (`no matches for kind ...`) | Manager `integrations.frameworks` enabled a CRD (`TrainJob`, `RayCluster`, `LeaderWorkerSet`) not installed in worker chambers | Use `schema.ChamberInstalledIntegrationFrameworks` via `CreateMultiKueueFederation` / `ChamberOptions{KueueIntegrationsFrameworks: ...}` |
 | `MultiKueueCluster` `Active=False` (`ClientConnectionFailed`) | Secret `kubeconfig` missing/malformed or points to `127.0.0.1` instead of service DNS | Confirm worker `external-kubeconfig` targets `https://kwok-kube-apiserver.<worker-ns>.svc:6443` and Secret key is `kubeconfig` in `kueue-system` |
-| Workloads admitted on manager then stuck / evicted remotely | Missing mirrored `Namespace` or `LocalQueue` name mismatch on worker | Ensure worker chamber defines identical `--workload-namespace` (`ai-lab`) and `--local-queue` (`ai-lab-lq`) |
-| JobSets remain `Pending` on all workers | Single JobSet requests exceed a worker's total CPU/RAM or single-node capacity | Keep each JobSet `<= min(worker_total_cpu, ...)` and each pod `<= node_cpu` / `node_memory_gb` |
+| Workloads admitted on manager then stuck / evicted remotely | Missing mirrored `Namespace` or `LocalQueue` name mismatch on worker | Ensure every worker's `infra.json` (or `MultiKueueTopologyOptions.WorkloadNamespace` / `LocalQueueName` in the Go API) defines the exact same `Namespace` and `LocalQueue` name as the management chamber (e.g., `mk-workloads` and `lq-mk` in `mk01`) |
+| JobSets remain `Pending` on all workers | Single JobSet requests exceed a worker's total CPU/memory/accelerator quota or single-node capacity | Keep each JobSet within at least one worker's `ClusterQueue` quota and aggregate KWOK `Node` allocatable capacity, and each pod within a single worker `Node`'s CPU, memory, and accelerator capacity (defined in that worker's `infra.json`, or `MultiKueueTopologyOptions` in the Go API) |
 | Section 5 saturation shows `mgr_gc_recovered=0` and empty completed count | Missing `--manager-snapshot-json` / `--manager-kubeconfig` after MultiKueue deleted remote worker workloads, or closed port-forwards after `--no-cleanup` | Pass both `--manager-snapshot-json` / `--manager-kubeconfig` and worker snapshots/kubeconfigs to `kueue-optimizer multikueue-metrics`; when using `--*-kubeconfig`, first restart `make port-forward` for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) |

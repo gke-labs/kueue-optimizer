@@ -270,13 +270,6 @@ func (c *PrometheusClient) URL() string {
 	return c.prometheusURL
 }
 
-// ConnErr returns the most recent connection setup error encountered while probing or port-forwarding.
-func (c *PrometheusClient) ConnErr() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.connErr
-}
-
 func (c *PrometheusClient) getHostConnector() (HostPrometheusConnector, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

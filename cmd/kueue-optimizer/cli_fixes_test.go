@@ -409,6 +409,18 @@ func TestPass6CLIFixes(t *testing.T) {
 	//   - --cleanup-after + --no-wait-for-completion / --no-watch -> exit 2
 	//   - --no-cleanup --no-cleanup=false --cleanup-after -> accepted
 	t.Run("testrunner_duration_and_cleanup_wait_flags", func(t *testing.T) {
+		demoDir := filepath.Join(repoRootForTest(t), "testscenarios", "demo")
+		for _, args := range [][]string{
+			{"testrunner", demoDir, "--duration", "0", "--dry-run"},
+			{"testrunner", demoDir, "--duration", "0s", "--dry-run"},
+			{"testrunner", demoDir, "--run-duration", "0", "--dry-run"},
+		} {
+			code, _, stderr := runCLI(t, args...)
+			if code != 2 || !strings.Contains(stderr, "--duration") {
+				t.Errorf("args %v: expected exit 2 with --duration error, got code=%d stderr=%q", args, code, stderr)
+			}
+		}
+
 		for _, args := range [][]string{
 			{"testrunner", "--cleanup-after", "--no-wait-for-completion", "--dry-run"},
 			{"testrunner", "--cleanup-after", "--no-watch", "--dry-run"},
@@ -426,6 +438,255 @@ func TestPass6CLIFixes(t *testing.T) {
 		}
 		if err := runner.ValidateTestrunnerFlags(opts, false); err != nil {
 			t.Errorf("--no-cleanup --no-cleanup=false --cleanup-after wrongly rejected: %v", err)
+		}
+	})
+}
+
+func writeTestKubeconfig(t *testing.T, serverURL string) string {
+	t.Helper()
+	kcPath := filepath.Join(t.TempDir(), "kubeconfig")
+	kc := "apiVersion: v1\nkind: Config\nclusters:\n- name: test\n  cluster:\n    server: " + serverURL + "\ncontexts:\n- name: test\n  context:\n    cluster: test\n    user: test\ncurrent-context: test\nusers:\n- name: test\n  user: {}\n"
+	mustWriteFile(t, kcPath, kc, 0o600)
+	return kcPath
+}
+
+func TestPass7CLIFixes(t *testing.T) {
+	// 1. (#19) registry status refreshes EffectiveRegistryPort after ListChamberRegistryImages
+	//    and keeps JSON stdout clean when constructed via runRegistryStatus.
+	t.Run("registry_status_refreshes_port_after_listing", func(t *testing.T) {
+		var svcNodePort atomic.Int32
+		svcNodePort.Store(30511)
+		var bumped atomic.Bool
+		var mgrRef atomic.Pointer[chamber.ChamberManager]
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.URL.Path == "/apis/apps/v1/namespaces/ch-reg7/deployments/kwok-registry":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"kwok-registry","namespace":"ch-reg7"},"spec":{"selector":{"matchLabels":{"app":"kwok-registry"}}},"status":{"readyReplicas":1}}`))
+			case r.URL.Path == "/api/v1/namespaces/ch-reg7/services/kwok-registry":
+				w.WriteHeader(http.StatusOK)
+				payload, _ := json.Marshal(map[string]any{
+					"apiVersion": "v1",
+					"kind":       "Service",
+					"metadata":   map[string]any{"name": "kwok-registry", "namespace": "ch-reg7"},
+					"spec": map[string]any{
+						"selector": map[string]string{"app": "kwok-registry"},
+						"ports":    []any{map[string]any{"port": 5000, "nodePort": svcNodePort.Load()}},
+					},
+				})
+				_, _ = w.Write(payload)
+			case strings.Contains(r.URL.Path, "/pods"):
+				if bumped.CompareAndSwap(false, true) {
+					svcNodePort.Store(30622)
+					if m := mgrRef.Load(); m != nil {
+						m.AdoptExistingRegistryNodePort(r.Context())
+					}
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","code":500,"message":"boom"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		host, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
+			ChamberNamespace: "ch-reg7",
+			HostClient:       host,
+			Out:              &bytes.Buffer{},
+			ErrOut:           &bytes.Buffer{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Close()
+		mgrRef.Store(mgr)
+
+		ctxShort, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var outBuf, errBuf bytes.Buffer
+		_ = runRegistryStatusWithManager(ctxShort, mgr, true, &outBuf, &errBuf)
+		var parsed map[string]any
+		if err := json.Unmarshal(outBuf.Bytes(), &parsed); err != nil {
+			t.Fatalf("invalid JSON output: %v\nraw: %s", err, outBuf.String())
+		}
+		if !bumped.Load() {
+			t.Fatalf("expected mock /pods handler to trigger mid-flight NodePort update")
+		}
+		if parsed["node_port"] != float64(30622) || parsed["endpoint"] != "localhost:30622" {
+			t.Errorf("expected refreshed port 30622 / localhost:30622, got %+v", parsed)
+		}
+	})
+
+	t.Run("registry_status_json_stdout_clean_via_cli", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/apis/apps/v1/namespaces/ch-reg7-cli/deployments/kwok-registry":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"kwok-registry","namespace":"ch-reg7-cli"},"status":{"readyReplicas":0}}`))
+			case "/api/v1/namespaces/ch-reg7-cli/services/kwok-registry":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"kwok-registry","namespace":"ch-reg7-cli"},"spec":{"ports":[{"port":5000,"nodePort":30633}]}}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("KUBECONFIG", writeTestKubeconfig(t, srv.URL))
+
+		code, stdout, stderr := runCLI(t, "registry", "status", "--namespace", "ch-reg7-cli", "--json")
+		if code != 0 {
+			t.Fatalf("expected exit 0, got %d (stdout=%q stderr=%q)", code, stdout, stderr)
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+			t.Fatalf("invalid JSON stdout: %v\nstdout=%q stderr=%q", err, stdout, stderr)
+		}
+		if parsed["node_port"] != float64(30633) || parsed["endpoint"] != "localhost:30633" {
+			t.Errorf("unexpected payload: %+v", parsed)
+		}
+	})
+
+	// 2. (#20) registry status --json emits structured JSON to stdout on early bind/parse/validation/init errors.
+	t.Run("registry_status_json_early_errors", func(t *testing.T) {
+		assertJSONErr := func(t *testing.T, wantCode int, wantNS string, args ...string) {
+			t.Helper()
+			code, stdout, stderr := runCLI(t, args...)
+			if code != wantCode {
+				t.Fatalf("args %v: got exit %d, want %d (stdout=%q stderr=%q)", args, code, wantCode, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Errorf("args %v: expected empty stderr in --json mode, got %q", args, stderr)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal([]byte(stdout), &parsed); err != nil {
+				t.Fatalf("args %v: invalid JSON stdout: %v (stdout=%q)", args, err, stdout)
+			}
+			if parsed["running"] != false {
+				t.Errorf("args %v: expected running=false, got %+v", args, parsed)
+			}
+			if errStr, _ := parsed["error"].(string); errStr == "" {
+				t.Errorf("args %v: expected non-empty error field, got %+v", args, parsed)
+			}
+			if wantNS != "" && parsed["namespace"] != wantNS {
+				t.Errorf("args %v: namespace=%q, want %q", args, parsed["namespace"], wantNS)
+			}
+		}
+
+		assertJSONErr(t, 2, "INVALID", "registry", "status", "--json", "--namespace", "INVALID")
+		assertJSONErr(t, 2, "", "registry", "status", "--json=true", "--registry-port", "99")
+		assertJSONErr(t, 2, "", "registry", "status", "--json", "--resource-profile", "bogus")
+		assertJSONErr(t, 2, "hint-ns", "registry", "status", "--unknown-flag", "-n", "hint-ns", "--json")
+		assertJSONErr(t, 2, "", "registry", "status", "unexpected-pos", "--json")
+
+		t.Run("invalid_env_port", func(t *testing.T) {
+			t.Setenv("LOCAL_APISERVER_PORT", "abc")
+			assertJSONErr(t, 2, "env-err-ns", "registry", "status", "-nenv-err-ns", "--json")
+
+			code, stdout, stderr := runCLI(t, "registry", "status", "--json=false")
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "ERROR:") {
+				t.Errorf("--json=false: expected exit 2 plain stderr, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+		})
+
+		t.Run("namespace_value_named_json_is_not_json_mode", func(t *testing.T) {
+			code, stdout, stderr := runCLI(t, "registry", "status", "--namespace", "--json")
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "ERROR:") {
+				t.Errorf("expected plain stderr for --namespace --json, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+			}
+		})
+
+		t.Run("missing_repo_root", func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("KUEUE_OPTIMIZER_ROOT", "")
+			assertJSONErr(t, 1, "ch-noroot", "registry", "status", "--namespace", "ch-noroot", "--json")
+		})
+	})
+
+	// 3. registry port-forward uses AdoptExistingRegistryNodePort and never calls cluster-wide ListAllServices.
+	t.Run("registry_port_forward_no_cluster_list", func(t *testing.T) {
+		var listAllSvcCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/services":
+				listAllSvcCalls.Add(1)
+				w.WriteHeader(http.StatusForbidden)
+			case "/api/v1/namespaces/ch-pf7/services/kwok-registry":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"kwok-registry","namespace":"ch-pf7"},"spec":{"ports":[{"port":5000,"nodePort":30644}]}}`))
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("KUBECONFIG", writeTestKubeconfig(t, srv.URL))
+
+		ctxShort, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		var outBuf, errBuf bytes.Buffer
+		_ = run(ctxShort, []string{"registry", "port-forward", "--namespace", "ch-pf7"}, &outBuf, &errBuf)
+		if listAllSvcCalls.Load() != 0 {
+			t.Errorf("registry port-forward called ListAllServices %d time(s), want 0", listAllSvcCalls.Load())
+		}
+		if !strings.Contains(outBuf.String(), "localhost:30644") {
+			t.Errorf("expected adopted port localhost:30644 in stdout, got %q (stderr=%q)", outBuf.String(), errBuf.String())
+		}
+	})
+
+	// 4. testrunner arity safety: --cleanup-after --metrics-json-out --no-watch treats --no-watch as a path value.
+	t.Run("testrunner_arity_safe_metrics_json_out", func(t *testing.T) {
+		args := []string{"--cleanup-after", "--metrics-json-out", "--no-watch"}
+		opts, _, _, err := parseTestrunnerArgs(args)
+		if err != nil {
+			t.Fatalf("parseTestrunnerArgs: %v", err)
+		}
+		if !opts.RawArgvParsedByCLI || opts.MetricsJSONOut != "--no-watch" || !opts.WaitForCompletion || opts.WaitForCompletionExplicitFalse {
+			t.Fatalf("unexpected parsed opts: parsed=%v metricsOut=%q wait=%v waitExplicitFalse=%v",
+				opts.RawArgvParsedByCLI, opts.MetricsJSONOut, opts.WaitForCompletion, opts.WaitForCompletionExplicitFalse)
+		}
+		if err := validateTestrunnerCLIArgs(args); err != nil {
+			t.Errorf("validateTestrunnerCLIArgs falsely rejected %v: %v", args, err)
+		}
+		demoDir := filepath.Join(repoRootForTest(t), "testscenarios", "demo")
+		code, _, stderr := runCLI(t, "testrunner", demoDir, "--cleanup-after", "--metrics-json-out", "--no-watch", "--dry-run")
+		if code != 0 {
+			t.Errorf("expected exit 0 for --cleanup-after --metrics-json-out --no-watch --dry-run, got %d (stderr=%q)", code, stderr)
+		}
+
+		for _, bad := range [][]string{
+			{"--speedup", "0"},
+			{"--duration", "0"},
+			{"--duration", "0s"},
+			{"--cleanup-after", "--no-watch"},
+			{"--extension", "ext.yaml"},
+		} {
+			if err := validateTestrunnerCLIArgs(bad); err == nil {
+				t.Errorf("validateTestrunnerCLIArgs(%v) = nil, want error", bad)
+			}
+		}
+	})
+
+	// 5. metrics / multikueue-metrics flag validation returns exit 2 and supports --metrics-json-out alias.
+	t.Run("metrics_exit_2_and_alias", func(t *testing.T) {
+		code, _, stderr := runCLI(t, "metrics", "--namespace", "ch", "--start-epoch", "1", "--end-epoch", "2", "--jobset-count", "1", "--total-pods", "1", "--step", "0")
+		if code != 2 || !strings.Contains(stderr, "step") {
+			t.Errorf("metrics --step 0: got code=%d stderr=%q, want exit 2", code, stderr)
+		}
+		code, _, stderr = runCLI(t, "multikueue-metrics", "--start-epoch", "1", "--end-epoch", "2", "--step", "0", "--metrics-json-out", "/tmp/mk-out.json")
+		if code != 2 || !strings.Contains(stderr, "step") {
+			t.Errorf("multikueue-metrics --metrics-json-out --step 0: got code=%d stderr=%q, want exit 2", code, stderr)
+		}
+		code, _, stderr = runCLI(t, "multikueue-metrics", "--start-epoch", "1", "--end-epoch", "2", "--worker-namespaces", "")
+		if code != 2 || !strings.Contains(stderr, "--worker-namespaces") {
+			t.Errorf("multikueue-metrics --worker-namespaces '': got code=%d stderr=%q, want exit 2", code, stderr)
 		}
 	})
 }

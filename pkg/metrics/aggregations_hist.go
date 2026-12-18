@@ -594,16 +594,3 @@ func ReportAggregatedWaitTimeByPriorityWithValues(
 
 	return rows
 }
-
-// ReportAggregatedWaitTimeByPriority computes P50, P90, P99, AVG, and ADMISSIONS aggregated
-// across all ClusterQueues per workload priority class (Section 5.2).
-// When metricName is empty or "kueue_admission_wait_time_seconds" and its `_bucket` series are
-// absent, automatically falls back to "kueue_quota_reserved_wait_time_seconds".
-func ReportAggregatedWaitTimeByPriority(
-	endByName map[string][]Series,
-	startByName map[string][]Series,
-	metricName string,
-	resetWarnings *[]string,
-) [][]string {
-	return ReportAggregatedWaitTimeByPriorityWithValues(endByName, startByName, metricName, nil, resetWarnings)
-}

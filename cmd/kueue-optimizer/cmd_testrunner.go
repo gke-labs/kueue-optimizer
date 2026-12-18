@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 
@@ -239,9 +240,10 @@ func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *cliFlagSet, 
 	}
 
 	opts.RawArgv = append([]string(nil), args...)
+	opts.RawArgvParsedByCLI = true
 	explicitNoCleanup := fs.Changed("no-cleanup") && opts.NoCleanup
 	opts.NoCleanupExplicit = explicitNoCleanup
-	waitChanged := fs.Changed("wait-for-completion") || fs.Changed("no-wait-for-completion") || fs.Changed("watch") || fs.Changed("no-watch")
+	waitChanged := fs.Changed("wait-for-completion") || fs.Changed("no-wait-for-completion")
 	opts.WaitForCompletionExplicitFalse = waitChanged && !opts.WaitForCompletion
 	if opts.CleanupAfter && !explicitNoCleanup {
 		// Allow --cleanup-after to override NO_CLEANUP=true from the environment,
@@ -255,12 +257,24 @@ func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *cliFlagSet, 
 // validateTestrunnerCLIArgs validates raw CLI flag tokens against the real testrunner flag parser.
 // Used by `gen-scenarios self-tests-multikueue` to validate every scenario's spec.CmdFlags.
 func validateTestrunnerCLIArgs(args []string) error {
-	_, _, helpShown, err := parseTestrunnerArgs(args)
+	opts, _, helpShown, err := parseTestrunnerArgs(args)
 	if err != nil {
 		return err
 	}
 	if helpShown {
 		return errors.New("help flag is not allowed in scenario cmd_flags")
+	}
+	if err := runner.ValidateTestrunnerFlags(opts, true); err != nil {
+		return err
+	}
+	if strings.TrimSpace(opts.Duration) != "" {
+		d, ok, dErr := schema.ParseDurationSeconds(opts.Duration)
+		if dErr != nil {
+			return fmt.Errorf("--duration: %w", dErr)
+		}
+		if ok && (math.IsNaN(d) || math.IsInf(d, 0) || d <= 0) {
+			return fmt.Errorf("--duration must be finite and > 0 (got %q)", opts.Duration)
+		}
 	}
 	return nil
 }

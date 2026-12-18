@@ -26,10 +26,13 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+// ScenarioCount is the fixed number of deterministic MultiKueue self-test scenarios (mk01-mk30).
+const ScenarioCount = 30
+
 // expectedScenarioIDs lists the canonical 30 scenario IDs mk01..mk30.
 var expectedScenarioIDs = func() []string {
-	ids := make([]string, 30)
-	for i := range 30 {
+	ids := make([]string, ScenarioCount)
+	for i := range ScenarioCount {
 		ids[i] = fmt.Sprintf("mk%02d", i+1)
 	}
 	return ids
@@ -635,7 +638,7 @@ func ValidateScenarios(specs []*MultiKueueScenarioSpec, opts *ValidateOptions) e
 
 // BuildAll30Scenarios constructs, sorts, and validates all 30 scenarios (mk01-mk30).
 func BuildAll30Scenarios(opts *ValidateOptions) ([]*MultiKueueScenarioSpec, error) {
-	all := make([]*MultiKueueScenarioSpec, 0, 30)
+	all := make([]*MultiKueueScenarioSpec, 0, ScenarioCount)
 	all = append(all, BuildCore15Scenarios()...)
 	all = append(all, BuildAdvanced15Scenarios()...)
 	slices.SortFunc(all, func(a, b *MultiKueueScenarioSpec) int {

@@ -549,16 +549,31 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			st.unhealthyNodes = unhealthyNodes
 			st.admissionChecks = admissionChecks
 			st.podSetAssignments = podSetAssignments
+			if conds.isAdmitted {
+				st.sawNotAdmittedSinceInterrupt = false
+			}
 		}
-		if finishedOverrideApplied && st.interruptionCount > 0 && !observedAdmittedAt && !gapReAdmitted {
-			// Workload was already evicted/interrupted and reached terminal Finished=True without
-			// ever being re-admitted; latch terminal failure without emitting a phantom 0s duplicate.
-			st.recordedTerminalFailure = true
-			st.currentlyAdmitted = false
-			st.currentAdmittedTime = time.Time{}
+		partialKey := interruptTime.Format(time.RFC3339Nano) + "/" + interruptionCategory + "/" + interruptReason
+		if st.interruptionCount > 0 && !observedAdmittedAt && !gapReAdmitted && (finishedOverrideApplied || prevEvictionStillActive) {
+			if finishedOverrideApplied {
+				// Workload was already evicted/interrupted and reached terminal Finished=True without
+				// ever being re-admitted; latch terminal failure without emitting a phantom 0s duplicate.
+				st.recordedTerminalFailure = true
+				st.currentlyAdmitted = false
+				st.currentAdmittedTime = time.Time{}
+			} else {
+				// Same eviction stayed active while queued or terminating (e.g., Evicted=True
+				// Reason changed while keeping Status=True and the same LastTransitionTime);
+				// record the key without emitting a phantom 0s PartialExecution or incrementing
+				// st.interruptionCount.
+				st.recordedPartialKeys[partialKey] = true
+			}
 		} else {
-			canMeasureInterruption := observedAdmittedAt || hasAccumulatedPast || conds.isFinished || gapReAdmitted
-			partialKey := interruptTime.Format(time.RFC3339Nano) + "/" + interruptionCategory + "/" + interruptReason
+			hasNewAccumulatedPast := hasAccumulatedPast
+			if st.interruptionCount > 0 {
+				hasNewAccumulatedPast = curAccumPast > st.lastAccumulatedPastSec
+			}
+			canMeasureInterruption := observedAdmittedAt || hasNewAccumulatedPast || (conds.isFinished && st.interruptionCount == 0) || gapReAdmitted
 			if !st.recordedPartialKeys[partialKey] {
 				st.recordedPartialKeys[partialKey] = true
 				recordedInterruption = true
@@ -602,6 +617,9 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 
 					st.currentlyAdmitted = conds.isAdmitted
 					st.currentAdmittedTime = time.Time{}
+					if conds.isAdmitted {
+						st.sawNotAdmittedSinceInterrupt = false
+					}
 					if curAccumPast > st.lastAccumulatedPastSec {
 						st.lastAccumulatedPastSec = curAccumPast
 					}
@@ -624,6 +642,9 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 				} else {
 					st.currentlyAdmitted = conds.isAdmitted
 					st.currentAdmittedTime = time.Time{}
+					if conds.isAdmitted {
+						st.sawNotAdmittedSinceInterrupt = false
+					}
 				}
 			}
 		}

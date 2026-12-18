@@ -23,10 +23,11 @@ import (
 )
 
 // runParallel executes fn(c, i) for i in [0, n) with at most maxWorkers concurrent goroutines,
-// honoring ctx cancellation so queued work does not start after cancellation.
-func runParallel(ctx context.Context, n, maxWorkers int, fn func(c context.Context, i int)) {
+// honoring ctx cancellation so queued work does not start after cancellation, and returns
+// any context cancellation error from schema.RunBounded.
+func runParallel(ctx context.Context, n, maxWorkers int, fn func(c context.Context, i int)) error {
 	if n <= 0 {
-		return
+		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -35,7 +36,7 @@ func runParallel(ctx context.Context, n, maxWorkers int, fn func(c context.Conte
 	for i := range idxs {
 		idxs[i] = i
 	}
-	_ = schema.RunBounded(ctx, idxs, maxWorkers, func(c context.Context, i int) error {
+	return schema.RunBounded(ctx, idxs, maxWorkers, func(c context.Context, i int) error {
 		if c.Err() != nil {
 			return c.Err()
 		}
@@ -181,8 +182,12 @@ func isEventHeldBehindCreate[K comparable](key K, targetWallOffsetSec float64, s
 	return createTS <= targetWallOffsetSec+1e-9
 }
 
+func isInitialWorkloadDeletion(d ScheduledWorkflowDeletion) bool {
+	return d.InitialWorkloadName != "" || len(d.InitialWorkloadNames) > 0
+}
+
 func isDeletionHeldBehindCreate(ev ScheduledWorkflowDeletion, overdueCreates map[OwnerKey]float64) bool {
-	if ev.InitialWorkloadName != "" {
+	if isInitialWorkloadDeletion(ev) {
 		return false
 	}
 	k := OwnerKey{Namespace: ev.Namespace, Kind: ev.ObjectKind, Name: ev.Name, IncarnationIndex: ev.IncarnationIndex}

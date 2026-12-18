@@ -258,13 +258,24 @@ func (s *Scraper) scrapeScheduledAndRunningPodsWithSnapshot(ctx context.Context,
 		// observed via the real-time Pod watch *after* Pods().List() started, its absence from
 		// presentActive (or an older terminated incarnation in terminalPods) is solely due to the
 		// older List() snapshot—do NOT mark the live incarnation deleted!
+		var matchedTermPod *corev1.Pod
 		if !presentActive[k] {
 			if termPod, isTerm := terminalPods[k]; isTerm {
-				termSnapRV := max(listRV, parseResourceVersion(termPod.ResourceVersion))
-				if (termPod.UID != "" && st.uid != "" && string(termPod.UID) != st.uid) ||
-					isSnapshotStale(listStartedAt, termSnapRV, st.firstNoticeTime, st.lastRV) ||
-					isSnapshotStale(listStartedAt, termSnapRV, st.lastEventTime, st.lastRV) {
-					continue
+				if termPod.UID != "" && st.uid != "" && string(termPod.UID) != st.uid {
+					if isSnapshotStale(listStartedAt, listRV, st.firstNoticeTime, st.lastRV) ||
+						isSnapshotStale(listStartedAt, listRV, st.lastEventTime, st.lastRV) {
+						continue
+					}
+					// Non-stale snapshot shows a different-UID terminal replacement, so st.uid is
+					// provably gone. Leave matchedTermPod nil so st is closed as a missing Pod
+					// without attributing the replacement Pod's ExtractPodEndTime to st.
+				} else {
+					termSnapRV := max(listRV, parseResourceVersion(termPod.ResourceVersion))
+					if isSnapshotStale(listStartedAt, termSnapRV, st.firstNoticeTime, st.lastRV) ||
+						isSnapshotStale(listStartedAt, termSnapRV, st.lastEventTime, st.lastRV) {
+						continue
+					}
+					matchedTermPod = termPod
 				}
 			} else if isSnapshotStale(listStartedAt, listRV, st.firstNoticeTime, st.lastRV) || isSnapshotStale(listStartedAt, listRV, st.lastEventTime, st.lastRV) {
 				continue
@@ -279,10 +290,13 @@ func (s *Scraper) scrapeScheduledAndRunningPodsWithSnapshot(ctx context.Context,
 			if delEventTime.Before(st.firstNoticeTime) {
 				delEventTime = st.firstNoticeTime
 			}
-			if termPod, ok := terminalPods[k]; ok {
-				events = append(events, s.buildTerminalPodEventsLocked(termPod, st, precomputed[k], delEventTime)...)
-				s.markPodStateTerminalLocked(k, st, termPod, delEventTime, listRV)
+			if matchedTermPod != nil {
+				events = append(events, s.buildTerminalPodEventsLocked(matchedTermPod, st, precomputed[k], delEventTime)...)
+				s.markPodStateTerminalLocked(k, st, matchedTermPod, delEventTime, listRV)
 			} else {
+				if delEventTime.Before(st.lastEventTime) {
+					delEventTime = st.lastEventTime
+				}
 				delPayload := st.lastPayload
 				t := metav1.NewTime(delEventTime.UTC())
 				delPayload.DeletionTime = &t

@@ -46,6 +46,9 @@ func FormatGoDurationSeconds(seconds float64) string {
 	if seconds <= 0 {
 		return "0s"
 	}
+	if seconds < 0.1 {
+		return "100ms"
+	}
 	rounded := math.Round(seconds)
 	if math.Abs(seconds-rounded) < 1e-3 {
 		return fmt.Sprintf("%ds", int(rounded))

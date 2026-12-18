@@ -559,3 +559,217 @@ func TestChamberClientTriggerReconnectRespectsCloseWhileWaitingOnLock(t *testing
 		t.Fatalf("expected healthy waiter to retry reconnect after canceled leader (calls=%d, want 2)", got)
 	}
 }
+
+func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. After a watch receives >= 1 event, Reflector.handleWatch treats stream close as clean
+	// EOF (err == nil) and would normally loop on WatchWithContext without re-listing.
+	// MarkUnhealthy() must force a full List (with ResourceVersion=="") -> store.Replace().
+	cs := fake.NewSimpleClientset()
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
+		WorkloadV1Beta2GVR:     "WorkloadList",
+		ClusterQueueV1Beta2GVR: "ClusterQueueList",
+	})
+
+	var listCalls atomic.Int32
+	cs.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if listCalls.Add(1) == 1 {
+			return true, &corev1.PodList{
+				ListMeta: metav1.ListMeta{ResourceVersion: "10"},
+				Items: []corev1.Pod{
+					{ObjectMeta: metav1.ObjectMeta{Name: "pod-old", Namespace: "default", ResourceVersion: "10"}},
+				},
+			}, nil
+		}
+		// Simulate post-restart state with no watch event delivered for pod-relisted or pod-old removal.
+		return true, &corev1.PodList{
+			ListMeta: metav1.ListMeta{ResourceVersion: "20"},
+			Items: []corev1.Pod{
+				{ObjectMeta: metav1.ObjectMeta{Name: "pod-relisted", Namespace: "default", ResourceVersion: "20"}},
+			},
+		}, nil
+	})
+	firstPodWatch := watch.NewFake()
+	var watchCalls atomic.Int32
+	cs.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		if watchCalls.Add(1) == 1 {
+			return true, firstPodWatch, nil
+		}
+		return true, watch.NewFake(), nil
+	})
+
+	wc := NewClusterWatchCacheFromClients(cs, dyn, false)
+	if err := wc.Start(ctx, 5*time.Second); err != nil {
+		t.Fatalf("ClusterWatchCache.Start: %v", err)
+	}
+	defer wc.Stop()
+
+	// Deliver 1 event so Reflector.handleWatch treats the subsequent close as clean EOF.
+	firstPodWatch.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-live", Namespace: "default", ResourceVersion: "11"}})
+	waitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if pods, err := wc.ListPods("default"); err == nil && len(pods) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pods, err := wc.ListPods("default"); err != nil || len(pods) != 2 {
+		t.Fatalf("expected 2 pods before MarkUnhealthy, got (%d, %v)", len(pods), err)
+	}
+
+	wc.MarkUnhealthy()
+	if wc.IsHealthy() {
+		t.Fatalf("expected IsHealthy() == false immediately after MarkUnhealthy()")
+	}
+	recDeadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(recDeadline) {
+		if wc.IsHealthy() && listCalls.Load() >= 2 {
+			if pods, err := wc.ListPods("default"); err == nil && len(pods) == 1 && pods[0].Name == "pod-relisted" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if listCalls.Load() < 2 {
+		t.Fatalf("MarkUnhealthy() did not force a pod relist after clean EOF (listCalls=%d)", listCalls.Load())
+	}
+	pods, err := wc.ListPods("default")
+	if err != nil || len(pods) != 1 || pods[0].Name != "pod-relisted" {
+		t.Fatalf("expected relisted store [pod-relisted], got (%+v, %v)", pods, err)
+	}
+
+	// Verify listWithCtx clears ResourceVersion to "" when relistEpoch advances.
+	var gotRV atomic.Value
+	ti := newTrackedInformer(
+		"pods",
+		&corev1.Pod{},
+		nil, nil, nil,
+		func(_ context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			gotRV.Store(opts.ResourceVersion)
+			return &corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}, nil
+		},
+		func(_ context.Context, _ metav1.ListOptions) (watch.Interface, error) {
+			return watch.NewFake(), nil
+		},
+	)
+	ti.relistEpoch.Add(1)
+	stopCh := make(chan struct{})
+	go ti.informer.Run(stopCh)
+	rvDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(rvDeadline) {
+		if gotRV.Load() != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	close(stopCh)
+	if v, ok := gotRV.Load().(string); !ok || v != "" {
+		t.Fatalf("expected forced relist ResourceVersion == \"\", got %#v", gotRV.Load())
+	}
+
+	// 2. Stop() during WaitForCacheSync immediately unblocks Start() instead of waiting syncTimeout.
+	csHang := fake.NewSimpleClientset()
+	dynHang := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
+		WorkloadV1Beta2GVR:     "WorkloadList",
+		ClusterQueueV1Beta2GVR: "ClusterQueueList",
+	})
+	inList := make(chan struct{})
+	releaseList := make(chan struct{})
+	var listOnce atomic.Bool
+	csHang.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		if listOnce.CompareAndSwap(false, true) {
+			close(inList)
+		}
+		<-releaseList
+		return true, &corev1.PodList{}, nil
+	})
+	wcHang := NewClusterWatchCacheFromClients(csHang, dynHang, false)
+	startErrCh := make(chan error, 1)
+	startAt := time.Now()
+	go func() {
+		startErrCh <- wcHang.Start(context.Background(), 10*time.Second)
+	}()
+	<-inList
+	wcHang.Stop()
+	select {
+	case sErr := <-startErrCh:
+		if sErr == nil {
+			t.Fatalf("expected Start() error when Stop() is called during WaitForCacheSync")
+		}
+		if elapsed := time.Since(startAt); elapsed > 2*time.Second {
+			t.Fatalf("Start() blocked for %v after Stop(), want immediate return", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseList)
+		t.Fatal("Start() stalled in WaitForCacheSync after Stop()")
+	}
+	close(releaseList)
+}
+
+func TestPass7TriggerReconnectWaiterCancelCloseAndRetryAfterOverflow(t *testing.T) {
+	inLeader := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	var calls atomic.Int32
+	// Zero-value ChamberClient exercises lazy closedCh initialization too.
+	cc := &ChamberClient{
+		reconnectFn: func(context.Context) error {
+			if calls.Add(1) == 1 {
+				close(inLeader)
+				<-releaseLeader
+			}
+			return nil
+		},
+	}
+
+	leaderDone := make(chan error, 1)
+	go func() { leaderDone <- cc.triggerReconnect(context.Background()) }()
+	<-inLeader
+
+	// Short-deadline waiter aborts promptly on ctx.Done() while leader is still blocked.
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancelShort()
+	waitStart := time.Now()
+	if err := cc.triggerReconnect(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short-deadline waiter err = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(waitStart); elapsed > time.Second {
+		t.Fatalf("short-deadline waiter blocked for %v behind leader", elapsed)
+	}
+
+	// Second waiter wakes immediately with nil when Close() fires while leader is still blocked.
+	closeWaiterDone := make(chan error, 1)
+	go func() { closeWaiterDone <- cc.triggerReconnect(context.Background()) }()
+	time.Sleep(30 * time.Millisecond)
+	cc.Close()
+	select {
+	case err := <-closeWaiterDone:
+		if err != nil {
+			t.Fatalf("waiter after Close() err = %v, want nil", err)
+		}
+	case <-time.After(time.Second):
+		close(releaseLeader)
+		t.Fatal("waiter did not wake promptly on Close() while leader remained blocked")
+	}
+	close(releaseLeader)
+	<-leaderDone
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("reconnectFn calls = %d, want 1", got)
+	}
+
+	// Retry-After overflow capping and nil ChamberClient delay guards.
+	for _, hdr := range []string{"1e18", "9223372037", "1e308"} {
+		if d := computeRetryAfterDelay(hdr, 0, time.Second); d != maxRetryAfterDelay {
+			t.Errorf("computeRetryAfterDelay(%q) = %v, want %v", hdr, d, maxRetryAfterDelay)
+		}
+	}
+	var nilCC *ChamberClient
+	if got := nilCC.baseRetryDelay(); got != defaultChamberRetryBaseDelay {
+		t.Errorf("nil baseRetryDelay() = %v, want %v", got, defaultChamberRetryBaseDelay)
+	}
+	if got := nilCC.baseReconnectDelay(); got != defaultChamberReconnectDelay {
+		t.Errorf("nil baseReconnectDelay() = %v, want %v", got, defaultChamberReconnectDelay)
+	}
+}

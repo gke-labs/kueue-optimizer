@@ -103,6 +103,7 @@ type TestrunnerOptions struct {
 	MetricsReport                      bool
 	NoCleanup                          bool
 	NoCleanupExplicit                  bool
+	RawArgvParsedByCLI                 bool
 	CleanupAfter                       bool
 	InfraPodsNamespace                 string
 	CQFairSharingPreemption            bool
@@ -132,7 +133,7 @@ type TestrunnerOptions struct {
 	Extensions      []string
 	ExtensionImages []string
 
-	// Raw CLI argv (used to detect explicit --scrape-interval / --no-cleanup before "--")
+	// Raw CLI argv (used to detect explicit --scrape-interval / --no-cleanup / --wait-for-completion / --watch before "--")
 	RawArgv                []string
 	ScrapeIntervalExplicit bool
 

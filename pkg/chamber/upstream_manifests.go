@@ -35,22 +35,32 @@ const (
 
 var yamlDocSepLineRe = regexp.MustCompile(`(?m)^---[ \t]*(?:\r?\n|$)`)
 
-// StripDescriptions recursively removes OpenAPI "description" keys from CRD schema objects
-// so CRD ConfigMaps stay well under Kubernetes size limits.
+// StripDescriptions recursively removes OpenAPI string "description" annotations from CRD
+// schema objects (while preserving schema fields literally named "description" inside
+// "properties" maps, such as WorkloadPriorityClass.description) so CRD ConfigMaps stay
+// well under Kubernetes size limits.
 func StripDescriptions(obj any) {
+	stripDescriptions(obj, false)
+}
+
+func stripDescriptions(obj any, inProperties bool) {
 	switch tv := obj.(type) {
 	case map[string]any:
-		delete(tv, "description")
-		for _, v := range tv {
-			StripDescriptions(v)
+		if !inProperties {
+			if _, isStr := tv["description"].(string); isStr {
+				delete(tv, "description")
+			}
+		}
+		for k, v := range tv {
+			stripDescriptions(v, k == "properties" && !inProperties)
 		}
 	case []any:
 		for _, item := range tv {
-			StripDescriptions(item)
+			stripDescriptions(item, false)
 		}
 	case []map[string]any:
 		for _, item := range tv {
-			StripDescriptions(item)
+			stripDescriptions(item, false)
 		}
 	}
 }

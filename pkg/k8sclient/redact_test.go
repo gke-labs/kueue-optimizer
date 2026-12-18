@@ -164,4 +164,22 @@ func TestRedactQuotedYAMLKindAndUnparseableSecretText(t *testing.T) {
 	if out := RedactRawTextForLogging(cmBroken, "", false); !strings.Contains(out, "unclosed-public-val") {
 		t.Fatalf("unparseable ConfigMap was unexpectedly redacted:\n%s", out)
 	}
+
+	// FormatObjAsYAML on raw string inputs must also scrub Secret payloads instead of returning verbatim.
+	for _, tc := range cases {
+		t.Run("FormatObjAsYAML/"+tc.name, func(t *testing.T) {
+			out := FormatObjAsYAML(tc.raw)
+			if strings.Contains(out, leak) {
+				t.Fatalf("FormatObjAsYAML(string) leaked secret for %s:\n%s", tc.name, out)
+			}
+			if !strings.Contains(out, "<REDACTED") {
+				t.Fatalf("FormatObjAsYAML(string) missing redaction marker for %s:\n%s", tc.name, out)
+			}
+		})
+	}
+	multiDoc := "apiVersion: v1\nkind: ConfigMap\ndata:\n  pub: ok\n---\napiVersion: v1\nkind: Secret\nstringData:\n  k: " + leak + "\n"
+	multiOut := FormatObjAsYAML(multiDoc)
+	if strings.Contains(multiOut, leak) || !strings.Contains(multiOut, "<REDACTED>") || !strings.Contains(multiOut, "pub: ok") {
+		t.Fatalf("FormatObjAsYAML(multi-doc YAML) unexpected output:\n%s", multiOut)
+	}
 }

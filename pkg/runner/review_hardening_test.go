@@ -1288,7 +1288,7 @@ func TestPass6RunnerFixes(t *testing.T) {
 			},
 		},
 	}
-	pcName, prioVal, err := resolveCandidatePriority(candMissingWPC, pi, map[string]any{"kueue.x-k8s.io/priority-class": "missing-wpc"}, nil, nil)
+	pcName, prioVal, err := resolveCandidatePriority(candMissingWPC, pi, map[string]any{"kueue.x-k8s.io/priority-class": "missing-wpc"}, nil)
 	if err != nil {
 		t.Fatalf("resolveCandidatePriority(missing-wpc): %v", err)
 	}
@@ -1307,7 +1307,7 @@ func TestPass6RunnerFixes(t *testing.T) {
 			},
 		},
 	}
-	_, defVal, err := resolveCandidatePriority(candGlobalDef, pi, nil, nil, nil)
+	_, defVal, err := resolveCandidatePriority(candGlobalDef, pi, nil, nil)
 	if err != nil {
 		t.Fatalf("resolveCandidatePriority(globalDefault): %v", err)
 	}

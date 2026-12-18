@@ -57,7 +57,7 @@ Before writing code, map the user's description onto concrete quantities so expe
 
 ## 3. Exact Single-Line JSONL Event Schemas (Per `scraper/SCRAPER-SCHEMA.md`)
 
-All three files MUST be **newline-delimited JSON (NDJSON)** — one compact JSON object per line (no whitespace after commas/colons, e.g., Go `encoding/json.Marshal` or `internal/scenariogen/common`'s `WriteJSONL`), **never** a pretty-printed multi-line JSON array:
+All three files MUST be **newline-delimited JSON (NDJSON)** — one compact JSON object per line (no whitespace after commas/colons, e.g., Go `encoding/json.Marshal` or `internal/scenariogen/common`'s `FormatJSONL`, `WriteTextIfChanged`, and `WriteFilesSorted`), **never** a pretty-printed multi-line JSON array:
 
 - **`infra.json` line envelope**:
   ```json

@@ -135,12 +135,11 @@ func runGenSelfTests(_ context.Context, args []string, stdout, stderr io.Writer)
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		specs := selftests.BuildAll101Scenarios()
-		fileCount := len(specs)*4 + 2
+		fileCount := selftests.ScenarioCount*4 + 2
 		if opts.skipReadmes {
 			fmt.Fprintf(stdout, "OK: All %d generated files in %s are 100%% in sync (README check skipped).\n", fileCount, outDir)
 		} else {
-			fmt.Fprintf(stdout, "OK: All %d generated files + %d per-scenario README.md files in %s are 100%% in sync.\n", fileCount, len(specs), outDir)
+			fmt.Fprintf(stdout, "OK: All %d generated files + %d per-scenario README.md files in %s are 100%% in sync.\n", fileCount, selftests.ScenarioCount, outDir)
 		}
 		return 0
 	}
@@ -194,8 +193,7 @@ func runGenMultiKueueSelfTests(_ context.Context, args []string, stdout, stderr 
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
-		mkSpecs, _ := multikueue.BuildAll30Scenarios(nil)
-		fmt.Fprintf(stdout, "Successfully verified with zero drift: %d MultiKueue scenarios under %s.\n", len(mkSpecs), outDir)
+		fmt.Fprintf(stdout, "Successfully verified with zero drift: %d MultiKueue scenarios under %s.\n", multikueue.ScenarioCount, outDir)
 		return 0
 	}
 

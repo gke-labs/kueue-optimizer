@@ -278,7 +278,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	}
 
 	_, _ = fmt.Fprintln(out, "")
-	_, _ = fmt.Fprintln(out, "=== 1. Kueue Gauge Metrics (P50, P90, P99, AVG over demo run) ===")
+	_, _ = fmt.Fprintln(out, "=== 1. Kueue Gauge Metrics (P50, P90, P99, AVG over eval window) ===")
 	_, _ = fmt.Fprintln(out, "    Ref: https://kueue.sigs.k8s.io/docs/reference/metrics/")
 	_, _ = fmt.Fprintln(out, "")
 	if len(gaugeRows) > 0 {

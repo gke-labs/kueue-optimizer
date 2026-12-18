@@ -17,6 +17,7 @@ package runner
 import (
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -120,6 +121,7 @@ func buildInitialWorkloadsAndPods(
 		suppressedWorkerMKNamesByNS = map[string]map[string]bool{}
 	}
 	postT0SuppressedMKKeys := map[schema.NamespaceNameKey]bool{}
+	excludedCandidateKeys := map[schema.NamespaceNameKey]bool{}
 	preemptEpochOverrides := map[int]float64{}
 	nextPostT0Seq := 1
 	for _, sw := range scheduledWorkflows {
@@ -131,6 +133,7 @@ func buildInitialWorkloadsAndPods(
 	activeCandidates, postT0Items, supersededPreemptSeqs, err := partitionAdmittedCandidates(
 		admittedCandidates, scheduledNotAdmittedOwners, execIndex, nextPostT0Seq, opts,
 		suppressedWorkerMKKeys, suppressedWorkerMKNamesByNS, postT0SuppressedMKKeys, preemptEpochOverrides,
+		excludedCandidateKeys,
 	)
 	if err != nil {
 		return nil, nil, nil, nil, 0, err
@@ -151,6 +154,15 @@ func buildInitialWorkloadsAndPods(
 	}
 	for k := range postT0SuppressedMKKeys {
 		scheduledNotAdmittedOwners[k] = true
+	}
+	activeCandidateKeys := map[schema.NamespaceNameKey]bool{}
+	for _, ac := range activeCandidates {
+		recordCandidateIdentityKeys(activeCandidateKeys, ac)
+	}
+	for k := range excludedCandidateKeys {
+		if !activeCandidateKeys[k] {
+			scheduledNotAdmittedOwners[k] = true
+		}
 	}
 
 	seenNotAdmitted := map[schema.NamespaceNameKey]bool{}
@@ -173,6 +185,11 @@ func buildInitialWorkloadsAndPods(
 	}
 	for k := range postT0SuppressedMKKeys {
 		appendUnique(k)
+	}
+	for k := range excludedCandidateKeys {
+		if !activeCandidateKeys[k] {
+			appendUnique(k)
+		}
 	}
 
 	// Resolve latest pre-start Pod Update payloads before filtering qualifying initial running pods.
@@ -197,6 +214,15 @@ func buildInitialWorkloadsAndPods(
 						}
 						if asString(merged["firstNoticeTime"]) == "" && inc.Payload["firstNoticeTime"] != nil {
 							merged["firstNoticeTime"] = inc.Payload["firstNoticeTime"]
+						}
+						if strings.TrimSpace(asString(merged["namespace"])) == "" &&
+							strings.TrimSpace(asString(asMap(merged["metadata"])["namespace"])) == "" {
+							if origNS := firstNonEmpty(
+								strings.TrimSpace(asString(inc.Payload["namespace"])),
+								strings.TrimSpace(asString(asMap(inc.Payload["metadata"])["namespace"])),
+							); origNS != "" {
+								merged["namespace"] = origNS
+							}
 						}
 						effPl = merged
 					}

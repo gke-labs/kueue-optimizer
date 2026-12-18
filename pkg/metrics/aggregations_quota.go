@@ -64,14 +64,11 @@ func indexQuotaSeriesByResource(
 		if res == "" || entity == "" {
 			continue
 		}
+		cohortLbl := ""
 		if recordCQCohort != nil {
-			cohortLbl := strings.TrimSpace(s.Metric["cohort"])
-			if cohortLbl != "" {
-				if _, exists := recordCQCohort[entity]; overwriteCQCohort || !exists {
-					recordCQCohort[entity] = cohortLbl
-				}
-			}
+			cohortLbl = strings.TrimSpace(s.Metric["cohort"])
 		}
+		recordedCohort := false
 		subKey := flv
 		if secondaryFromCQFlavor {
 			subKey = strings.TrimSpace(s.Metric["cluster_queue"]) + ":" + flv
@@ -84,6 +81,12 @@ func indexQuotaSeriesByResource(
 				continue
 			}
 			if ts >= start-1e-9 && (end == nil || ts <= *end+1e-9) {
+				if !recordedCohort && cohortLbl != "" {
+					if _, exists := recordCQCohort[entity]; overwriteCQCohort || !exists {
+						recordCQCohort[entity] = cohortLbl
+					}
+					recordedCohort = true
+				}
 				if entitiesByRes[res] == nil {
 					entitiesByRes[res] = make(map[string]struct{})
 				}
@@ -458,16 +461,8 @@ func buildCohortQuotaRows(
 		cohortsForRes := allCohortsByRes[res]
 		roots := make(map[string]struct{})
 		for c := range cohortsForRes {
-			parent := cohortParentMap[c]
-			if parent == "" {
-				roots[c] = struct{}{}
-			} else if _, inRes := cohortsForRes[parent]; !inRes {
-				roots[c] = struct{}{}
-			}
-		}
-		if len(roots) == 0 {
-			for c := range cohortsForRes {
-				roots[c] = struct{}{}
+			if root := resolveRootCohort(c, cohortParentMap, cohortsForRes); root != "" {
+				roots[root] = struct{}{}
 			}
 		}
 		rootCohortsByRes[res] = roots
@@ -710,13 +705,13 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 			continue
 		}
 		for _, pt := range s.Values {
-			if pt.Timestamp < start-1e-9 {
+			if !isFiniteFloat(pt.Timestamp) || pt.Timestamp < start-1e-9 {
 				continue
 			}
 			if effectiveEnd != nil && pt.Timestamp > *effectiveEnd+1e-9 {
 				continue
 			}
-			val, err := strconv.ParseFloat(pt.Value, 64)
+			val, err := strconv.ParseFloat(strings.TrimSpace(pt.Value), 64)
 			if err != nil || !isFiniteFloat(val) {
 				continue
 			}
@@ -737,13 +732,13 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 			continue
 		}
 		for _, pt := range s.Values {
-			if pt.Timestamp < start-1e-9 {
+			if !isFiniteFloat(pt.Timestamp) || pt.Timestamp < start-1e-9 {
 				continue
 			}
 			if effectiveEnd != nil && pt.Timestamp > *effectiveEnd+1e-9 {
 				continue
 			}
-			val, err := strconv.ParseFloat(pt.Value, 64)
+			val, err := strconv.ParseFloat(strings.TrimSpace(pt.Value), 64)
 			if err == nil && isFiniteFloat(val) && val > 0 {
 				cqsWithAnyPending[cqName] = true
 				break

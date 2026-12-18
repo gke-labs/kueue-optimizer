@@ -35,8 +35,8 @@ func resolveCQAndLQForCandidate(
 	rawAnns := asMap(rawMeta["annotations"])
 
 	tplLQ := ""
-	if len(cand.RawObj) > 0 {
-		for _, wfTpl := range schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind) {
+	if len(cand.RawObj) > 0 || len(cand.MemberObjs) > 0 {
+		for _, wfTpl := range iterCandidatePodTemplates(cand) {
 			if tMeta := asMap(wfTpl.Template["metadata"]); tMeta != nil {
 				tplLQ = firstNonEmpty(
 					strings.TrimSpace(asString(asMap(tMeta["labels"])["kueue.x-k8s.io/queue-name"])),

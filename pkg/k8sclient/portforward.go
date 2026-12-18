@@ -286,6 +286,7 @@ type lockedBuffer struct {
 }
 
 func (b *lockedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.max > 0 && b.buf.Len()+len(p) > b.max {
@@ -299,7 +300,10 @@ func (b *lockedBuffer) Write(p []byte) (int, error) {
 			p = p[len(p)-b.max:]
 		}
 	}
-	return b.buf.Write(p)
+	if _, err := b.buf.Write(p); err != nil {
+		return 0, err
+	}
+	return origLen, nil
 }
 
 func (b *lockedBuffer) String() string {
@@ -312,13 +316,67 @@ func shouldFallbackToSPDY(err error) bool {
 	return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 }
 
+const defaultPortForwardDialTimeout = 15 * time.Second
+
+// upgradeTimeoutRoundTripper bounds only the HTTP upgrade dial/handshake (never the hijacked
+// long-lived WebSocket or SPDY stream) and aborts promptly when stopCh closes.
+type upgradeTimeoutRoundTripper struct {
+	base    http.RoundTripper
+	timeout time.Duration
+	stopCh  <-chan struct{}
+}
+
+func (u *upgradeTimeoutRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	dCtx, cancel := context.WithTimeout(req.Context(), u.timeout)
+	defer cancel()
+	if u.stopCh != nil {
+		go func() {
+			select {
+			case <-u.stopCh:
+				cancel()
+			case <-dCtx.Done():
+			}
+		}()
+	}
+	return u.base.RoundTrip(req.Clone(dCtx))
+}
+
+func (u *upgradeTimeoutRoundTripper) WrappedRoundTripper() http.RoundTripper {
+	return u.base
+}
+
 func newPortForwardDialer(restCfg *rest.Config, reqURL *url.URL) (httpstream.Dialer, error) {
-	transport, upgrader, err := spdy.RoundTripperFor(restCfg)
+	return newPortForwardDialerWithStop(restCfg, reqURL, nil)
+}
+
+func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh <-chan struct{}) (httpstream.Dialer, error) {
+	if restCfg == nil {
+		return nil, errors.New("rest.Config must not be nil")
+	}
+	cfgCopy := rest.CopyConfig(restCfg)
+	dialTimeout := cfgCopy.Timeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultPortForwardDialTimeout
+		cfgCopy.Timeout = dialTimeout
+	}
+	// client-go's websocket.RoundTripper ignores rest.Config.Timeout and builds an unbounded
+	// dialer; wrapping WrapTransport bounds both WebSocket and SPDY upgrade handshakes while
+	// leaving the upgraded net.Conn free of any deadline after HTTP 101 completes.
+	prevWrap := cfgCopy.WrapTransport
+	cfgCopy.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+		if prevWrap != nil {
+			rt = prevWrap(rt)
+		}
+		return &upgradeTimeoutRoundTripper{base: rt, timeout: dialTimeout, stopCh: stopCh}
+	}
+	transport, upgrader, err := spdy.RoundTripperFor(cfgCopy)
 	if err != nil {
 		return nil, fmt.Errorf("create SPDY round tripper: %w", err)
 	}
-	spdyDialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
-	wsDialer, wsErr := portforward.NewSPDYOverWebsocketDialer(reqURL, restCfg)
+	// spdy.Negotiate closes resp.Body immediately after reading the 101 upgrade response and
+	// hands off the raw upgraded net.Conn separately, so Timeout only bounds the upgrade RPC.
+	spdyDialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport, Timeout: dialTimeout}, http.MethodPost, reqURL)
+	wsDialer, wsErr := portforward.NewSPDYOverWebsocketDialer(reqURL, cfgCopy)
 	if wsErr != nil {
 		return spdyDialer, nil
 	}
@@ -346,7 +404,7 @@ func defaultPortForwarderFactory(
 	stopCh, readyCh chan struct{},
 	outBuf, errBuf io.Writer,
 ) (portForwardRunner, error) {
-	dialer, err := newPortForwardDialer(restCfg, reqURL)
+	dialer, err := newPortForwardDialerWithStop(restCfg, reqURL, stopCh)
 	if err != nil {
 		return nil, err
 	}

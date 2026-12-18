@@ -49,9 +49,12 @@ var (
 	buildSuiteJSONLFn = buildSuiteJSONL
 )
 
+// ScenarioCount is the fixed number of deterministic single-cluster self-test scenarios (st01-st101).
+const ScenarioCount = 101
+
 // BuildAll101Scenarios constructs all 101 deterministic single-cluster self-test scenarios (st01-st101).
 func BuildAll101Scenarios() []*ScenarioSpec {
-	scenarios := make([]*ScenarioSpec, 0, 101)
+	scenarios := make([]*ScenarioSpec, 0, ScenarioCount)
 	scenarios = append(scenarios, buildCat01To03Scenarios()...)
 	scenarios = append(scenarios, buildCat04To06Scenarios()...)
 	scenarios = append(scenarios, buildCat07To09Scenarios()...)
@@ -62,8 +65,8 @@ func BuildAll101Scenarios() []*ScenarioSpec {
 	scenarios = append(scenarios, buildHashing5Scenarios()...)
 	scenarios = append(scenarios, buildFullAnonymization3Scenarios()...)
 	scenarios = append(scenarios, buildLabelAnonymization3Scenarios()...)
-	if len(scenarios) != 101 {
-		panic(fmt.Sprintf("expected exactly 101 scenarios, got %d", len(scenarios)))
+	if len(scenarios) != ScenarioCount {
+		panic(fmt.Sprintf("expected exactly %d scenarios, got %d", ScenarioCount, len(scenarios)))
 	}
 	return scenarios
 }

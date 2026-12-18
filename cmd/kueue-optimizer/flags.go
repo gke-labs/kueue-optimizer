@@ -68,28 +68,6 @@ func (c *cliFlagSet) addBoolPairAlias(alias, canonical string) {
 	c.addAlias("no-"+alias, "no-"+canonical)
 }
 
-// optionArity derives a map of flag tokens ("--foo", "-f", plus aliases) to their
-// value arity (1 for value-taking flags, 0 for boolean flags) directly from the FlagSet.
-func (c *cliFlagSet) optionArity() map[string]int {
-	arity := make(map[string]int)
-	c.VisitAll(func(f *pflag.Flag) {
-		a := 1
-		if f.NoOptDefVal != "" {
-			a = 0
-		}
-		arity["--"+f.Name] = a
-		if f.Shorthand != "" {
-			arity["-"+f.Shorthand] = a
-		}
-	})
-	for alias, canon := range c.aliases {
-		if a, ok := arity["--"+canon]; ok {
-			arity["--"+alias] = a
-		}
-	}
-	return arity
-}
-
 // dispatchSubcommand routes nested CLI subcommands with uniform empty-args,
 // -h/--help, "help <subcmd>", and unknown-subcommand handling.
 func dispatchSubcommand(
@@ -371,7 +349,7 @@ type queueingFairSharingTarget struct {
 	afsResourceWeights    *string
 }
 
-func addQueueingAndFairSharingFlags(fs *cliFlagSet, t queueingFairSharingTarget, includeAFS bool) {
+func addQueueingAndFairSharingFlags(fs *cliFlagSet, t queueingFairSharingTarget) {
 	fs.StringVar(t.queueingMode, "queueing-mode", *t.queueingMode,
 		"ClusterQueue queueing strategy: StrictFIFO or BestEffortFIFO (aliases: --queueing-strategy, --mode, --strategy)")
 	fs.addAlias("queueing-strategy", "queueing-mode")
@@ -386,16 +364,14 @@ func addQueueingAndFairSharingFlags(fs *cliFlagSet, t queueingFairSharingTarget,
 	fs.StringVar(t.fairSharingStrategies, "fair-sharing-strategies", *t.fairSharingStrategies,
 		"Comma-separated Kueue fairSharing.preemptionStrategies override")
 
-	if includeAFS {
-		addBoolOptFlag(fs, t.admissionFairSharing, "admission-fair-sharing",
-			"Enable or disable Kueue admissionFairSharing in controller_manager_config.yaml")
-		fs.StringVar(t.afsUsageHalfLife, "afs-usage-half-life", *t.afsUsageHalfLife,
-			"Kueue admissionFairSharing.usageHalfLifeTime (scaled by 1/--speedup)")
-		fs.StringVar(t.afsSamplingInterval, "afs-sampling-interval", *t.afsSamplingInterval,
-			"Kueue admissionFairSharing.usageSamplingInterval (scaled by 1/--speedup)")
-		fs.StringVar(t.afsResourceWeights, "afs-resource-weights", *t.afsResourceWeights,
-			"Comma-separated admissionFairSharing.resourceWeights (e.g. 'google.com/tpu=1,cpu=0')")
-	}
+	addBoolOptFlag(fs, t.admissionFairSharing, "admission-fair-sharing",
+		"Enable or disable Kueue admissionFairSharing in controller_manager_config.yaml")
+	fs.StringVar(t.afsUsageHalfLife, "afs-usage-half-life", *t.afsUsageHalfLife,
+		"Kueue admissionFairSharing.usageHalfLifeTime (scaled by 1/--speedup)")
+	fs.StringVar(t.afsSamplingInterval, "afs-sampling-interval", *t.afsSamplingInterval,
+		"Kueue admissionFairSharing.usageSamplingInterval (scaled by 1/--speedup)")
+	fs.StringVar(t.afsResourceWeights, "afs-resource-weights", *t.afsResourceWeights,
+		"Comma-separated admissionFairSharing.resourceWeights (e.g. 'google.com/tpu=1,cpu=0')")
 }
 
 func addResourceProfileFlag(fs *cliFlagSet, dst *string, usage string) {
@@ -440,12 +416,30 @@ func bindRegistryTargetFlags(fs *cliFlagSet, profileUsage string) (*registryTarg
 }
 
 func (t *registryTargetOpts) toChamberOptions(stdout, stderr io.Writer) (chamber.ChamberOptions, error) {
+	chamberNS := t.namespace
+	if strings.TrimSpace(chamberNS) != "" {
+		var err error
+		chamberNS, err = schema.ValidateDNSLabel(chamberNS, "chamber namespace")
+		if err != nil {
+			return chamber.ChamberOptions{}, err
+		}
+	}
+	apiPort := t.port
+	if apiPort == 0 {
+		apiPort = schema.DefaultAPIServerPort
+	}
+	if _, err := schema.ComputePrometheusPort(apiPort, nil); err != nil {
+		return chamber.ChamberOptions{}, err
+	}
+	if _, err := schema.ComputeRegistryPort(apiPort, t.registryPort); err != nil {
+		return chamber.ChamberOptions{}, err
+	}
 	normProfile, err := validateChoice("--resource-profile", t.resourceProfile, schema.ValidResourceProfiles, true)
 	if err != nil {
 		return chamber.ChamberOptions{}, err
 	}
 	return chamber.ChamberOptions{
-		ChamberNamespace:    t.namespace,
+		ChamberNamespace:    chamberNS,
 		APIServerPort:       t.port,
 		RegistryPort:        t.registryPort,
 		RegistryMemoryLimit: t.registryMemoryLimit,
@@ -453,14 +447,6 @@ func (t *registryTargetOpts) toChamberOptions(stdout, stderr io.Writer) (chamber
 		Out:                 stdout,
 		ErrOut:              stderr,
 	}, nil
-}
-
-func (t *registryTargetOpts) newChamberManager(stdout, stderr io.Writer) (*chamber.ChamberManager, error) {
-	opts, err := t.toChamberOptions(stdout, stderr)
-	if err != nil {
-		return nil, err
-	}
-	return chamber.NewChamberManager(opts)
 }
 
 type singleChamberCommonTarget struct {
@@ -489,13 +475,9 @@ func bindSingleChamberCommonFlags(fs *cliFlagSet, t singleChamberCommonTarget) {
 		"Host cluster namespace for the kueue-optimizer chamber")
 	fs.StringVar(t.workloadNamespace, "workload-namespace", *t.workloadNamespace,
 		"Namespace inside the KWOK cluster for queues and workloads")
-	addQueueingAndFairSharingFlags(fs, t.qfs, true)
+	addQueueingAndFairSharingFlags(fs, t.qfs)
 	fs.StringVar(t.pauseImage, "pause-image", *t.pauseImage, "Container image for simulated KWOK pods")
-	scrapeUsage := t.scrapeIntervalUsage
-	if scrapeUsage == "" {
-		scrapeUsage = "Prometheus scrape interval for Kueue metrics"
-	}
-	fs.StringVar(t.scrapeInterval, "scrape-interval", *t.scrapeInterval, scrapeUsage)
+	fs.StringVar(t.scrapeInterval, "scrape-interval", *t.scrapeInterval, t.scrapeIntervalUsage)
 	fs.IntVar(t.port, "port", *t.port, "Local port for port-forwarding the KWOK kube-apiserver")
 	addOptIntFlag(fs, t.prometheusPort, "prometheus-port", "",
 		"Local port for port-forwarding chamber Prometheus (default: 19090 + port - 16443)")

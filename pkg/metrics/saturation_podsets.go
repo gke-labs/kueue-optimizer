@@ -77,26 +77,6 @@ func iterDeduplicatedTypedWorkloads(workloads []kueuev1beta2.Workload) []*kueuev
 	return out
 }
 
-// IterDeduplicatedKueueWorkloads returns non-system Kueue Workloads, skipping duplicate child
-// Job Workloads owned by a JobSet that already has its own Workload in the same namespace.
-func IterDeduplicatedKueueWorkloads(workloads []map[string]any) []map[string]any {
-	jobSetWLs := schema.BuildJobSetWorkloadNamespaceSet(workloads)
-	out := make([]map[string]any, 0, len(workloads))
-	for _, wl := range workloads {
-		if wl == nil {
-			continue
-		}
-		if schema.SatSystemNamespaces[defaultNamespace(schema.MetaNamespace(wl))] {
-			continue
-		}
-		if schema.IsChildJobWorkloadOfTrackedJobSet(wl, jobSetWLs) {
-			continue
-		}
-		out = append(out, wl)
-	}
-	return out
-}
-
 func collectTypedPodWorkloadKeys(pod *corev1.Pod) map[string]struct{} {
 	candidateSet := make(map[string]struct{})
 	addCandidate := func(v string) {
@@ -154,42 +134,6 @@ func partitionAndIndexTypedPods(
 		for kName := range collectTypedPodWorkloadKeys(pod) {
 			k := NamespacedKey{Namespace: pNS, Name: kName}
 			podsByWLKey[k] = append(podsByWLKey[k], pod)
-		}
-	}
-	return podsByWLKey, podsByPodName, infraPods
-}
-
-// PartitionAndIndexPods performs a single-pass pod index returning (podsByWLKey, podsByPodName, infraPods).
-func PartitionAndIndexPods(
-	pods []map[string]any,
-) (map[NamespacedKey][]map[string]any, map[NamespacedKey][]map[string]any, []map[string]any) {
-	podsByWLKey := make(map[NamespacedKey][]map[string]any)
-	podsByPodName := make(map[NamespacedKey][]map[string]any)
-	var infraPods []map[string]any
-
-	for _, rawPod := range pods {
-		if rawPod == nil {
-			continue
-		}
-		typedPod := decodeTypedPod(rawPod)
-		if typedPod == nil {
-			continue
-		}
-		pNS := defaultNamespace(typedPod.Namespace)
-		if pNS == schema.ChamberInfraNamespace {
-			infraPods = append(infraPods, rawPod)
-			continue
-		}
-		if schema.SatSystemNamespaces[pNS] {
-			continue
-		}
-		if typedPod.Name != "" {
-			k := NamespacedKey{Namespace: pNS, Name: typedPod.Name}
-			podsByPodName[k] = append(podsByPodName[k], rawPod)
-		}
-		for kName := range collectTypedPodWorkloadKeys(typedPod) {
-			k := NamespacedKey{Namespace: pNS, Name: kName}
-			podsByWLKey[k] = append(podsByWLKey[k], rawPod)
 		}
 	}
 	return podsByWLKey, podsByPodName, infraPods
@@ -290,6 +234,9 @@ func supplementSlicesFromTypedPSA(
 			weight = float64(s.PodCount) / weightDenom
 		}
 		for rk, delta := range extraByRK {
+			if rk == "pods" && psaPodCount > totalPodsCur {
+				continue
+			}
 			newRes[rk] += delta * weight
 		}
 		newCnt := s.PodCount
@@ -621,11 +568,4 @@ func extractTypedWorkloadPodSetSlices(wl *kueuev1beta2.Workload, assocPods []*co
 	}
 
 	return psSlices
-}
-
-// ExtractWorkloadPodSetSlices extracts per-PodSet resource footprints and configured durations
-// for a Kueue Workload, handling partial admission, zero-count PodSets, per-PodSet durations/infinite,
-// non-1:1 podSetAssignments, and supplementation from associated Kubernetes Pods.
-func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) []PodSetSlice {
-	return extractTypedWorkloadPodSetSlices(decodeTypedWorkload(wl), decodeTypedPodSlice(assocPods))
 }

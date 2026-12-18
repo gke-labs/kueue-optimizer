@@ -158,12 +158,6 @@ func ComputeEvictionsAndReclaimsStatsInWindow(rangeByName map[string][]Series, s
 	return stats
 }
 
-// ComputeEvictionsAndReclaimsStats computes structured eviction, reclaim, and preemption counters
-// for one cluster from start onward (Section 5.3).
-func ComputeEvictionsAndReclaimsStats(rangeByName map[string][]Series, start float64) EvictionsAndReclaimsStats {
-	return ComputeEvictionsAndReclaimsStatsInWindow(rangeByName, start, math.Inf(1))
-}
-
 // MergeEvictionsAndReclaimsStats additively sums per-cluster eviction, reclaim, and preemption stats
 // across independent clusters.
 func MergeEvictionsAndReclaimsStats(clusterStats []EvictionsAndReclaimsStats) EvictionsAndReclaimsStats {
@@ -271,9 +265,4 @@ func FormatEvictionsAndReclaimsRows(stats EvictionsAndReclaimsStats) (summaryRow
 // reclaim tables bounded to [start, end].
 func ReportAggregatedEvictionsAndReclaimsInWindow(rangeByName map[string][]Series, start, end float64) (summaryRows [][]string, breakdownRows [][]string) {
 	return FormatEvictionsAndReclaimsRows(ComputeEvictionsAndReclaimsStatsInWindow(rangeByName, start, end))
-}
-
-// ReportAggregatedEvictionsAndReclaims computes and formats Section 5.3 eviction and reclaim tables.
-func ReportAggregatedEvictionsAndReclaims(rangeByName map[string][]Series, start float64) (summaryRows [][]string, breakdownRows [][]string) {
-	return ReportAggregatedEvictionsAndReclaimsInWindow(rangeByName, start, math.Inf(1))
 }

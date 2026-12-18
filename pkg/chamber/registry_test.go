@@ -85,8 +85,11 @@ func TestOCIRegistryHTTPClient(t *testing.T) {
 	if len(entries) != 3 {
 		t.Fatalf("ListRegistryImages len = %d, want 3", len(entries))
 	}
-	if entries[0].Repository != "kueue" || entries[0].Tag != "v1" || entries[0].ImageRef != "localhost:30500/kueue:v1" {
-		t.Errorf("unexpected first entry: %+v", entries[0])
+	if entries[0].Repository != "ext-ctrl" || entries[0].Tag != "dev" || entries[0].ImageRef != "localhost:30500/ext-ctrl:dev" {
+		t.Errorf("unexpected first entry (expected sorted repositories): %+v", entries[0])
+	}
+	if entries[1].Repository != "kueue" || entries[1].Tag != "v1" || entries[1].ImageRef != "localhost:30500/kueue:v1" {
+		t.Errorf("unexpected second entry: %+v", entries[1])
 	}
 
 	if err := DeleteRegistryManifest(ctx, srv.URL, "kueue", "sha256:deadbeef"); err != nil {

@@ -22,6 +22,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -43,7 +44,70 @@ const ociManifestAcceptHeader = "application/vnd.oci.image.index.v1+json, " +
 	"application/vnd.docker.distribution.manifest.list.v2+json, " +
 	"application/vnd.docker.distribution.manifest.v2+json"
 
-var invalidTagCharsRe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
+var (
+	invalidTagCharsRe = regexp.MustCompile(`[^A-Za-z0-9_.-]+`)
+	linkHeaderEntryRe = regexp.MustCompile(`<([^>]+)>([^,]*)`)
+)
+
+const maxRegistryCatalogPages = 100
+
+type registryHTTPError struct {
+	method     string
+	url        string
+	statusCode int
+}
+
+func (e *registryHTTPError) Error() string {
+	return fmt.Sprintf("%s %s returned HTTP %d", e.method, e.url, e.statusCode)
+}
+
+func escapeRegistryRepoPath(repo string) string {
+	trimmed := strings.Trim(repo, "/")
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+func parseRegistryNextLink(base *url.URL, headers []string) (string, error) {
+	for _, h := range headers {
+		for _, m := range linkHeaderEntryRe.FindAllStringSubmatch(h, -1) {
+			rawRef := strings.TrimSpace(m[1])
+			params := strings.Split(m[2], ";")
+			isNext := false
+			for _, p := range params {
+				kv := strings.SplitN(strings.TrimSpace(p), "=", 2)
+				if len(kv) != 2 || !strings.EqualFold(strings.TrimSpace(kv[0]), "rel") {
+					continue
+				}
+				val := strings.Trim(strings.TrimSpace(kv[1]), `"`)
+				for _, tok := range strings.Fields(val) {
+					if strings.EqualFold(tok, "next") {
+						isNext = true
+						break
+					}
+				}
+			}
+			if !isNext || rawRef == "" {
+				continue
+			}
+			ref, err := url.Parse(rawRef)
+			if err != nil {
+				return "", fmt.Errorf("parse registry Link header %q: %w", rawRef, err)
+			}
+			resolved := base.ResolveReference(ref)
+			if resolved.Scheme != base.Scheme || resolved.Host != base.Host {
+				return "", fmt.Errorf("registry Link header %q points outside %s://%s", rawRef, base.Scheme, base.Host)
+			}
+			return resolved.String(), nil
+		}
+	}
+	return "", nil
+}
 
 // RegistryImageEntry describes an image tag stored in a per-chamber OCI Distribution v2 registry.
 type RegistryImageEntry struct {
@@ -85,7 +149,7 @@ func FetchRegistryManifestDigest(ctx context.Context, baseURL, repo, tag string)
 func fetchRegistryManifestDigestWithClient(ctx context.Context, client *http.Client, baseURL, repo, tag string) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	u := fmt.Sprintf("%s/v2/%s/manifests/%s", strings.TrimRight(baseURL, "/"), strings.Trim(repo, "/"), tag)
+	u := fmt.Sprintf("%s/v2/%s/manifests/%s", strings.TrimRight(baseURL, "/"), escapeRegistryRepoPath(repo), url.PathEscape(tag))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodHead, u, nil)
 	if err != nil {
 		return "", err
@@ -98,7 +162,7 @@ func fetchRegistryManifestDigestWithClient(ctx context.Context, client *http.Cli
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("HEAD %s returned HTTP %d", u, resp.StatusCode)
+		return "", &registryHTTPError{method: http.MethodHead, url: u, statusCode: resp.StatusCode}
 	}
 	return strings.TrimSpace(resp.Header.Get("Docker-Content-Digest")), nil
 }
@@ -110,37 +174,69 @@ func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]Reg
 
 func listRegistryImagesWithClient(ctx context.Context, client *http.Client, baseURL, displayHost string) ([]RegistryImageEntry, error) {
 	cleanBase := strings.TrimRight(baseURL, "/")
-	catCtx, catCancel := context.WithTimeout(ctx, 10*time.Second)
-	req, err := http.NewRequestWithContext(catCtx, http.MethodGet, cleanBase+"/v2/_catalog", nil)
+	baseParsed, err := url.Parse(cleanBase)
 	if err != nil {
-		catCancel()
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		catCancel()
-		return nil, err
-	}
-	body, rErr := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	catCancel()
-	if rErr != nil {
-		return nil, rErr
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("GET /v2/_catalog returned HTTP %d", resp.StatusCode)
-	}
-	var catalog struct {
-		Repositories []string `json:"repositories"`
-	}
-	if err := json.Unmarshal(body, &catalog); err != nil {
-		return nil, fmt.Errorf("decode /v2/_catalog: %w", err)
+		return nil, fmt.Errorf("parse registry base URL %q: %w", baseURL, err)
 	}
 
+	var repos []string
+	nextURL := cleanBase + "/v2/_catalog"
+	seenURLs := make(map[string]bool)
+	for page := 0; nextURL != ""; page++ {
+		if page >= maxRegistryCatalogPages {
+			return nil, fmt.Errorf("GET /v2/_catalog exceeded %d pages", maxRegistryCatalogPages)
+		}
+		if seenURLs[nextURL] {
+			break
+		}
+		seenURLs[nextURL] = true
+
+		catCtx, catCancel := context.WithTimeout(ctx, 10*time.Second)
+		req, err := http.NewRequestWithContext(catCtx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			catCancel()
+			return nil, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			catCancel()
+			return nil, err
+		}
+		body, rErr := io.ReadAll(resp.Body)
+		linkHeaders := resp.Header.Values("Link")
+		statusCode := resp.StatusCode
+		_ = resp.Body.Close()
+		catCancel()
+		if rErr != nil {
+			return nil, rErr
+		}
+		if statusCode < 200 || statusCode >= 300 {
+			return nil, fmt.Errorf("GET /v2/_catalog returned HTTP %d", statusCode)
+		}
+		var catalog struct {
+			Repositories []string `json:"repositories"`
+		}
+		if err := json.Unmarshal(body, &catalog); err != nil {
+			return nil, fmt.Errorf("decode /v2/_catalog: %w", err)
+		}
+		for _, r := range catalog.Repositories {
+			if trimmed := strings.Trim(r, "/"); trimmed != "" {
+				repos = append(repos, trimmed)
+			}
+		}
+		nextURL, err = parseRegistryNextLink(baseParsed, linkHeaders)
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.Sort(repos)
+	repos = slices.Compact(repos)
+
 	var entries []RegistryImageEntry
-	for _, repo := range catalog.Repositories {
+	for _, repo := range repos {
+		escRepo := escapeRegistryRepoPath(repo)
 		tCtx, tCancel := context.WithTimeout(ctx, 10*time.Second)
-		tReq, err := http.NewRequestWithContext(tCtx, http.MethodGet, fmt.Sprintf("%s/v2/%s/tags/list", cleanBase, repo), nil)
+		tReq, err := http.NewRequestWithContext(tCtx, http.MethodGet, fmt.Sprintf("%s/v2/%s/tags/list", cleanBase, escRepo), nil)
 		if err != nil {
 			tCancel()
 			return nil, fmt.Errorf("build /v2/%s/tags/list request: %w", repo, err)
@@ -172,7 +268,15 @@ func listRegistryImagesWithClient(ctx context.Context, client *http.Client, base
 		tags := td.Tags
 		slices.Sort(tags)
 		for _, t := range tags {
-			digest, _ := fetchRegistryManifestDigestWithClient(ctx, client, cleanBase, repo, t)
+			digest, dErr := fetchRegistryManifestDigestWithClient(ctx, client, cleanBase, repo, t)
+			if dErr != nil {
+				var httpErr *registryHTTPError
+				if errors.As(dErr, &httpErr) && httpErr.statusCode == http.StatusNotFound {
+					// Tag deleted/GC'd between /v2/<repo>/tags/list and HEAD manifest.
+					continue
+				}
+				return nil, fmt.Errorf("HEAD /v2/%s/manifests/%s: %w", repo, t, dErr)
+			}
 			ref := fmt.Sprintf("%s/%s:%s", displayHost, repo, t)
 			if displayHost == "" {
 				ref = fmt.Sprintf("%s:%s", repo, t)
@@ -199,7 +303,7 @@ func deleteRegistryManifestWithClient(ctx context.Context, client *http.Client, 
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	u := fmt.Sprintf("%s/v2/%s/manifests/%s", strings.TrimRight(baseURL, "/"), strings.Trim(repo, "/"), strings.TrimSpace(digest))
+	u := fmt.Sprintf("%s/v2/%s/manifests/%s", strings.TrimRight(baseURL, "/"), escapeRegistryRepoPath(repo), url.PathEscape(strings.TrimSpace(digest)))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, u, nil)
 	if err != nil {
 		return err
@@ -303,26 +407,31 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 
 // AdoptExistingRegistryNodePort inspects only this chamber's own kwok-registry Service
 // (never listing unrelated namespaces' Services or printing collision warnings) and updates
-// the manager's effective registry port if a NodePort is already assigned.
+// the manager's effective registry port if a NodePort is already assigned and no explicit
+// registry port was configured. In all cases it marks the registry port resolved so later
+// calls such as EnsureRegistryConnection do not fall back to a cluster-wide Service list.
 func (m *ChamberManager) AdoptExistingRegistryNodePort(ctx context.Context) int {
 	curPort := m.EffectiveRegistryPort()
-	host, err := m.EnsureHostClient()
-	if err != nil || host == nil || host.Clientset() == nil {
+	if m.explicitRegistryPort != nil {
+		m.setRegistryPort(curPort, true)
 		return curPort
 	}
-	svcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	svc, err := host.Clientset().CoreV1().Services(m.ChamberNamespace).Get(svcCtx, "kwok-registry", metav1.GetOptions{})
-	cancel()
-	if err != nil || svc == nil {
-		return curPort
-	}
-	for _, p := range svc.Spec.Ports {
-		if p.NodePort > 0 {
-			m.setRegistryPort(int(p.NodePort), true)
-			return int(p.NodePort)
+	chosen := curPort
+	if host, err := m.EnsureHostClient(); err == nil && host != nil && host.Clientset() != nil {
+		svcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		svc, getErr := host.Clientset().CoreV1().Services(m.ChamberNamespace).Get(svcCtx, "kwok-registry", metav1.GetOptions{})
+		cancel()
+		if getErr == nil && svc != nil {
+			for _, p := range svc.Spec.Ports {
+				if p.NodePort > 0 {
+					chosen = int(p.NodePort)
+					break
+				}
+			}
 		}
 	}
-	return curPort
+	m.setRegistryPort(chosen, true)
+	return chosen
 }
 
 // ResolveClusterRegistryPort inspects all host Services to reuse an existing kwok-registry NodePort
@@ -445,6 +554,8 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 	if m.closeGen.Load() != startGen {
 		return "", fmt.Errorf("chamber manager closed while establishing registry connection")
 	}
+	ctx, cancel := m.withCloseContext(ctx, startGen)
+	defer cancel()
 
 	regPort := m.EffectiveRegistryPort()
 	client := m.noProxyClient(0)
@@ -458,7 +569,7 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 		m.registryPFPort = 0
 	}
 
-	pf, err := m.connectPortForwardLocked(ctx, portForwardConnectSpec{
+	pf, err := m.connectPortForwardLocked(ctx, startGen, portForwardConnectSpec{
 		svcName:     "kwok-registry",
 		localPort:   regPort,
 		remotePort:  5000,

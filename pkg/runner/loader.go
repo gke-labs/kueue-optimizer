@@ -218,7 +218,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		pi.ScheduledInfraEvents = slices.Clone(baseInfraEvents)
 		pi.LQsByKey = maps.Clone(baseLQsByKey)
 
-		schedWFsIn := slices.Clone(baseScheduledWorkflows)
+		schedWFsIn := cloneScheduledWorkflows(baseScheduledWorkflows)
 		schedDelsIn := cloneScheduledDeletions(baseScheduledDeletions)
 		buildOpts := initialBuildOptions{
 			T0Epoch:                       t0Epoch,
@@ -286,7 +286,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		}
 		var schedDelsOut []ScheduledWorkflowDeletion
 		for _, d := range schedDelsIn {
-			if d.InitialWorkloadName != "" || liveDelTargets[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}] {
+			if isInitialWorkloadDeletion(d) || liveDelTargets[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}] {
 				schedDelsOut = append(schedDelsOut, d)
 			}
 		}
@@ -352,7 +352,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 			if len(res.schedDels) > 0 {
 				schedWFDelKeysR := collectScheduledWorkflowDeletionKeys(res.schedWFs)
 				for _, d := range res.schedDels {
-					if d.InitialWorkloadName == "" && schedWFDelKeysR[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}] {
+					if !isInitialWorkloadDeletion(d) && schedWFDelKeysR[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}] {
 						recalcOffsets = append(recalcOffsets, max(0.0, d.RawOffsetFromT0Sec))
 						break
 					}

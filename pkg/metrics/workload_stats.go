@@ -268,20 +268,6 @@ func ComputeExactWorkloadWaitTimes(
 	}
 }
 
-// ComputeExactWorkloadWaitTimesFromSnapshot decodes a raw cluster snapshot map and computes
-// exact workload admission wait time distributions.
-func ComputeExactWorkloadWaitTimesFromSnapshot(snapshot map[string]any, startEpoch, endEpoch float64) *ExactWorkloadWaitSummary {
-	if snapshot == nil {
-		return nil
-	}
-	return ComputeExactWorkloadWaitTimes(
-		k8sclient.DecodeTypedClusterSnapshot(snapshot),
-		startEpoch,
-		endEpoch,
-		extractLegacyPriorityClassNames(snapshot),
-	)
-}
-
 // FormatExactWaitTimeRows formats an ExactWorkloadWaitSummary into Section 5.2b table rows.
 func FormatExactWaitTimeRows(summary *ExactWorkloadWaitSummary) [][]string {
 	if summary == nil || len(summary.ByPriority) == 0 {
@@ -320,7 +306,15 @@ func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, 
 	summary := &StarvationSummary{}
 	for _, wl := range iterDeduplicatedTypedWorkloads(snap.Workloads) {
 		if cAdm := getTypedCondition(wl.Status.Conditions, "Admitted"); cAdm != nil && cAdm.Status == metav1.ConditionTrue {
-			if tAdm, okAdm := timeToEpoch(cAdm.LastTransitionTime.Time); !okAdm || tAdm <= endEpoch+1e-6 {
+			tAdm, okAdm := timeToEpoch(cAdm.LastTransitionTime.Time)
+			if !okAdm || tAdm <= endEpoch+1e-6 {
+				continue
+			}
+			// Re-admission after endEpoch flips Evicted=False and overwrites both Admitted and
+			// Evicted LastTransitionTime, so we cannot tell from the final snapshot whether the
+			// eviction happened before or after endEpoch and must not charge endEpoch-tCreated
+			// (which includes prior execution time). Matches ComputeExactWorkloadWaitTimes.
+			if workloadWasPreemptedOrRequeued(wl) {
 				continue
 			}
 		}
@@ -331,6 +325,13 @@ func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, 
 		}
 		if wl.Spec.Active != nil && !*wl.Spec.Active {
 			continue
+		}
+		cEv := getTypedCondition(wl.Status.Conditions, "Evicted")
+		if cEv != nil && cEv.Status == metav1.ConditionTrue {
+			if tEv, okEv := timeToEpoch(cEv.LastTransitionTime.Time); okEv && tEv > endEpoch+1e-6 {
+				// Evicted after endEpoch: the workload was still running at endEpoch.
+				continue
+			}
 		}
 		tCreated, hasCreated := timeToEpoch(wl.CreationTimestamp.Time)
 		if hasCreated && tCreated > endEpoch+1e-6 {
@@ -343,8 +344,8 @@ func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, 
 			waitStart = tCreated
 			hasWaitStart = true
 		}
-		if cEv := getTypedCondition(wl.Status.Conditions, "Evicted"); cEv != nil && cEv.Status == metav1.ConditionTrue {
-			if tEv, okEv := timeToEpoch(cEv.LastTransitionTime.Time); okEv && tEv <= endEpoch && (!hasWaitStart || tEv > waitStart) {
+		if cEv != nil && cEv.Status == metav1.ConditionTrue {
+			if tEv, okEv := timeToEpoch(cEv.LastTransitionTime.Time); okEv && tEv <= endEpoch+1e-6 && (!hasWaitStart || tEv > waitStart) {
 				waitStart = tEv
 				hasWaitStart = true
 			}
@@ -357,13 +358,4 @@ func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, 
 		}
 	}
 	return summary
-}
-
-// ComputeStarvationSummaryFromSnapshot decodes a raw cluster snapshot map and computes
-// end-of-window workload starvation metrics.
-func ComputeStarvationSummaryFromSnapshot(snapshot map[string]any, startEpoch, endEpoch float64) *StarvationSummary {
-	if snapshot == nil {
-		return nil
-	}
-	return ComputeStarvationSummary(k8sclient.DecodeTypedClusterSnapshot(snapshot), startEpoch, endEpoch)
 }

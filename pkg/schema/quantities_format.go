@@ -253,6 +253,9 @@ func FormatPodExecutionSeconds(seconds, minSeconds float64) string {
 	if formatted == "" || formatted == "-" {
 		return "0.1"
 	}
+	if formatted == "0" {
+		return "0.001"
+	}
 	return formatted
 }
 
@@ -423,21 +426,6 @@ func FormatResourceQuantity(val float64, resourceName string, showTiBParen bool)
 		return formatRoundedCommaInt(val)
 	}
 	return FormatCommaFloat(val, 2)
-}
-
-// FormatCompactSI formats val using compact B/M/k suffixes.
-func FormatCompactSI(val float64) string {
-	absV := math.Abs(val)
-	if absV >= 1e9 {
-		return fmt.Sprintf("%.2fB", val/1e9)
-	}
-	if absV >= 1e6 {
-		return fmt.Sprintf("%.2fM", val/1e6)
-	}
-	if absV >= 1e4 {
-		return fmt.Sprintf("%.2fk", val/1e3)
-	}
-	return fmt.Sprintf("%.1f", val)
 }
 
 // FormatNum formats numeric metric values with optional unit suffix or binary byte scaling.

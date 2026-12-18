@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -369,11 +370,14 @@ func WriteReportJSON(path string, report *MultiKueueReport) error {
 			return fmt.Errorf("create output directory %q: %w", dir, err)
 		}
 	}
-	raw, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
 		return fmt.Errorf("marshal MultiKueue report JSON: %w", err)
 	}
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
 		return fmt.Errorf("write MultiKueue report JSON %q: %w", path, err)
 	}
 	return nil

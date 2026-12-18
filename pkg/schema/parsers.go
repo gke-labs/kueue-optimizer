@@ -97,23 +97,6 @@ func EnvBool(name string, def bool) bool {
 	}
 }
 
-// SplitCSVArg splits a comma-separated string into trimmed non-empty tokens, returning nil if empty.
-func SplitCSVArg(val string) []string {
-	if val == "" {
-		return nil
-	}
-	var parts []string
-	for _, p := range strings.Split(val, ",") {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			parts = append(parts, trimmed)
-		}
-	}
-	if len(parts) == 0 {
-		return nil
-	}
-	return parts
-}
-
 // ResolveFairSharingSetting resolves effective Fair Sharing (CLI > FAIR_SHARING env > scenarioDefault > true).
 func ResolveFairSharingSetting(cliFairSharing *bool, skipChamberDeploy bool, scenarioDefault *bool) (bool, error) {
 	envFS, hasKey := os.LookupEnv("FAIR_SHARING")

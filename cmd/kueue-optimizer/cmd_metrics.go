@@ -70,7 +70,7 @@ func runMetricsCmd(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	if err := validateMetricsEpochAndStep(opts.StartEpoch, opts.EndEpoch, opts.Step); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return 2
 	}
 	if err := metrics.RunSingleChamberReport(ctx, opts, stdout); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
@@ -215,7 +215,8 @@ func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr 
 		jobSetCount:       &reportOpts.JobSetCount,
 		totalPods:         &reportOpts.TotalPods,
 	})
-	fs.StringVar(&reportOpts.JSONOutPath, "json-out", "", "Optional output path to write full structured MultiKueue report JSON")
+	fs.StringVar(&reportOpts.JSONOutPath, "json-out", "", "Optional output path to write full structured MultiKueue report JSON (alias: --metrics-json-out)")
+	fs.addAlias("metrics-json-out", "json-out")
 
 	if done, code := parseFlagsStrict(fs, args, stdout, stderr, multiKueueMetricsUsageHeader, 0,
 		"start-epoch", "end-epoch"); done {
@@ -223,7 +224,7 @@ func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr 
 	}
 	if fs.Changed("worker-namespaces") && strings.TrimSpace(in.workerNSRaw) == "" {
 		fmt.Fprintln(stderr, "ERROR: --worker-namespaces cannot be empty; omit the flag to use default worker namespaces.")
-		return 1
+		return 2
 	}
 
 	in.workloadNS = reportOpts.WorkloadNamespace
@@ -231,17 +232,17 @@ func runMultiKueueMetricsCmd(ctx context.Context, args []string, stdout, stderr 
 	mgrNS, workerTargets, err := resolveMultiKueueTargets(in)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return 2
 	}
 
 	if err := validateMetricsEpochAndStep(collectOpts.StartEpoch, collectOpts.EndEpoch, collectOpts.Step); err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return 2
 	}
 	qEnd, err := metrics.ResolveMultiKueueQueryEndEpoch(collectOpts.EndEpoch, queryEndEpoch)
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return 2
 	}
 
 	collectOpts.WorkerTargets = workerTargets

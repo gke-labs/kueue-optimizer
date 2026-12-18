@@ -25,6 +25,12 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
+var markdownTableCellReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "|", `\|`)
+
+func escapeMarkdownTableCell(s string) string {
+	return markdownTableCellReplacer.Replace(s)
+}
+
 func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals, testrunnerLabel string) []string {
 	if testrunnerLabel == "" {
 		testrunnerLabel = DefaultTestrunnerLabel
@@ -115,7 +121,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 				mapStringOr(wm, "name", "?"),
 				mapStringOr(wObj, "value", "0"),
 				mapStringOr(wObj, "apiVersion", ""),
-				wDesc,
+				escapeMarkdownTableCell(wDesc),
 			))
 		}
 		md = append(md, "")
@@ -155,7 +161,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 				mapStringOr(pm, "name", "?"),
 				mapStringOr(pcObj, "value", "0"),
 				mapStringOr(pcObj, "apiVersion", ""),
-				pDesc,
+				escapeMarkdownTableCell(pDesc),
 			))
 		}
 		md = append(md, "")
@@ -233,7 +239,7 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			var memberCQs []string
 			for _, cqN := range cqNamesSorted {
 				cqSpec := schema.AsMap(a.CQsByName[cqN]["spec"])
-				if firstNonEmpty(cqSpec["cohortName"], cqSpec["cohort"]) == chName {
+				if strings.TrimSpace(firstNonEmpty(cqSpec["cohortName"], cqSpec["cohort"])) == chName {
 					memberCQs = append(memberCQs, cqN)
 				}
 			}

@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestSyncKWOKNodesPreservesPodCIDRStampsNotReadyAndCleansStale(t *testing.T) {
@@ -266,6 +268,72 @@ func TestEnsureKueueWebhookNamespaceExclusions(t *testing.T) {
 	objExprs := wh["objectSelector"].(map[string]any)["matchExpressions"].([]any)
 	if len(objExprs) != 1 || objExprs[0].(map[string]any)["key"] != "kueue-optimizer.gke.io/initial-pod" {
 		t.Fatalf("expected mpod.kb.io initial-pod objectSelector, got %+v", objExprs)
+	}
+
+	// Webhooks with nil NamespaceSelector (including mpod.kb.io) get initialized with
+	// kubernetes.io/metadata.name NotIn and kueue.x-k8s.io/exclude NotIn plus objectSelector.
+	var nilPatched map[string]map[string]any
+	srvNil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "kueue-mutating-webhook-configuration"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "MutatingWebhookConfiguration",
+				"metadata":   map[string]any{"name": "kueue-mutating-webhook-configuration"},
+				"webhooks":   []any{map[string]any{"name": "mpod.kb.io"}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "kueue-validating-webhook-configuration"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "admissionregistration.k8s.io/v1",
+				"kind":       "ValidatingWebhookConfiguration",
+				"metadata":   map[string]any{"name": "kueue-validating-webhook-configuration"},
+				"webhooks":   []any{map[string]any{"name": "vpod.kb.io"}},
+			})
+		case r.Method == http.MethodPatch:
+			body, _ := io.ReadAll(r.Body)
+			var doc map[string]any
+			_ = json.Unmarshal(body, &doc)
+			if nilPatched == nil {
+				nilPatched = make(map[string]map[string]any)
+			}
+			nilPatched[r.URL.Path] = doc
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		}
+	}))
+	defer srvNil.Close()
+
+	cNil := newTestChamberClient(t, srvNil.URL, nil)
+	if err := cNil.EnsureKueueWebhookNamespaceExclusions(context.Background(), []string{"infra-pods", "infra-pods"}); err != nil {
+		t.Fatalf("EnsureKueueWebhookNamespaceExclusions(nil selector): %v", err)
+	}
+	mDoc := nilPatched["/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/kueue-mutating-webhook-configuration"]
+	if mDoc == nil {
+		t.Fatal("expected patch for nil-selector mutating webhook")
+	}
+	mWH := mDoc["webhooks"].([]any)[0].(map[string]any)
+	mExprs := mWH["namespaceSelector"].(map[string]any)["matchExpressions"].([]any)
+	if len(mExprs) != 2 {
+		t.Fatalf("expected 2 matchExpressions for nil-selector mpod.kb.io, got %+v", mExprs)
+	}
+	if vals := mExprs[0].(map[string]any)["values"].([]any); len(vals) != 1 || vals[0] != "infra-pods" {
+		t.Fatalf("expected deduplicated infra-pods NotIn expression, got %+v", mExprs[0])
+	}
+	if mWH["objectSelector"] == nil {
+		t.Fatalf("expected mpod.kb.io objectSelector to be populated even when namespaceSelector was nil")
+	}
+	if nilPatched["/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/kueue-validating-webhook-configuration"] == nil {
+		t.Fatal("expected patch for nil-selector validating webhook")
+	}
+	emptySel := &metav1.LabelSelector{}
+	ensureTypedNamespaceSelectorExclusions(emptySel, nil)
+	if len(emptySel.MatchExpressions) != 1 || emptySel.MatchExpressions[0].Key != kueueExcludeLabelKey {
+		t.Fatalf("expected no empty NotIn metadata.name expression when excludedNamespaces is empty, got %+v", emptySel.MatchExpressions)
 	}
 }
 

@@ -373,6 +373,8 @@ func bootstrapMultiKueueInitialWorkloads(
 	onWorkerHeldPods func(string, [][2]string),
 	out, errOut io.Writer,
 ) (*pairedT0BootstrapResult, error) {
+	out = schema.NewSyncWriter(out)
+	errOut = schema.NewSyncWriter(errOut)
 	res := &pairedT0BootstrapResult{
 		FiniteMgrKeys:                 make(map[[2]string]bool),
 		HeldPodsByWorker:              make(map[string][][2]string),
@@ -449,7 +451,7 @@ func bootstrapMultiKueueInitialWorkloads(
 		err      error
 	}
 	wOuts := make([]wOut, len(workerNames))
-	runParallel(ctx, len(workerNames), min(24, len(workerNames)), func(c context.Context, i int) {
+	wRunErr := runParallel(ctx, len(workerNames), min(24, len(workerNames)), func(c context.Context, i int) {
 		wName := workerNames[i]
 		var cb func([][2]string)
 		if onWorkerHeldPods != nil {
@@ -462,6 +464,9 @@ func bootstrapMultiKueueInitialWorkloads(
 		if wo.err != nil {
 			return res, wo.err
 		}
+	}
+	if wRunErr != nil {
+		return res, wRunErr
 	}
 
 	if err := admitMgrT0Links(ctx, mgr, mkBundle, items, refEpoch); err != nil {

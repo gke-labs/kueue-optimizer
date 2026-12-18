@@ -38,6 +38,14 @@ import (
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 )
 
+func (s *Scraper) scrapeKueueConfiguration(ctx context.Context, now time.Time) {
+	payload, rawNSLS, shouldReconcile := s.fetchKueueConfiguration(ctx)
+	if !shouldReconcile {
+		return
+	}
+	s.reconcileFetchedKueueConfiguration(payload, rawNSLS, now)
+}
+
 func TestScrapeAndSanitizeKueueConfiguration(t *testing.T) {
 	rawYAML := `apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
@@ -1172,4 +1180,330 @@ func TestPass6GracefulEvictionRevocationNoPhantomAttempt(t *testing.T) {
 	if len(part2) != 2 || part2[1].Payload.ExecutionDurationSeconds == nil || *part2[1].Payload.ExecutionDurationSeconds != 25.0 {
 		t.Fatalf("wl-graceful-part2 PartialExecutions = %+v, want 2 partials with #2 duration 25.0", part2)
 	}
+}
+
+func TestPass7EvictionReasonChangeAndWatchGapInterrupt(t *testing.T) {
+	t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+
+	t.Run("queued Evicted=True Reason change with same LTT does not emit phantom 0s PartialExecution", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		wl := testWorkload("team-a", "wl-reason-change",
+			withWlUID("uid-reason-change"),
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-reason-change", true),
+			withWlQueue("lq-main"),
+			withWlAdmitted("cq-main", t0),
+		)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
+
+		past10 := int32(10)
+		ev1 := wl.DeepCopy()
+		ev1.Status.Admission = nil
+		ev1.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		ev1.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "NoReservation", t0.Add(10*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPodsReadyTimeout, t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev1, t0.Add(10*time.Second))
+
+		// Kueue updates Evicted Reason while queued without changing Status=True or LTT.
+		ev2 := ev1.DeepCopy()
+		ev2.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "NoReservation", t0.Add(10*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, "DeactivatedDueToRequeuingLimitExceeded", t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev2, t0.Add(12*time.Second))
+
+		// Subsequent OwnerNotFound while still queued must also emit no second PartialExecution.
+		fin := ev2.DeepCopy()
+		fin.Status.Conditions = append(fin.Status.Conditions,
+			wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonOwnerNotFound, t0.Add(15*time.Second)))
+		s.handleWorkloadWatchEventAt(watch.Modified, fin, t0.Add(15*time.Second))
+
+		var partials []ExecutionTimeEvent
+		for _, ev := range readExecEvents(t, s) {
+			if ev.EventType == ExecutionEventPartial {
+				partials = append(partials, ev)
+			}
+		}
+		if len(partials) != 1 {
+			t.Fatalf("expected strictly 1 PartialExecution, got %d:\n%s", len(partials), dumpEvents(t, partials))
+		}
+		if partials[0].Payload.InterruptionCount != 1 || partials[0].Payload.ExecutionDurationSeconds == nil || *partials[0].Payload.ExecutionDurationSeconds != 10 {
+			t.Fatalf("unexpected PartialExecution[0]:\n%s", dumpEvents(t, partials[0]))
+		}
+	})
+
+	t.Run("graceful eviction revocation with Evicted Reason change does not emit phantom PartialExecution", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		wl := testWorkload("team-a", "wl-graceful-reason",
+			withWlUID("uid-graceful-reason"),
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-graceful-reason", true),
+			withWlQueue("lq-main"),
+			withWlAdmitted("cq-main", t0),
+		)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
+
+		ev1 := wl.DeepCopy()
+		ev1.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPodsReadyTimeout, t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev1, t0.Add(10*time.Second))
+
+		past12 := int32(12)
+		rev := wl.DeepCopy()
+		rev.Status.Admission = nil
+		rev.Status.AccumulatedPastExecutionTimeSeconds = &past12
+		rev.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "Evicted", t0.Add(12*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, "DeactivatedDueToRequeuingLimitExceeded", t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, rev, t0.Add(12*time.Second))
+
+		var partials []ExecutionTimeEvent
+		for _, ev := range readExecEvents(t, s) {
+			if ev.EventType == ExecutionEventPartial {
+				partials = append(partials, ev)
+			}
+		}
+		if len(partials) != 1 || partials[0].Payload.InterruptionCount != 1 {
+			t.Fatalf("expected strictly 1 PartialExecution, got %d:\n%s", len(partials), dumpEvents(t, partials))
+		}
+	})
+
+	t.Run("later Evicted LTT without re-admission or new accumulated time does not emit phantom PartialExecution", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		wl := testWorkload("team-a", "wl-stale-accum",
+			withWlUID("uid-stale-accum"),
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-stale-accum", true),
+			withWlQueue("lq-main"),
+			withWlAdmitted("cq-main", t0),
+		)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
+
+		past10 := int32(10)
+		ev1 := wl.DeepCopy()
+		ev1.Status.Admission = nil
+		ev1.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		ev1.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "NoReservation", t0.Add(10*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPodsReadyTimeout, t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev1, t0.Add(10*time.Second))
+
+		ev2 := ev1.DeepCopy()
+		ev2.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "NoReservation", t0.Add(10*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, "DeactivatedDueToRequeuingLimitExceeded", t0.Add(14*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev2, t0.Add(14*time.Second))
+
+		var partials []ExecutionTimeEvent
+		for _, ev := range readExecEvents(t, s) {
+			if ev.EventType == ExecutionEventPartial {
+				partials = append(partials, ev)
+			}
+		}
+		if len(partials) != 1 || partials[0].Payload.InterruptionCount != 1 {
+			t.Fatalf("expected strictly 1 PartialExecution, got %d:\n%s", len(partials), dumpEvents(t, partials))
+		}
+	})
+
+	t.Run("watch-gap graceful eviction resets sawNotAdmittedSinceInterrupt to prevent phantom PartialExecution #3", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		wl := testWorkload("team-a", "wl-gap-graceful-2",
+			withWlUID("uid-gap-graceful-2"),
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-gap-graceful-2", true),
+			withWlQueue("lq-main"),
+			withWlAdmitted("cq-main", t0),
+		)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
+
+		// Attempt #1 evicted + revoked at t+10s -> sawNotAdmittedSinceInterrupt=true.
+		past10 := int32(10)
+		ev1 := wl.DeepCopy()
+		ev1.Status.Admission = nil
+		ev1.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		ev1.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "Evicted", t0.Add(10*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPreemption, t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev1, t0.Add(10*time.Second))
+
+		// Watch gap skips attempt #2 Admitted=True at t+50s; delivers graceful eviction at t+60s while Admitted=True.
+		ev2 := wl.DeepCopy()
+		ev2.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		ev2.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(50*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPreemption, t0.Add(60*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev2, t0.Add(60*time.Second))
+
+		// Watch gap misses attempt #2 revocation at t+62s; Evicted clears and OwnerNotFound fires at t+70s.
+		past22 := int32(22)
+		fin := wl.DeepCopy()
+		fin.Status.Admission = nil
+		fin.Status.AccumulatedPastExecutionTimeSeconds = &past22
+		fin.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "Evicted", t0.Add(62*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionFalse, "QuotaReserved", t0.Add(70*time.Second)),
+			wlCond(kueuev1beta2.WorkloadFinished, metav1.ConditionTrue, kueuev1beta2.WorkloadFinishedReasonOwnerNotFound, t0.Add(70*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, fin, t0.Add(70*time.Second))
+
+		var partials []ExecutionTimeEvent
+		for _, ev := range readExecEvents(t, s) {
+			if ev.EventType == ExecutionEventPartial {
+				partials = append(partials, ev)
+			}
+		}
+		if len(partials) != 2 {
+			t.Fatalf("expected strictly 2 PartialExecution events (no phantom #3), got %d:\n%s", len(partials), dumpEvents(t, partials))
+		}
+		for i, p := range partials {
+			if p.Payload.ExecutionDurationSeconds == nil || *p.Payload.ExecutionDurationSeconds != 10 {
+				t.Errorf("partials[%d] duration = %v, want 10", i, p.Payload.ExecutionDurationSeconds)
+			}
+		}
+	})
+
+	t.Run("watch-gap same-second graceful eviction resets sawNotAdmittedSinceInterrupt to prevent duplicate Admitted", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		wl := testWorkload("team-a", "wl-gap-dup-admit",
+			withWlUID("uid-gap-dup-admit"),
+			withWlCreated(t0),
+			withWlOwner("batch/v1", "Job", "job-gap-dup-admit", true),
+			withWlQueue("lq-main"),
+			withWlAdmitted("cq-main", t0),
+		)
+		s.handleWorkloadWatchEventAt(watch.Added, wl, t0)
+
+		past10 := int32(10)
+		ev1 := wl.DeepCopy()
+		ev1.Status.Admission = nil
+		ev1.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		ev1.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionFalse, "Evicted", t0.Add(10*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPreemption, t0.Add(10*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev1, t0.Add(10*time.Second))
+
+		// Attempt #2 admitted and evicted in the same second (t+50s) across a watch gap.
+		ev2 := wl.DeepCopy()
+		ev2.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		ev2.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(50*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionTrue, kueuev1beta2.WorkloadEvictedByPreemption, t0.Add(50*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, ev2, t0.Add(50*time.Second))
+
+		// Evicted clears while still admitted on attempt #2 with unchanged LTT=t+50s.
+		cleared := wl.DeepCopy()
+		cleared.Status.AccumulatedPastExecutionTimeSeconds = &past10
+		cleared.Status.Conditions = []metav1.Condition{
+			wlCond(kueuev1beta2.WorkloadAdmitted, metav1.ConditionTrue, "Admitted", t0.Add(50*time.Second)),
+			wlCond(kueuev1beta2.WorkloadEvicted, metav1.ConditionFalse, "Requeued", t0.Add(51*time.Second)),
+		}
+		s.handleWorkloadWatchEventAt(watch.Modified, cleared, t0.Add(51*time.Second))
+
+		var admits int
+		for _, ev := range readExecEvents(t, s) {
+			if ev.EventType == ExecutionEventAdmitted {
+				admits++
+			}
+		}
+		if admits != 1 {
+			t.Fatalf("expected 1 Admitted event (no duplicate after consumed interruption), got %d:\n%s", admits, dumpEvents(t, readExecEvents(t, s)))
+		}
+	})
+}
+
+func TestPass7NonStalePodRelistWithTerminatedReplacement(t *testing.T) {
+	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
+
+	t.Run("emits EventDeleted for replaced active Pod without using replacement end time", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		oldPod := testPod("ai-lab", "worker-0", withPodUID("uid-old"), withPodRV("10"), withPodRunning("node-old"))
+		s.handlePodWatchEventAt(watch.Added, oldPod, t0, false)
+		oldPodUpdated := oldPod.DeepCopy()
+		oldPodUpdated.ResourceVersion = "11"
+		s.handlePodWatchEventAt(watch.Modified, oldPodUpdated, t0.Add(5*time.Second), false)
+
+		// Replacement uid-new ran on node-new and terminated with FinishedAt=t0+14s during a watch gap.
+		replacementEnd := t0.Add(14 * time.Second)
+		newTerm := testPod("ai-lab", "worker-0", withPodUID("uid-new"), withPodRV("25"), withPodRunning("node-new"), withPodPhase(corev1.PodSucceeded))
+		newTerm.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: "main",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(replacementEnd)},
+				},
+			},
+		}
+
+		relistAt := t0.Add(20 * time.Second)
+		s.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), relistAt, relistAt, 25, []corev1.Pod{*newTerm})
+
+		s.mu.Lock()
+		_, stillTracked := s.podStates["ai-lab/worker-0"]
+		tomb, hasTomb := s.deletedPods["ai-lab/worker-0"]
+		_, hasUIDTomb := s.deletedPodUIDs["uid-old"]
+		s.mu.Unlock()
+		if stillTracked {
+			t.Fatalf("expected replaced active Pod uid-old to be evicted from podStates")
+		}
+		if !hasTomb || tomb.uid != "uid-old" || !hasUIDTomb {
+			t.Fatalf("expected tombstone for uid-old, got hasTomb=%v tomb=%+v hasUIDTomb=%v", hasTomb, tomb, hasUIDTomb)
+		}
+
+		evs := readInfraEvents(t, s)
+		if len(evs) != 2 || evs[0].EventType != EventNew || evs[1].EventType != EventDeleted {
+			t.Fatalf("expected [New, Deleted], got:\n%s", dumpEvents(t, evs))
+		}
+		if !evs[1].Timestamp.Equal(relistAt) {
+			t.Errorf("EventDeleted timestamp = %v, want %v (not replacement end %v)", evs[1].Timestamp, relistAt, replacementEnd)
+		}
+		delMap := evs[1].Payload.(map[string]any)
+		if gotPlacement, _ := delMap["placement"].(string); gotPlacement != "node-old" {
+			t.Errorf("EventDeleted placement = %q, want %q", gotPlacement, "node-old")
+		}
+		gotDelTime, err := time.Parse(time.RFC3339Nano, delMap["deletionTime"].(string))
+		if err != nil || !gotDelTime.Equal(relistAt) {
+			t.Errorf("EventDeleted deletionTime = %q (err=%v), want %v", delMap["deletionTime"], err, relistAt)
+		}
+	})
+
+	t.Run("clamps missing Pod EventDeleted timestamp to lastEventTime when eventNow lags", func(t *testing.T) {
+		s := newTestScraper(t, Config{}, nil, nil, nil)
+		oldPod := testPod("ai-lab", "worker-1", withPodUID("uid-old-1"), withPodRV("10"), withPodRunning("node-old"))
+		s.handlePodWatchEventAt(watch.Added, oldPod, t0, false)
+		lastEvAt := t0.Add(15 * time.Second)
+		oldPodUpdated := oldPod.DeepCopy()
+		oldPodUpdated.ResourceVersion = "12"
+		s.handlePodWatchEventAt(watch.Modified, oldPodUpdated, lastEvAt, false)
+
+		newTerm := testPod("ai-lab", "worker-1", withPodUID("uid-new-1"), withPodRV("30"), withPodRunning("node-new"), withPodPhase(corev1.PodSucceeded))
+		newTerm.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: "main",
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(t0.Add(99 * time.Second))},
+				},
+			},
+		}
+		// listRV=30 > st.lastRV=12 so snapshot is non-stale even if now=t0+10s lags behind lastEvAt=t0+15s.
+		s.scrapeScheduledAndRunningPodsWithSnapshot(context.Background(), t0.Add(10*time.Second), t0.Add(10*time.Second), 30, []corev1.Pod{*newTerm})
+
+		evs := readInfraEvents(t, s)
+		if len(evs) != 2 || evs[1].EventType != EventDeleted {
+			t.Fatalf("expected [New, Deleted], got:\n%s", dumpEvents(t, evs))
+		}
+		if !evs[1].Timestamp.Equal(lastEvAt) {
+			t.Errorf("EventDeleted timestamp = %v, want clamped lastEventTime %v", evs[1].Timestamp, lastEvAt)
+		}
+	})
 }

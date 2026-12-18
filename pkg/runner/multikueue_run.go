@@ -197,9 +197,23 @@ func planMultiKueueRun(opts TestrunnerOptions, errOut io.Writer) (*multiKueueRun
 	}, nil
 }
 
+func attachNodeTimelinesToEndSnapshots(endSnapshots map[string]map[string]any, nodeTimelines map[string][]map[string]any) {
+	for key, snap := range endSnapshots {
+		tlKey := key
+		if key == schema.ManagerSnapshotKey {
+			tlKey = ManagementClusterKey
+		}
+		if snap != nil && len(nodeTimelines[tlKey]) > 0 {
+			snap["nodeCapacityTimeline"] = nodeTimelines[tlKey]
+		}
+	}
+}
+
 // RunMultiKueueTestrunner executes the full MultiKueue runner lifecycle (cleanup, dry-run, or live run).
 // Returns (exitCode, usageError, runtimeError).
 func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, errOut io.Writer) (int, error, error) {
+	out = schema.NewSyncWriter(out)
+	errOut = schema.NewSyncWriter(errOut)
 	if opts.CleanupWorkloads {
 		return 2, errors.New("--cleanup-workloads is not supported for MultiKueue scenario directories; use --cleanup to tear down the management and worker chambers"), nil
 	}
@@ -307,7 +321,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 
 	var t0State *FederationT0State
 	var scrapers []*ScraperProcessHandle
-	replayStarted := false
+	replayCompletedCleanly := false
 	var replayResult ReplayResult
 	var nodeTimelines map[string][]map[string]any
 	var endSnapshots map[string]map[string]any
@@ -324,7 +338,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			}
 			if len(scrapers) > 0 {
 				settle := time.Duration(0)
-				if replayStarted && !replayResult.Interrupted() {
+				if replayCompletedCleanly {
 					settle = 1500 * time.Millisecond
 				}
 				stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -348,7 +362,6 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		if err := ReleaseT0PodCompletionHold(ctx, federation, t0State); err != nil {
 			return err
 		}
-		replayStarted = true
 		replayResult, nodeTimelines, err = RunMultiKueueScenarioReplay(ctx, federation, mkBundle, MultiKueueReplayOptions{
 			MaxRunSeconds:             plan.MaxRunSeconds,
 			StatusIntervalSec:         plan.StatusIntervalSec,
@@ -363,6 +376,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		if err != nil {
 			return err
 		}
+		replayCompletedCleanly = !replayResult.Interrupted()
 		outageReport = replayResult.OutageReport
 		if outageReport == nil {
 			outageReport = &MultiKueueOutageReport{}
@@ -373,11 +387,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 				sortedMapKeys(outageReport.OfflineWorkers), sortedMapKeys(outageReport.UnreachableWorkers),
 				15*time.Second,
 			)
-			for key, snap := range endSnapshots {
-				if snap != nil && len(nodeTimelines[key]) > 0 {
-					snap["nodeCapacityTimeline"] = nodeTimelines[key]
-				}
-			}
+			attachNodeTimelinesToEndSnapshots(endSnapshots, nodeTimelines)
 		}
 		return nil
 	}()

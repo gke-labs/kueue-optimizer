@@ -31,6 +31,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 	"k8s.io/client-go/rest"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestSaturationNaNInfAndReversedWindowGuards(t *testing.T) {
@@ -325,8 +326,12 @@ func TestSaturationJobSetDedupMultiPodSetRecoveryAndPSASupplement(t *testing.T) 
 		map[string]any{"labels": map[string]any{"jobset.sigs.k8s.io/jobset-name": "other-js"}},
 		nil,
 	)
-	deduped := IterDeduplicatedKueueWorkloads([]map[string]any{jsParent, jsChild, orphanChild})
-	if len(deduped) != 2 || schema.MetaName(deduped[0]) != "jobset-train" || schema.MetaName(deduped[1]) != "job-other-0" {
+	deduped := iterDeduplicatedTypedWorkloads([]kueuev1beta2.Workload{
+		*decodeTypedWorkload(jsParent),
+		*decodeTypedWorkload(jsChild),
+		*decodeTypedWorkload(orphanChild),
+	})
+	if len(deduped) != 2 || deduped[0].Name != "jobset-train" || deduped[1].Name != "job-other-0" {
 		t.Fatalf("JobSet parent dedup failed: got %d workloads", len(deduped))
 	}
 

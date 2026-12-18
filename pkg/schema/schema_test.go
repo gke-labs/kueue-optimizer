@@ -21,7 +21,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -98,12 +97,6 @@ func TestEnvAndValidationHelpers(t *testing.T) {
 	}
 	if !EnvBool("TEST_SCHEMA_BOOL_T", false) || EnvBool("TEST_SCHEMA_BOOL_F", true) || !EnvBool("TEST_SCHEMA_BLANK", true) {
 		t.Errorf("EnvBool returned unexpected values")
-	}
-	if got := SplitCSVArg(" a, , b ,c "); !slices.Equal(got, []string{"a", "b", "c"}) {
-		t.Errorf("SplitCSVArg = %v", got)
-	}
-	if got := SplitCSVArg(" , "); got != nil {
-		t.Errorf("SplitCSVArg blank = %v, want nil", got)
 	}
 
 	if got, err := ValidateDNSLabel("my-chamber-01", "namespace"); err != nil || got != "my-chamber-01" {

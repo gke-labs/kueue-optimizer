@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -39,6 +40,8 @@ type trackedInformer struct {
 	informer         cache.SharedIndexInformer
 	healthy          atomic.Bool
 	watchGen         atomic.Uint64
+	relistEpoch      atomic.Uint64
+	listedEpoch      atomic.Uint64
 	watchAttemptedCh chan struct{}
 	attemptOnce      sync.Once
 	activeWatch      *healthTrackingWatch
@@ -46,9 +49,13 @@ type trackedInformer struct {
 
 // classicListWatch wraps *cache.ListWatch and explicitly opts out of K8s 1.35+ WatchList
 // streaming via client-go's documented IsWatchListSemanticsUnSupported hook. Reflector
-// therefore always completes classic List -> store.Replace() synchronously before opening
-// Watch, so an established watch stream is immediately backed by a fresh store without
-// relying on fragile WatchList bookmark/ResultChan heuristics.
+// completes classic List -> store.Replace() synchronously before opening Watch on initial
+// sync and whenever Reflector.watch exits back to ListAndWatchWithContext (e.g. after a
+// non-retriable watch error or VeryShortWatchError), avoiding WatchList bookmark heuristics.
+// Note that on clean-EOF restarts after a normal watch stream (err == nil), Reflector.watch
+// loops directly on WatchWithContext using LastSyncResourceVersion without re-listing;
+// MarkUnhealthy therefore bumps relistEpoch so the next watch attempt returns a
+// non-retriable ResourceExpired error, forcing a full List -> store.Replace() first.
 type classicListWatch struct {
 	*cache.ListWatch
 }
@@ -157,6 +164,12 @@ func newTrackedInformer(
 		watchAttemptedCh: make(chan struct{}),
 	}
 	listWithCtx := func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+		epochBefore := ti.relistEpoch.Load()
+		if ti.listedEpoch.Load() < epochBefore {
+			// Force a fresh consistent list rather than resuming from an old resourceVersion
+			// after an unhealthy reset (e.g. port-forward restart or apiserver recycle).
+			opts.ResourceVersion = ""
+		}
 		obj, err := listFn(ctx, opts)
 		if err != nil {
 			if onWatchError != nil {
@@ -166,10 +179,21 @@ func newTrackedInformer(
 			}
 			return nil, err
 		}
+		for cur := ti.listedEpoch.Load(); cur < epochBefore && !ti.listedEpoch.CompareAndSwap(cur, epochBefore); {
+		}
 		return obj, nil
 	}
 	watchWithCtx := func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 		gen := ti.watchGen.Add(1)
+		if ti.listedEpoch.Load() < ti.relistEpoch.Load() {
+			if onWatchError != nil {
+				onWatchError(ti, gen)
+			} else if ti.watchGen.Load() == gen {
+				ti.healthy.Store(false)
+			}
+			ti.attemptOnce.Do(func() { close(ti.watchAttemptedCh) })
+			return nil, apierrors.NewResourceExpired("forced informer relist after unhealthy reset")
+		}
 		w, err := watchFn(ctx, opts)
 		if err != nil {
 			if onWatchError != nil {
@@ -284,6 +308,10 @@ func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interf
 		stopCh:   make(chan struct{}),
 		hasJobSt: watchJobSets,
 	}
+	// onWatchOpen only installs a watch when the cache is still running and watchGen matches.
+	// Combined with relistEpoch bumped ahead of watchGen in MarkUnhealthy, no watch opened
+	// after an unhealthy reset can mark the informer healthy without an intervening List ->
+	// store.Replace() completing first.
 	onWatchOpen := func(ti *trackedInformer, hw *healthTrackingWatch, gen uint64) {
 		w.mu.Lock()
 		if w.stopped || ti.watchGen.Load() != gen {
@@ -380,7 +408,19 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 
 	syncCtx, cancel := context.WithTimeout(ctx, syncTimeout)
 	defer cancel()
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-syncCtx.Done():
+		}
+	}()
 	if !cache.WaitForCacheSync(syncCtx.Done(), syncFuncs...) {
+		select {
+		case <-stopCh:
+			return fmt.Errorf("ClusterWatchCache stopped during startup")
+		default:
+		}
 		w.Stop()
 		return fmt.Errorf("timed out waiting for chamber SharedInformer caches to sync (%s)", syncTimeout)
 	}
@@ -390,6 +430,11 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 		select {
 		case <-ti.watchAttemptedCh:
 		case <-syncCtx.Done():
+			select {
+			case <-stopCh:
+				return fmt.Errorf("ClusterWatchCache stopped during startup")
+			default:
+			}
 			w.Stop()
 			return fmt.Errorf("timed out waiting for chamber %s watch stream to open (%s)", ti.name, syncTimeout)
 		case <-stopCh:
@@ -429,8 +474,9 @@ func (w *ClusterWatchCache) IsHealthy() bool {
 	return true
 }
 
-// MarkUnhealthy forces callers to bypass the cache and closes active watch streams so Reflector
-// immediately re-establishes fresh watches rather than waiting for the 5-10m server watch timeout.
+// MarkUnhealthy forces callers to bypass the cache, closes active watch streams, and bumps
+// each informer's relistEpoch so Reflector performs a full List -> store.Replace() before
+// re-establishing a healthy watch stream.
 func (w *ClusterWatchCache) MarkUnhealthy() {
 	if w == nil {
 		return
@@ -438,6 +484,10 @@ func (w *ClusterWatchCache) MarkUnhealthy() {
 	var toStop []*healthTrackingWatch
 	w.mu.Lock()
 	for _, ti := range w.tracked {
+		// Increment relistEpoch before watchGen so any concurrent watchWithCtx either
+		// observes the new relistEpoch (when its watchGen is newer) or fails the watchGen
+		// check in onWatchOpen (when its watchGen is older).
+		ti.relistEpoch.Add(1)
 		ti.watchGen.Add(1)
 		ti.healthy.Store(false)
 		if ti.activeWatch != nil {

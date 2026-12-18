@@ -80,6 +80,8 @@ func ExecuteScheduledInfraEvent(
 				if deps.CQToFlavors != nil {
 					delete(deps.CQToFlavors, ie.Name)
 				}
+			} else if ie.ObjectKind == "Cohort" && deps.CohortParent != nil {
+				delete(deps.CohortParent, ie.Name)
 			}
 			if out != nil {
 				fmt.Fprintf(
@@ -105,6 +107,12 @@ func ExecuteScheduledInfraEvent(
 				}
 				if deps.CQToFlavors != nil {
 					deps.CQToFlavors[ie.Name] = flvs
+				}
+			} else if ie.ObjectKind == "Cohort" && deps.CohortParent != nil {
+				if parent := ExtractCohortParent(ie.Manifest); parent != "" {
+					deps.CohortParent[ie.Name] = parent
+				} else {
+					delete(deps.CohortParent, ie.Name)
 				}
 			}
 			if out != nil {
@@ -481,6 +489,7 @@ func (s *singleClusterReplayState) drainDueInfraEvents(
 		ActiveInitialWLs:         activeInitWLs,
 		LQToCQ:                   s.lqToCQ,
 		CQToCohort:               s.cqToCohort,
+		CohortParent:             s.cohortParent,
 		CQToFlavors:              s.cqToFlavors,
 		SubmittedNonCancelled:    subNonCancel,
 		FailedPodKeysOut:         s.nodeFailedPodKeys,

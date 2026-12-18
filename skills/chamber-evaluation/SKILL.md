@@ -106,7 +106,7 @@ See [`SPEEDUP.md`](../../SPEEDUP.md) for the empirically calibrated duration and
 
 ## 4. Scientific Validation Workflow: Hypotheses & Controlled A/B Testing
 
-Follow this 5-step protocol for every investigation, bug fix, scheduler tuning experiment, or feature validation:
+Follow this 6-step protocol for every investigation, bug fix, scheduler tuning experiment, or feature validation:
 
 ### Step 1: Formulate Explicit, Falsifiable Hypotheses *Before* Launching
 1. **Primary Hypothesis**: Exact expected directional and quantitative shift across `Sections 5.1–5.4`.

@@ -101,6 +101,7 @@ func (p *clusterProgress) Observe(
 		}
 	}
 
+	var sortedFinished [][2]string
 	for _, owner := range p.Submitted {
 		if _, bound := p.WorkloadOf[owner]; bound || p.Cancelled[owner] {
 			continue
@@ -109,8 +110,20 @@ func (p *clusterProgress) Observe(
 		if wlName != "" && usedWLKeys[[2]string{owner.Namespace, wlName}] {
 			wlName = ""
 		}
-		if wlName == "" {
-			for fk := range finishedNow {
+		if wlName == "" && len(finishedNow) > 0 {
+			if sortedFinished == nil {
+				sortedFinished = make([][2]string, 0, len(finishedNow))
+				for fk := range finishedNow {
+					sortedFinished = append(sortedFinished, fk)
+				}
+				sort.Slice(sortedFinished, func(i, j int) bool {
+					if sortedFinished[i][0] != sortedFinished[j][0] {
+						return sortedFinished[i][0] < sortedFinished[j][0]
+					}
+					return sortedFinished[i][1] < sortedFinished[j][1]
+				})
+			}
+			for _, fk := range sortedFinished {
 				if !usedWLKeys[fk] && fk[0] == owner.Namespace && WorkloadNameMatchesOwner(fk[1], owner.Kind, owner.Name) {
 					wlName = fk[1]
 					break
@@ -405,6 +418,17 @@ type multiKueueReplaySession struct {
 	loopExited      bool
 }
 
+func buildLocalResubmitMap(iwls []InitialWorkloadPodGroup, dropped map[[2]string]bool) map[[2]string]InitialWorkloadPodGroup {
+	resub := make(map[[2]string]InitialWorkloadPodGroup)
+	for _, w := range iwls {
+		k := [2]string{w.Namespace, w.WorkloadName}
+		if w.ResubmitItem != nil && !dropped[k] {
+			resub[k] = w
+		}
+	}
+	return resub
+}
+
 func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBundle *MultiKueueScenarioBundle, opts MultiKueueReplayOptions) (*multiKueueReplaySession, error) {
 	if math.IsNaN(opts.StatusIntervalSec) || math.IsInf(opts.StatusIntervalSec, 0) || opts.StatusIntervalSec <= 0 {
 		return nil, fmt.Errorf("status_interval_sec must be finite and > 0 (got %v)", opts.StatusIntervalSec)
@@ -421,8 +445,8 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		waitForCompletion:            opts.WaitForCompletion,
 		enableWatchCache:             opts.EnableWatchCache,
 		speedup:                      speedup,
-		out:                          opts.Out,
-		errOut:                       opts.ErrOut,
+		out:                          schema.NewSyncWriter(opts.Out),
+		errOut:                       schema.NewSyncWriter(opts.ErrOut),
 		health:                       newWorkerHealth(),
 		nodeTimelines:                make(map[string][]map[string]any),
 		t0HeldTemplateWorkers:        make(map[string]bool),
@@ -558,16 +582,10 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 					s.activeInitialWLs[key] = append(s.activeInitialWLs[key], w)
 				}
 			}
-			s.localResubmitWLByKey[key] = make(map[[2]string]InitialWorkloadPodGroup)
+			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.ManagementLocalInitialWorkloads, dropped)
 		} else {
 			s.activeInitialWLs[key] = append([]InitialWorkloadPodGroup(nil), b.InitialWorkloads...)
-			resub := make(map[[2]string]InitialWorkloadPodGroup)
-			for _, w := range mkBundle.Workers[key].LocalInitialWorkloads {
-				if w.ResubmitItem != nil {
-					resub[[2]string{w.Namespace, w.WorkloadName}] = w
-				}
-			}
-			s.localResubmitWLByKey[key] = resub
+			s.localResubmitWLByKey[key] = buildLocalResubmitMap(mkBundle.Workers[key].LocalInitialWorkloads, nil)
 		}
 
 		s.cancelledUnsubmitted[key] = make(map[OwnerKey]bool)

@@ -68,6 +68,11 @@ func normStrOpt(s string) any {
 	return trimmed
 }
 
+func isNonDefaultRequeueTimestamp(raw string) bool {
+	ts := strings.TrimSpace(raw)
+	return ts != "" && ts != "Eviction"
+}
+
 // HasCLIControllerOverride returns true when any controller-configuration flag/env override
 // other than `--fair-sharing` (or the FAIR_SHARING env var) is set.
 func HasCLIControllerOverride(opts TestrunnerOptions, includeMultiKueue bool) bool {
@@ -81,7 +86,7 @@ func HasCLIControllerOverride(opts TestrunnerOptions, includeMultiKueue bool) bo
 		normStrOpt(opts.WaitForPodsReadyRecoveryTimeout) != nil ||
 		normStrOpt(opts.WaitForPodsReadyUnscheduledTimeout) != nil ||
 		opts.WaitForPodsReadyBlockAdmission != nil ||
-		normStrOpt(opts.WaitForPodsReadyRequeueTimestamp) != nil ||
+		isNonDefaultRequeueTimestamp(opts.WaitForPodsReadyRequeueTimestamp) ||
 		opts.WaitForPodsReadyBackoffLimit != nil ||
 		normStrOpt(opts.WaitForPodsReadyBackoffBase) != nil ||
 		normStrOpt(opts.WaitForPodsReadyBackoffMax) != nil ||
@@ -175,7 +180,7 @@ func ResolveChamberControllerConfig(
 		cliRecovery != nil ||
 		cliUnsched != nil ||
 		cliBlockAdm != nil ||
-		(cliRequeueTS != "" && cliRequeueTS != "Eviction") ||
+		isNonDefaultRequeueTimestamp(cliRequeueTS) ||
 		cliBackoffLim != nil ||
 		cliBackoffBase != nil ||
 		cliBackoffMax != nil

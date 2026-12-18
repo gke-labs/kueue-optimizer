@@ -66,23 +66,23 @@ func TestPlannedActiveRawSpanSecAndReplaySeconds(t *testing.T) {
 }
 
 func TestScrapeIntervalExplicitlySetAndDefault(t *testing.T) {
-	if ScrapeIntervalExplicitlySet([]string{"demo", "--speedup", "10"}, map[string]string{}) {
+	if ScrapeIntervalExplicitlySet([]string{"testrunner", "--speedup", "10"}, map[string]string{}) {
 		t.Fatalf("expected false when unset")
 	}
-	if !ScrapeIntervalExplicitlySet([]string{"demo", "--scrape-interval", "5s"}, map[string]string{}) {
+	if !ScrapeIntervalExplicitlySet([]string{"testrunner", "--scrape-interval", "5s"}, map[string]string{}) {
 		t.Fatalf("expected true for --scrape-interval 5s")
 	}
-	if !ScrapeIntervalExplicitlySet([]string{"demo", "--scrape-interval=3s"}, map[string]string{}) {
+	if !ScrapeIntervalExplicitlySet([]string{"testrunner", "--scrape-interval=3s"}, map[string]string{}) {
 		t.Fatalf("expected true for --scrape-interval=3s")
 	}
 	// Must stop scanning at `--`
-	if ScrapeIntervalExplicitlySet([]string{"demo", "--", "--scrape-interval=3s"}, map[string]string{}) {
+	if ScrapeIntervalExplicitlySet([]string{"testrunner", "--", "--scrape-interval=3s"}, map[string]string{}) {
 		t.Fatalf("expected false when --scrape-interval appears after --")
 	}
-	if !ScrapeIntervalExplicitlySet([]string{"demo"}, map[string]string{"PROMETHEUS_SCRAPE_INTERVAL": "4s"}) {
+	if !ScrapeIntervalExplicitlySet([]string{"testrunner"}, map[string]string{"PROMETHEUS_SCRAPE_INTERVAL": "4s"}) {
 		t.Fatalf("expected true when PROMETHEUS_SCRAPE_INTERVAL env is non-empty")
 	}
-	if ScrapeIntervalExplicitlySet([]string{"demo"}, map[string]string{"PROMETHEUS_SCRAPE_INTERVAL": "   "}) {
+	if ScrapeIntervalExplicitlySet([]string{"testrunner"}, map[string]string{"PROMETHEUS_SCRAPE_INTERVAL": "   "}) {
 		t.Fatalf("expected false when PROMETHEUS_SCRAPE_INTERVAL is whitespace-only")
 	}
 

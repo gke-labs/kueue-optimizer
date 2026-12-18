@@ -312,6 +312,7 @@ type InfraEventDeps struct {
 	ActiveInitialWLs         []InitialWorkloadPodGroup
 	LQToCQ                   map[[2]string]string
 	CQToCohort               map[string]string
+	CohortParent             map[string]string
 	CQToFlavors              map[string]map[string]bool
 	SubmittedNonCancelled    [][3]string
 	FailedPodKeysOut         map[[2]string]bool
@@ -337,7 +338,25 @@ func IsKueueInfraObjectStillInUse(
 		case "ClusterQueue":
 			return cqName == targetName
 		case "Cohort":
-			return deps.CQToCohort[cqName] == targetName
+			cur := deps.CQToCohort[cqName]
+			var visited map[string]bool
+			for cur != "" {
+				if cur == targetName {
+					return true
+				}
+				if len(deps.CohortParent) == 0 {
+					return false
+				}
+				if visited == nil {
+					visited = map[string]bool{cur: true}
+				} else if visited[cur] {
+					return false
+				} else {
+					visited[cur] = true
+				}
+				cur = deps.CohortParent[cur]
+			}
+			return false
 		case "ResourceFlavor":
 			return deps.CQToFlavors[cqName][targetName]
 		default:

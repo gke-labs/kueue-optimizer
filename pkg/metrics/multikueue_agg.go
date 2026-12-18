@@ -94,10 +94,6 @@ func sumCounterByClusterInWindow(seriesList []Series, startEpoch, endEpoch float
 	return totals
 }
 
-func sumCounterByCluster(seriesList []Series, startEpoch float64, clusterLabel string) map[string]float64 {
-	return sumCounterByClusterInWindow(seriesList, startEpoch, math.Inf(1), clusterLabel)
-}
-
 func sumCounterTotalInWindow(seriesList []Series, startEpoch, endEpoch float64) float64 {
 	total := 0.0
 	for _, s := range seriesList {

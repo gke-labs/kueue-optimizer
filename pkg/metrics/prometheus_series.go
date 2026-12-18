@@ -90,11 +90,6 @@ func CounterSeriesTotalIncreaseInWindow(series Series, start, end float64) float
 	return math.Max(0.0, pts[endIdx].Value-counterBaselineAtStart(pts, start))
 }
 
-// CounterSeriesTotalIncrease computes the total monotonic increase of a counter series from start onward.
-func CounterSeriesTotalIncrease(series Series, start float64) float64 {
-	return CounterSeriesTotalIncreaseInWindow(series, start, math.Inf(1))
-}
-
 // IndexSeriesByName groups Prometheus series by their `__name__` label.
 func IndexSeriesByName(series []Series) map[string][]Series {
 	byName := make(map[string][]Series)

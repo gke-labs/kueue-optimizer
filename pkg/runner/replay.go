@@ -16,6 +16,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -126,6 +127,9 @@ func (s *singleClusterReplayState) printStatusLine(snap chamber.ClusterStatusSna
 
 // RunScenarioReplay runs timed workflow/infra/update/delete events in a single chamber and waits for completion.
 func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle *ScenarioBundle, opts ReplayOptions) (ReplayResult, error) {
+	if mgr == nil {
+		return ReplayResult{}, errors.New("chamber manager must not be nil")
+	}
 	if opts.Speedup <= 0 {
 		opts.Speedup = 1.0
 	}
@@ -143,7 +147,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 	}
 
 	s := newSingleClusterReplayState(mgr, bundle, opts)
-	if opts.EnableWatchCache && mgr != nil && mgr.WatchCache() == nil {
+	if opts.EnableWatchCache && mgr.WatchCache() == nil {
 		if cc := mgr.ChamberClient(); cc != nil && cc.Clientset() != nil && cc.Dynamic() != nil {
 			if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
 				if wc.Start(ctx, 5*time.Second) == nil {

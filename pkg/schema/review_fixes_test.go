@@ -15,9 +15,12 @@
 package schema
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
@@ -250,5 +253,68 @@ func TestIsWorkloadDeactivated(t *testing.T) {
 				t.Fatalf("IsWorkloadDeactivated(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPass7SchemaFixes(t *testing.T) {
+	// FilterInitialRunningPods excludes by workloadName even when ownerName is non-empty.
+	pods := []InitialPodEntry{
+		{
+			Namespace: "ns1",
+			PodName:   "job-a-0",
+			EvEpoch:   0,
+			Payload: map[string]any{
+				"ownerName":      "job-a",
+				"workloadName":   "wl-not-admitted",
+				"schedulingTime": "2026-01-01T00:00:00Z",
+			},
+		},
+	}
+	qual, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+		T0Epoch:             1767225600,
+		EffectiveStartEpoch: 1767225600,
+		NotAdmittedWorkflowNames: []NamespaceNameKey{
+			{Namespace: "ns1", Name: "wl-not-admitted"},
+		},
+		StrictTimestamps: true,
+		PodIncarnations:  pods,
+	})
+	if err != nil {
+		t.Fatalf("FilterInitialRunningPods: %v", err)
+	}
+	if len(qual) != 0 {
+		t.Fatalf("expected pod excluded via workloadName despite non-empty ownerName, got %+v", qual)
+	}
+
+	// FormatPodExecutionSeconds must never render positive sub-millisecond minSeconds as "0".
+	if got := FormatPodExecutionSeconds(0.0001, 0.0001); got != "0.001" {
+		t.Fatalf("FormatPodExecutionSeconds(0.0001, 0.0001) = %q, want 0.001", got)
+	}
+	if got := FormatPodExecutionSeconds(0.0004, 0.0002); got != "0.001" {
+		t.Fatalf("FormatPodExecutionSeconds(0.0004, 0.0002) = %q, want 0.001", got)
+	}
+
+	// NewSyncWriter: nil-safe, idempotent, and race-free under concurrent writes.
+	if NewSyncWriter(nil) != nil {
+		t.Fatalf("NewSyncWriter(nil) != nil")
+	}
+	var buf bytes.Buffer
+	sw := NewSyncWriter(&buf)
+	if NewSyncWriter(sw) != sw {
+		t.Fatalf("NewSyncWriter must return existing syncWriter unchanged")
+	}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 20 {
+				_, _ = fmt.Fprintf(sw, "g%d-%d\n", id, j)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if lines := strings.Count(buf.String(), "\n"); lines != 320 {
+		t.Fatalf("NewSyncWriter lost writes: got %d lines, want 320", lines)
 	}
 }

@@ -269,7 +269,7 @@ make scraper-image SCRAPER_IMAGE=kueue-cluster-scraper:local
 make scraper-manifests-check
 ```
 
-### 6. Run Unit Tests, Formatting, Vet & Drift Checks
+### 5. Run Unit Tests, Formatting, Vet & Drift Checks
 
 ```bash
 # Run all Go unit tests (root module ./cmd, ./pkg, ./internal and ./scraper with -race):
@@ -291,7 +291,7 @@ make kustomize-check
 # make sample-scrape-check
 # make scenario-readmes-check
 
-# Run the full aggregate check pipeline (test + fmt-check + vet + drift-check + kustomize-check):
+# Run the full aggregate check pipeline (test + fmt-check + mod-tidy-check + vet + drift-check + kustomize-check):
 make check
 ```
 

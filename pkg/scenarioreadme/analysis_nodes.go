@@ -327,16 +327,15 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 }
 
 type classifiedNodes struct {
-	allNodes             []map[string]any
-	totalNodeCount       int
-	labelValSets         map[string]map[string]bool
-	nonUniqueLabelKeys   map[string]bool
-	nodeGroups           [][]map[string]any
-	clusterCap           map[string]float64
-	clusterAlloc         map[string]float64
-	accelResources       []string
-	primaryAccelResource string
-	orderedResKeys       []string
+	allNodes           []map[string]any
+	totalNodeCount     int
+	labelValSets       map[string]map[string]bool
+	nonUniqueLabelKeys map[string]bool
+	nodeGroups         [][]map[string]any
+	clusterCap         map[string]float64
+	clusterAlloc       map[string]float64
+	accelResources     []string
+	orderedResKeys     []string
 }
 
 func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *classifiedNodes {
@@ -423,22 +422,17 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 	slices.Sort(accelResources)
 	slices.Sort(otherRes)
 
-	primaryAccel := ""
-	if len(accelResources) > 0 {
-		primaryAccel = accelResources[0]
-	}
 	orderedResKeys := append([]string{"cpu", "memory", "pods"}, otherRes...)
 
 	return &classifiedNodes{
-		allNodes:             allNodes,
-		totalNodeCount:       totalNodeCount,
-		labelValSets:         labelValSets,
-		nonUniqueLabelKeys:   nonUniqueLabelKeys,
-		nodeGroups:           nodeGroups,
-		clusterCap:           clusterCap,
-		clusterAlloc:         clusterAlloc,
-		accelResources:       accelResources,
-		primaryAccelResource: primaryAccel,
-		orderedResKeys:       orderedResKeys,
+		allNodes:           allNodes,
+		totalNodeCount:     totalNodeCount,
+		labelValSets:       labelValSets,
+		nonUniqueLabelKeys: nonUniqueLabelKeys,
+		nodeGroups:         nodeGroups,
+		clusterCap:         clusterCap,
+		clusterAlloc:       clusterAlloc,
+		accelResources:     accelResources,
+		orderedResKeys:     orderedResKeys,
 	}
 }

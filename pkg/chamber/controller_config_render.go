@@ -68,17 +68,16 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		if fsMap == nil {
 			return nil, fmt.Errorf("%s: fairSharing must be a mapping or null, got %T", sourceDesc, fsRaw)
 		}
-		if enVal, hasEn := fsMap["enable"]; hasEn {
-			if b, ok := schema.AsBool(enVal); ok && !b {
-				fsEnabled = false
-			} else {
-				fsEnabled = true
+		fsEnabled = true
+		if enVal, hasEn := fsMap["enable"]; hasEn && enVal != nil {
+			b, ok := schema.AsBool(enVal)
+			if !ok {
+				return nil, fmt.Errorf("%s: fairSharing.enable must be a boolean, got %T", sourceDesc, enVal)
 			}
-		} else {
-			fsEnabled = true
+			fsEnabled = b
 		}
 		if fsEnabled {
-			if rawStrats, hasStrats := fsMap["preemptionStrategies"]; hasStrats {
+			if rawStrats, hasStrats := fsMap["preemptionStrategies"]; hasStrats && rawStrats != nil {
 				stratSlice := schema.AsSlice(rawStrats)
 				if stratSlice == nil {
 					if s, ok := rawStrats.(string); ok {
@@ -144,8 +143,12 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		if m == nil {
 			return nil, fmt.Errorf("%s: waitForPodsReady must be a mapping or null, got %T", sourceDesc, rawWFPR)
 		}
-		if enVal, hasEn := m["enable"]; hasEn {
-			if b, ok := schema.AsBool(enVal); ok && !b {
+		if enVal, hasEn := m["enable"]; hasEn && enVal != nil {
+			b, ok := schema.AsBool(enVal)
+			if !ok {
+				return nil, fmt.Errorf("%s: waitForPodsReady.enable must be a boolean, got %T", sourceDesc, enVal)
+			}
+			if !b {
 				if val, present := fgParsed["DisableWaitForPodsReady"]; present && !val {
 					return nil, fmt.Errorf("%s: waitForPodsReady.enable=false conflicts with featureGates.DisableWaitForPodsReady=false", sourceDesc)
 				}
@@ -182,8 +185,8 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be an integer", sourceDesc)
 				}
 				iv, ok := exactInt(rawBLC)
-				if !ok {
-					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be an integer", sourceDesc)
+				if !ok || iv < 0 {
+					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be a non-negative integer", sourceDesc)
 				}
 				blc = &iv
 			}

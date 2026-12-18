@@ -309,32 +309,6 @@ func (s *Scraper) enrichChildWorkflowMultiKueueLocked(
 	}
 }
 
-func (s *Scraper) recordWorkflowEventWithParams(p workflowRecordParams) {
-	if p.displayName == "" {
-		p.displayName = s.hasher.HashNameForKind(p.kind, p.rawName)
-	}
-	if p.digest == "" {
-		p.digest = canonicalDigest(p.payload)
-	}
-
-	var (
-		evs    []WorkflowEvent
-		seq    uint64
-		hasSeq bool
-	)
-	s.mu.Lock()
-	evs = s.recordWorkflowEventWithParamsLocked(p)
-	if len(evs) > 0 {
-		seq = s.allocWorkflowSeqLocked()
-		hasSeq = true
-	}
-	s.mu.Unlock()
-
-	if hasSeq {
-		s.commitWorkflowEvents(seq, p.kind+" workflow event", evs)
-	}
-}
-
 // applyWorkflowLinkMeta serializes RAW workflowLinkMeta into WorkflowPayload, hashing
 // workloadName, prebuiltWorkloadName, and multiKueueOriginUID at the serialization boundary.
 func (s *Scraper) applyWorkflowLinkMeta(dst *WorkflowPayload, lm workflowLinkMeta) {

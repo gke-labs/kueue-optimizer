@@ -214,15 +214,6 @@ func ReportGauge(
 	return rows
 }
 
-// ReportCounter computes P50, P90, P99, and AVG of the sliding-window counter increase
-// plus TOTAL_INC across [start, end], merging restarted controller pods sharing normalized labels.
-func ReportCounter(
-	seriesList []Series,
-	start, end, step, windowSec float64,
-) []CounterRow {
-	return ReportCounterWithQueryEnd(seriesList, start, end, end, step, windowSec)
-}
-
 // ReportCounterWithQueryEnd evaluates sliding-window counter percentiles across [start, end]
 // while integrating TOTAL_INC up to counterEnd = max(end, queryEnd) so the final Prometheus
 // scrape waited for after end (and merged via MergeInstantCounterSamples) is not truncated.

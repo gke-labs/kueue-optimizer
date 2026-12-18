@@ -359,7 +359,9 @@ func ConfigureMultiKueueFederation(
 		return nil, err
 	}
 	if err := mgrCC.ApplyAndWaitQueues(ctx, mgrQueueDocs, readinessTimeout); err != nil {
-		diagRep, diagErr := VerifyMultiKueueConnectivity(ctx, federation)
+		diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		diagRep, diagErr := VerifyMultiKueueConnectivity(diagCtx, federation)
+		diagCancel()
 		diagStr := ""
 		if diagErr != nil {
 			diagStr = fmt.Sprintf("<diagnostics failed: %v>", diagErr)
@@ -512,7 +514,7 @@ func CaptureFederationEndSnapshots(
 		mgr      *ChamberManager
 		isWorker bool
 	}
-	targets := []capTarget{{key: "__manager__", mgr: federation.Manager, isWorker: false}}
+	targets := []capTarget{{key: schema.ManagerSnapshotKey, mgr: federation.Manager, isWorker: false}}
 	for _, ow := range federation.OrderedWorkers() {
 		if !downSet[ow.Spec.ClusterName] {
 			targets = append(targets, capTarget{key: ow.Spec.ClusterName, mgr: ow.Manager, isWorker: true})

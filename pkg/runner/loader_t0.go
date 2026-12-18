@@ -159,12 +159,37 @@ func tolerationsFromNodeTaints(nodeDoc map[string]any) []map[string]any {
 	return out
 }
 
-func tolerationsFromWorkflowObj(rawObj map[string]any, kind string) []map[string]any {
-	if len(rawObj) == 0 || kind == "" {
+func iterCandidatePodTemplates(cand *admittedInitialCandidate) []schema.PodTemplateInfo {
+	if cand == nil || cand.Kind == "" {
 		return nil
 	}
+	if cand.Kind == "PodGroup" {
+		if len(cand.MemberObjs) > 0 {
+			var out []schema.PodTemplateInfo
+			for _, m := range cand.MemberObjs {
+				if len(m) > 0 {
+					out = append(out, schema.IterWorkflowPodTemplates(m, "Pod")...)
+				}
+			}
+			return out
+		}
+		if len(cand.RawObj) == 0 {
+			return nil
+		}
+		if asString(cand.RawObj["kind"]) == "Pod" || asMap(asMap(cand.RawObj["spec"])["template"]) == nil {
+			return schema.IterWorkflowPodTemplates(cand.RawObj, "Pod")
+		}
+		return schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind)
+	}
+	if len(cand.RawObj) == 0 {
+		return nil
+	}
+	return schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind)
+}
+
+func tolerationsFromCandidate(cand *admittedInitialCandidate) []map[string]any {
 	var out []map[string]any
-	for _, wfTpl := range schema.IterWorkflowPodTemplates(rawObj, kind) {
+	for _, wfTpl := range iterCandidatePodTemplates(cand) {
 		pSpec := asMap(wfTpl.Template["spec"])
 		if pSpec == nil {
 			pSpec = wfTpl.Template
@@ -277,10 +302,28 @@ func resolveCandidatePriority(
 	cand *admittedInitialCandidate,
 	pi *parsedInfra,
 	labels, annotations map[string]any,
-	fallbackWhenNamed *int,
 ) (string, *int, error) {
-	pcRaw := asString(labels["kueue.x-k8s.io/priority-class"])
-	if pcRaw == "" && cand.ExecInfo != nil {
+	candTpls := iterCandidatePodTemplates(cand)
+	wpcRaw := firstNonEmpty(
+		strings.TrimSpace(asString(labels["kueue.x-k8s.io/priority-class"])),
+		strings.TrimSpace(asString(annotations["kueue.x-k8s.io/priority-class"])),
+	)
+	if wpcRaw == "" {
+		for _, wfTpl := range candTpls {
+			if tMeta := asMap(wfTpl.Template["metadata"]); tMeta != nil {
+				wpcRaw = firstNonEmpty(
+					strings.TrimSpace(asString(asMap(tMeta["labels"])["kueue.x-k8s.io/priority-class"])),
+					strings.TrimSpace(asString(asMap(tMeta["annotations"])["kueue.x-k8s.io/priority-class"])),
+				)
+				if wpcRaw != "" {
+					break
+				}
+			}
+		}
+	}
+	hasWPCLabel := wpcRaw != ""
+	pcRaw := wpcRaw
+	if pcRaw == "" && cand != nil && cand.ExecInfo != nil {
 		pcRaw = cand.ExecInfo.PriorityClassName
 	}
 	pcName := ""
@@ -293,7 +336,7 @@ func resolveCandidatePriority(
 	}
 
 	var prioVal *int
-	if cand.ExecInfo != nil && cand.ExecInfo.Priority != nil {
+	if cand != nil && cand.ExecInfo != nil && cand.ExecInfo.Priority != nil {
 		v := *cand.ExecInfo.Priority
 		prioVal = &v
 	}
@@ -308,7 +351,6 @@ func resolveCandidatePriority(
 			prioVal = &v
 		}
 	}
-	hasWPCLabel := asString(labels["kueue.x-k8s.io/priority-class"]) != ""
 	if prioVal == nil && pcName != "" && !hasWPCLabel {
 		if kpc, ok := pi.K8sPriorityClasses[pcName]; ok {
 			v := asInt(kpc["value"], 0)
@@ -316,8 +358,8 @@ func resolveCandidatePriority(
 		}
 	}
 	explicitPodSpecPC := false
-	if prioVal == nil && !hasWPCLabel && len(cand.RawObj) > 0 && cand.Kind != "" {
-		for _, wfTpl := range schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind) {
+	if prioVal == nil && !hasWPCLabel {
+		for _, wfTpl := range candTpls {
 			pSp := asMap(wfTpl.Template["spec"])
 			if pSp == nil {
 				pSp = wfTpl.Template
@@ -352,10 +394,6 @@ func resolveCandidatePriority(
 			prioVal = &v
 		}
 	}
-	if pcName != "" && prioVal == nil && fallbackWhenNamed != nil {
-		v := *fallbackWhenNamed
-		prioVal = &v
-	}
 	return pcName, prioVal, nil
 }
 
@@ -383,8 +421,16 @@ type workflowPodSetTemplateGroup struct {
 }
 
 func extractWorkflowPodSetTemplates(obj map[string]any, kind string) []workflowPodSetTemplateGroup {
+	return extractPodSetTemplatesFromInfos(schema.IterWorkflowPodTemplates(obj, kind))
+}
+
+func extractCandidatePodSetTemplates(cand *admittedInitialCandidate) []workflowPodSetTemplateGroup {
+	return extractPodSetTemplatesFromInfos(iterCandidatePodTemplates(cand))
+}
+
+func extractPodSetTemplatesFromInfos(tpls []schema.PodTemplateInfo) []workflowPodSetTemplateGroup {
 	var groups []workflowPodSetTemplateGroup
-	for _, wfTpl := range schema.IterWorkflowPodTemplates(obj, kind) {
+	for _, wfTpl := range tpls {
 		if wfTpl.Replicas <= 0 {
 			continue
 		}

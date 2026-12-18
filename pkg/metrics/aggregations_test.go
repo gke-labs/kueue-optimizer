@@ -338,7 +338,7 @@ func TestRunSingleChamberReportEndToEndContract(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		"KUEUE-OPTIMIZER CHAMBER SUMMARY",
-		"=== 1. Kueue Gauge Metrics (P50, P90, P99, AVG over demo run) ===",
+		"=== 1. Kueue Gauge Metrics (P50, P90, P99, AVG over eval window) ===",
 		"=== 2. Kueue Counter Metrics (P50, P90, P99, AVG of 30s-window increase) ===",
 		"=== 3. Kueue Histogram Metrics (P50, P90, MAX_BOUND, AVG, COUNT, Bucket Distribution) ===",
 		"=== 4. Catalog Metrics Not Emitted in This Run (Inactive Features / Zero Events) ===",

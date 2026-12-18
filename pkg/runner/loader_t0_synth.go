@@ -98,7 +98,7 @@ func bootstrapInitialDeployment(
 	}
 
 	rawAnnsDep := asMap(asMap(cand.RawObj["metadata"])["annotations"])
-	pcNameDep, prioValDep, err := resolveCandidatePriority(cand, pi, depLabels, rawAnnsDep, nil)
+	pcNameDep, prioValDep, err := resolveCandidatePriority(cand, pi, depLabels, rawAnnsDep)
 	if err != nil {
 		return InitialDeploymentBootstrap{}, err
 	}

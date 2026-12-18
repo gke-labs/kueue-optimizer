@@ -444,11 +444,3 @@ func (s *Scraper) reconcileFetchedKueueConfiguration(payload map[string]any, raw
 		},
 	})
 }
-
-func (s *Scraper) scrapeKueueConfiguration(ctx context.Context, now time.Time) {
-	payload, rawNSLS, shouldReconcile := s.fetchKueueConfiguration(ctx)
-	if !shouldReconcile {
-		return
-	}
-	s.reconcileFetchedKueueConfiguration(payload, rawNSLS, now)
-}

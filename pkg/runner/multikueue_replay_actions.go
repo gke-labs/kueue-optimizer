@@ -64,6 +64,12 @@ func (s *multiKueueReplaySession) popOutageError() error {
 	return err
 }
 
+func (s *multiKueueReplaySession) isStopRequested() bool {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.stopRequested
+}
+
 func (s *multiKueueReplaySession) isStoppedOrExited() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -84,6 +90,8 @@ func (s *multiKueueReplaySession) nodeTimelineSnapshot(key string) []map[string]
 }
 
 func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, clusterName string, down bool, wallElapsed float64) {
+	s.out = schema.NewSyncWriter(s.out)
+	s.errOut = schema.NewSyncWriter(s.errOut)
 	runCtx := s.outageCtx
 	if runCtx == nil {
 		runCtx = ctx
@@ -186,6 +194,7 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 		ActiveInitialWLs:         activeInit,
 		LQToCQ:                   qt.LQToCQ,
 		CQToCohort:               qt.CQToCohort,
+		CohortParent:             qt.CohortParent,
 		CQToFlavors:              qt.CQToFlavors,
 		SubmittedNonCancelled:    subNonCancel,
 		Out:                      s.out,
@@ -217,7 +226,7 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 }
 
 func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string, delEv ScheduledWorkflowDeletion, wallElapsed float64, pendingCreateNames map[string]bool) error {
-	if delEv.InitialWorkloadName == "" && len(delEv.InitialWorkloadNames) == 0 {
+	if !isInitialWorkloadDeletion(delEv) {
 		incKey := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}
 		if s.skippedOfflineKeys[key][incKey] {
 			delete(s.skippedOfflineKeys[key], incKey)
@@ -414,11 +423,11 @@ func (s *multiKueueReplaySession) createBatch(ctx context.Context, key string, b
 
 	plan := PlanCreationBatch(batch, s.maxRunSeconds, wallElapsed)
 	client := s.chambers[key].ChamberClient()
-	created, err := applyWorkflowsInChunks(ctx, client, plan.CreateNow, plan.MaxWorkers, maxApplyBatchChunk, func() bool { return s.stopRequested })
+	created, err := applyWorkflowsInChunks(ctx, client, plan.CreateNow, plan.MaxWorkers, maxApplyBatchChunk, s.isStopRequested)
 	if err != nil {
 		return err
 	}
-	if !s.stopRequested {
+	if !s.isStopRequested() {
 		for _, x := range plan.Deferred {
 			s.createHeaps[key].PushItem(x)
 		}

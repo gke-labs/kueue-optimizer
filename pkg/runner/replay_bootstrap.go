@@ -264,7 +264,7 @@ func releasePodCompletionHolds(
 	existingCount := 0
 	var firstErr error
 
-	runParallel(ctx, len(targets), min(maxWorkers, len(targets)), func(c context.Context, i int) {
+	if err := runParallel(ctx, len(targets), min(maxWorkers, len(targets)), func(c context.Context, i int) {
 		t := targets[i]
 		stCode, _, err := CheckedAPIRequest(
 			c, t.client, "PATCH",
@@ -284,7 +284,9 @@ func releasePodCompletionHolds(
 		if stCode != 404 {
 			existingCount++
 		}
-	})
+	}); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return released, existingCount, firstErr
 }
 
@@ -358,7 +360,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 		hasKey bool
 	}
 	outcomes := make([]outcome, len(finitePods))
-	runParallel(ctx, len(finitePods), min(16, len(finitePods)), func(_ context.Context, i int) {
+	runErr := runParallel(ctx, len(finitePods), min(16, len(finitePods)), func(c context.Context, i int) {
 		podSpec := finitePods[i]
 		podName := asString(asMap(podSpec.Manifest["metadata"])["name"])
 		if podName == "" {
@@ -373,7 +375,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 		podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", podSpec.Namespace, podName)
 
 		if !held {
-			stGet, rawGet, err := client.APIRequest(ctx, "GET", podPath, nil, "", k8sclient.DefaultRequestOptions())
+			stGet, rawGet, err := client.APIRequest(c, "GET", podPath, nil, "", k8sclient.DefaultRequestOptions())
 			if err != nil && stGet == 0 {
 				outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (GET err: %v)", podRef, err), key: podKey, hasKey: true}
 				return
@@ -417,7 +419,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 
 		lastStatus := 0
 		for attempt := 0; attempt < effAttempts; attempt++ {
-			stCode, rawResp, _ := client.APIRequest(ctx, "PATCH", podPath, patchBody, "application/merge-patch+json", k8sclient.DefaultRequestOptions())
+			stCode, rawResp, _ := client.APIRequest(c, "PATCH", podPath, patchBody, "application/merge-patch+json", k8sclient.DefaultRequestOptions())
 			lastStatus = stCode
 			if stCode == 404 {
 				outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
@@ -438,7 +440,7 @@ func CompensateFiniteT0PodsForBootstrapLag(
 				return
 			}
 			if attempt+1 < effAttempts && retryDelay > 0 {
-				if schema.SleepContext(ctx, retryDelay*time.Duration(attempt+1)) != nil {
+				if schema.SleepContext(c, retryDelay*time.Duration(attempt+1)) != nil {
 					break
 				}
 			}
@@ -481,6 +483,9 @@ func CompensateFiniteT0PodsForBootstrapLag(
 		case "failed":
 			failedDetails = append(failedDetails, o.detail)
 		}
+	}
+	if runErr != nil {
+		return patched, runErr
 	}
 
 	if expired > 0 && out != nil {

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -421,8 +420,11 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	}
 	if opts.DeleteAllQueues {
 		WaitCollectionEmpty(ctx, cc, "/api/v1/pods", inTargetNS, min(waitTimeout, 10*time.Second), "workload Pods", mgr.ChamberNamespace)
-	} else if wlNS != "" {
-		WaitCollectionEmpty(ctx, cc, fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(wlNS)), nil, min(waitTimeout, 10*time.Second), "", mgr.ChamberNamespace)
+	} else if len(sortedNS) > 0 {
+		podWaitDeadline := time.Now().Add(min(waitTimeout, 10*time.Second))
+		for _, ns := range sortedNS {
+			WaitCollectionEmpty(ctx, cc, fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(ns)), nil, max(0, time.Until(podWaitDeadline)), "", mgr.ChamberNamespace)
+		}
 	}
 
 	// Wave 2: Delete Workloads + wait empty.
@@ -433,8 +435,11 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 	recordErr(deletePathsParallel(ctx, cc, wlPaths))
 	if opts.DeleteAllQueues {
 		WaitCollectionEmpty(ctx, cc, api+"/workloads", inTargetNS, min(waitTimeout, 15*time.Second), "Workloads", mgr.ChamberNamespace)
-	} else if wlNS != "" {
-		WaitCollectionEmpty(ctx, cc, fmt.Sprintf("%s/namespaces/%s/workloads", api, url.PathEscape(wlNS)), nil, min(waitTimeout, 15*time.Second), "", mgr.ChamberNamespace)
+	} else if len(sortedNS) > 0 {
+		wlWaitDeadline := time.Now().Add(min(waitTimeout, 15*time.Second))
+		for _, ns := range sortedNS {
+			WaitCollectionEmpty(ctx, cc, fmt.Sprintf("%s/namespaces/%s/workloads", api, url.PathEscape(ns)), nil, max(0, time.Until(wlWaitDeadline)), "", mgr.ChamberNamespace)
+		}
 	}
 
 	// Wave 3: Delete LocalQueues -> ClusterQueues + wait ClusterQueues empty.
@@ -519,66 +524,4 @@ func CleanupChamberKueueResourcesViaAPI(ctx context.Context, mgr *ChamberManager
 		recordErr(cc.DeleteObj(ctx, "v1", "Namespace", "", wlNS, true))
 	}
 	return errors.Join(errs...)
-}
-
-// CleanupMultiKueueWorkloadsViaAPI cleans workloads, queues, and MultiKueue CRs across all federation chambers.
-func CleanupMultiKueueWorkloadsViaAPI(
-	ctx context.Context,
-	federation *MultiKueueFederation,
-	deleteNamespace bool,
-	waitTimeout time.Duration,
-) []string {
-	topo := federation.Topology
-	type target struct {
-		cm    *ChamberManager
-		isMgr bool
-	}
-	targets := make([]target, 0, 1+len(topo.Workers))
-	targets = append(targets, target{cm: federation.Manager, isMgr: true})
-	for _, ow := range federation.OrderedWorkers() {
-		targets = append(targets, target{cm: ow.Manager, isMgr: false})
-	}
-	workerClusters := make([]string, len(topo.Workers))
-	workerSecrets := make([]string, len(topo.Workers))
-	for i, w := range topo.Workers {
-		workerClusters[i] = w.ClusterName
-		workerSecrets[i] = w.SecretName
-	}
-
-	var (
-		mu   sync.Mutex
-		errs []string
-	)
-	_ = schema.RunBounded(context.Background(), targets, clampFederationWorkers(len(targets), 0), func(_ context.Context, t target) error {
-		if _, err := t.cm.EnsureKWOKConnection(ctx, false); err != nil {
-			mu.Lock()
-			errs = append(errs, fmt.Sprintf("%s: %v", t.cm.ChamberNamespace, err))
-			mu.Unlock()
-			return nil
-		}
-		o := CleanupChamberKueueResourcesOptions{
-			WorkloadNamespace:  topo.WorkloadNamespace,
-			IsManager:          t.isMgr,
-			DeleteAllQueues:    false,
-			ClusterQueueName:   topo.ClusterQueueName,
-			LocalQueueName:     topo.LocalQueueName,
-			ResourceFlavorName: topo.ResourceFlavorName,
-			DeleteNamespace:    deleteNamespace,
-			WaitTimeout:        waitTimeout,
-		}
-		if t.isMgr {
-			o.AdmissionCheckName = topo.AdmissionCheckName
-			o.MultiKueueConfigName = topo.MultiKueueConfigName
-			o.WorkerClusterNames = workerClusters
-			o.WorkerSecretNames = workerSecrets
-		}
-		if err := CleanupChamberKueueResourcesViaAPI(ctx, t.cm, o); err != nil {
-			mu.Lock()
-			errs = append(errs, fmt.Sprintf("%s: %v", t.cm.ChamberNamespace, err))
-			mu.Unlock()
-		}
-		return nil
-	})
-	slices.Sort(errs)
-	return errs
 }

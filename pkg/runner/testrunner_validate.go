@@ -230,7 +230,7 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 		return errors.New("--cleanup and --cleanup-workloads cannot be combined.")
 	}
 	explicitNoCleanup := opts.NoCleanupExplicit
-	if !explicitNoCleanup && len(opts.RawArgv) > 0 {
+	if !explicitNoCleanup && !opts.RawArgvParsedByCLI && len(opts.RawArgv) > 0 {
 		// Last-flag-wins scan over RawArgv so programmatic callers omitting NoCleanupExplicit
 		// still catch --no-cleanup/--keep while honoring --no-cleanup=false / --keep=false.
 		if val, set := lastBoolFlagInArgv(opts.RawArgv, []string{"--no-cleanup", "--keep"}, nil); set {
@@ -241,10 +241,13 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 		return errors.New("--cleanup-after and --no-cleanup / --keep cannot be combined.")
 	}
 	explicitNoWait := opts.WaitForCompletionExplicitFalse
-	if !explicitNoWait && len(opts.RawArgv) > 0 {
+	if !explicitNoWait && !opts.RawArgvParsedByCLI && len(opts.RawArgv) > 0 {
 		if val, set := lastBoolFlagInArgv(opts.RawArgv, []string{"--wait-for-completion", "--watch"}, []string{"--no-wait-for-completion", "--no-watch"}); set {
 			explicitNoWait = !val
 		}
+	}
+	if !opts.RawArgvParsedByCLI && len(opts.RawArgv) == 0 && !opts.WaitForCompletion {
+		explicitNoWait = true
 	}
 	if opts.CleanupAfter && explicitNoWait {
 		return errors.New("--cleanup-after and --no-wait-for-completion / --no-watch cannot be combined.")

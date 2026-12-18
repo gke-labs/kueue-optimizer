@@ -22,7 +22,6 @@ import (
 	"strings"
 	"time"
 
-	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -149,7 +148,7 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 		for i := range mwh.Webhooks {
 			wh := &mwh.Webhooks[i]
 			if wh.NamespaceSelector == nil {
-				continue
+				wh.NamespaceSelector = &metav1.LabelSelector{}
 			}
 			if ensureTypedNamespaceSelectorExclusions(wh.NamespaceSelector, excludedNamespaces) {
 				changed = true
@@ -188,7 +187,7 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 		for i := range vwh.Webhooks {
 			wh := &vwh.Webhooks[i]
 			if wh.NamespaceSelector == nil {
-				continue
+				wh.NamespaceSelector = &metav1.LabelSelector{}
 			}
 			if ensureTypedNamespaceSelectorExclusions(wh.NamespaceSelector, excludedNamespaces) {
 				changed = true
@@ -207,7 +206,6 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 		}
 	}
 
-	_ = admissionregistrationv1.SchemeGroupVersion
 	return nil
 }
 
@@ -216,10 +214,12 @@ func ensureTypedNamespaceSelectorExclusions(sel *metav1.LabelSelector, excludedN
 		return false
 	}
 	changed := false
+	hasNSExpr := false
 	hasExclLabel := false
 	for i := range sel.MatchExpressions {
 		ex := &sel.MatchExpressions[i]
 		if ex.Key == "kubernetes.io/metadata.name" && ex.Operator == metav1.LabelSelectorOpNotIn {
+			hasNSExpr = true
 			existing := make(map[string]struct{}, len(ex.Values))
 			for _, v := range ex.Values {
 				existing[v] = struct{}{}
@@ -236,6 +236,27 @@ func ensureTypedNamespaceSelectorExclusions(sel *metav1.LabelSelector, excludedN
 			}
 		} else if ex.Key == kueueExcludeLabelKey && ex.Operator == metav1.LabelSelectorOpNotIn {
 			hasExclLabel = true
+		}
+	}
+	if !hasNSExpr {
+		var vals []string
+		seen := make(map[string]struct{}, len(excludedNamespaces))
+		for _, nsName := range excludedNamespaces {
+			if nsName == "" {
+				continue
+			}
+			if _, present := seen[nsName]; !present {
+				vals = append(vals, nsName)
+				seen[nsName] = struct{}{}
+			}
+		}
+		if len(vals) > 0 {
+			sel.MatchExpressions = append(sel.MatchExpressions, metav1.LabelSelectorRequirement{
+				Key:      "kubernetes.io/metadata.name",
+				Operator: metav1.LabelSelectorOpNotIn,
+				Values:   vals,
+			})
+			changed = true
 		}
 	}
 	if !hasExclLabel {
