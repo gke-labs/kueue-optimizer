@@ -52,6 +52,9 @@ func classifyTypedWorkloadForSaturation(
 	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
 		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
 	}
+	if tCreated, okCreated := timeToEpoch(wl.CreationTimestamp.Time); okCreated && tCreated > endEpoch+1e-6 {
+		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
+	}
 
 	hasFailedPods := false
 	hasPendingPods := false
@@ -279,14 +282,15 @@ func classifyTypedWorkloadForSaturation(
 	}
 
 	// Case 3: Excluded (interrupted) vs admitted-with-pending-pods vs deactivated vs unadmitted.
-	wasInterrupted := isEvictedTrue || isPreemptedTrue || isFailedFinish || hasFailedPods || requeueCnt > 0 || isResubmittedT0PreemptionTyped(wl)
+	wasInterrupted := isEvictedTrue || isPreemptedTrue || isFailedFinish || hasFailedPods || requeueCnt > 0 ||
+		workloadWasPreemptedOrRequeued(wl) || isResubmittedT0PreemptionTyped(wl)
 	if !wasInterrupted && !isAdmittedTrue && wl.Spec.Active != nil && !*wl.Spec.Active {
 		return WorkloadSaturationClassification{Outcome: "out_of_window", PodCount: wlPodCount}
 	}
 	outcome := "pending"
 	if wasInterrupted {
 		outcome = "excluded_interrupted"
-	} else if isAdmittedTrue && !hasActivePods {
+	} else if isAdmittedTrue && tAdmit <= endEpoch+1e-6 && !hasActivePods {
 		outcome = "admitted_pending_pods"
 	}
 	return WorkloadSaturationClassification{Outcome: outcome, PodCount: wlPodCount}

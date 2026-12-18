@@ -241,6 +241,8 @@ func parseTestrunnerArgs(args []string) (runner.TestrunnerOptions, *cliFlagSet, 
 	opts.RawArgv = append([]string(nil), args...)
 	explicitNoCleanup := fs.Changed("no-cleanup") && opts.NoCleanup
 	opts.NoCleanupExplicit = explicitNoCleanup
+	waitChanged := fs.Changed("wait-for-completion") || fs.Changed("no-wait-for-completion") || fs.Changed("watch") || fs.Changed("no-watch")
+	opts.WaitForCompletionExplicitFalse = waitChanged && !opts.WaitForCompletion
 	if opts.CleanupAfter && !explicitNoCleanup {
 		// Allow --cleanup-after to override NO_CLEANUP=true from the environment,
 		// while still rejecting explicit CLI --cleanup-after + --no-cleanup/--keep.

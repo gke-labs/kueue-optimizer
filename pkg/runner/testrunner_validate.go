@@ -21,6 +21,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -47,6 +49,35 @@ func argvBeforeDoubleDash(rawArgv []string) []string {
 		out = append(out, tok)
 	}
 	return out
+}
+
+// lastBoolFlagInArgv parses positive and inverted boolean CLI flags left-to-right (last flag wins),
+// handling bare flags (--flag) and explicit =bool forms (--flag=true / --flag=false).
+func lastBoolFlagInArgv(rawArgv, posFlags, negFlags []string) (bool, bool) {
+	val := false
+	set := false
+	for _, tok := range argvBeforeDoubleDash(rawArgv) {
+		name, rawVal, hasEq := strings.Cut(tok, "=")
+		isPos := slices.Contains(posFlags, name)
+		isNeg := !isPos && slices.Contains(negFlags, name)
+		if !isPos && !isNeg {
+			continue
+		}
+		parsed := true
+		if hasEq {
+			b, err := strconv.ParseBool(strings.TrimSpace(rawVal))
+			if err != nil {
+				continue
+			}
+			parsed = b
+		}
+		if isNeg {
+			parsed = !parsed
+		}
+		val = parsed
+		set = true
+	}
+	return val, set
 }
 
 func parseDurationFlag(raw, flagName string, defaultSec float64, allowZero bool) (float64, error) {
@@ -107,13 +138,11 @@ func parseCommonRunFlags(opts TestrunnerOptions) (parsedCommonRunFlags, error) {
 		return out, err
 	}
 	if strings.TrimSpace(opts.Duration) != "" {
-		parsed, ok, pErr := schema.ParseDurationSeconds(opts.Duration)
-		if pErr != nil {
-			return out, fmt.Errorf("--duration: %w", pErr)
+		parsed, dErr := parseDurationFlag(opts.Duration, "--duration", 0, false)
+		if dErr != nil {
+			return out, dErr
 		}
-		if ok {
-			out.MaxRunSeconds = &parsed
-		}
+		out.MaxRunSeconds = &parsed
 	}
 	if strings.TrimSpace(opts.InterruptedDurationOverride) != "" {
 		if out.InterruptedDurationOverride, err = schema.ParseInterruptedDurationOverride(opts.InterruptedDurationOverride); err != nil {
@@ -201,16 +230,24 @@ func ValidateTestrunnerFlags(opts TestrunnerOptions, isMultiKueue bool) error {
 		return errors.New("--cleanup and --cleanup-workloads cannot be combined.")
 	}
 	explicitNoCleanup := opts.NoCleanupExplicit
-	if !explicitNoCleanup {
-		for _, tok := range argvBeforeDoubleDash(opts.RawArgv) {
-			if tok == "--no-cleanup" || tok == "--keep" {
-				explicitNoCleanup = true
-				break
-			}
+	if !explicitNoCleanup && len(opts.RawArgv) > 0 {
+		// Last-flag-wins scan over RawArgv so programmatic callers omitting NoCleanupExplicit
+		// still catch --no-cleanup/--keep while honoring --no-cleanup=false / --keep=false.
+		if val, set := lastBoolFlagInArgv(opts.RawArgv, []string{"--no-cleanup", "--keep"}, nil); set {
+			explicitNoCleanup = val
 		}
 	}
 	if opts.CleanupAfter && (explicitNoCleanup || opts.NoCleanup) {
 		return errors.New("--cleanup-after and --no-cleanup / --keep cannot be combined.")
+	}
+	explicitNoWait := opts.WaitForCompletionExplicitFalse
+	if !explicitNoWait && len(opts.RawArgv) > 0 {
+		if val, set := lastBoolFlagInArgv(opts.RawArgv, []string{"--wait-for-completion", "--watch"}, []string{"--no-wait-for-completion", "--no-watch"}); set {
+			explicitNoWait = !val
+		}
+	}
+	if opts.CleanupAfter && explicitNoWait {
+		return errors.New("--cleanup-after and --no-wait-for-completion / --no-watch cannot be combined.")
 	}
 	if opts.DryRunLimit < 0 {
 		return fmt.Errorf("--dry-run-limit must be >= 0 (got %d).", opts.DryRunLimit)

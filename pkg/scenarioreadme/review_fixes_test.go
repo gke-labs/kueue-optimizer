@@ -790,3 +790,103 @@ func TestPass5ScenarioReadmeFixes(t *testing.T) {
 		t.Errorf("K8s-only PriorityClass scenario missing explicit Kubernetes Priority Classes heading")
 	}
 }
+
+func TestPass6ScenarioReadmeFixes(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	tLater := "2026-08-01T00:00:30Z"
+	scDir := filepath.Join(t.TempDir(), "pass6-readme")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": makeTestNode("n-0", "8", "32Gi", "110", nil, nil)},
+		// CQ with empty resourceGroups -> zero quota resources, must render valid GFM table!
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue",
+			"metadata": map[string]any{"name": "cq-empty-rg"},
+			"spec":     map[string]any{"resourceGroups": []any{}},
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "WorkloadPriorityClass",
+			"metadata": map[string]any{"name": "wpc-top"}, "value": 1000,
+		}},
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "scheduling.k8s.io/v1", "kind": "PriorityClass",
+			"metadata": map[string]any{"name": "k8s-mid"}, "value": 500,
+		}},
+		// Configuration at t0 followed by post-t0 Deleted event -> must keep t0 Configuration!
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration",
+			"fairSharing": map[string]any{"enable": true},
+		}},
+		{"timestamp": tLater, "eventType": "Deleted", "payload": map[string]any{
+			"apiVersion": "config.kueue.x-k8s.io/v1beta2", "kind": "Configuration",
+		}},
+	})
+	// PodGroup where member 0 has Admitted + K8s PC (500) and NO pod-group-total-count,
+	// while member 1 has NotAdmitted + WPC (1000) + pod-group-total-count="2".
+	podPG0 := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{
+			"name": "pg-rank-0", "namespace": "team-a", "creationTimestamp": t0,
+			"labels":      map[string]any{"kueue.x-k8s.io/queue-name": "lq", "kueue.x-k8s.io/pod-group-name": "pg-rank"},
+			"annotations": map[string]any{"kueue-optimizer.gke.io/pod-execution-time-seconds": "30"},
+		},
+		"spec": map[string]any{
+			"priorityClassName": "k8s-mid",
+			"containers":        []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+		},
+	}
+	podPG1 := map[string]any{
+		"apiVersion": "v1", "kind": "Pod",
+		"metadata": map[string]any{
+			"name": "pg-rank-1", "namespace": "team-a", "creationTimestamp": t0,
+			"labels": map[string]any{
+				"kueue.x-k8s.io/queue-name":     "lq",
+				"kueue.x-k8s.io/pod-group-name": "pg-rank",
+				"kueue.x-k8s.io/priority-class": "wpc-top",
+			},
+			"annotations": map[string]any{
+				"kueue.x-k8s.io/pod-group-total-count":              "2",
+				"kueue-optimizer.gke.io/pod-execution-time-seconds": "30",
+			},
+		},
+		"spec": map[string]any{
+			"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+		},
+	}
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "workloadState": "Admitted", "payload": map[string]any{"objectKind": "Pod", "name": "pg-rank-0", "namespace": "team-a", "localQueueName": "lq", "object": podPG0}},
+		{"timestamp": t0, "eventType": "New", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "Pod", "name": "pg-rank-1", "namespace": "team-a", "localQueueName": "lq", "object": podPG1}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	if a.KueueConfiguration == nil {
+		t.Errorf("post-t0 Configuration Deleted event wiped out t0 KueueConfiguration")
+	}
+	if len(a.UnadmittedWFs) != 1 {
+		t.Fatalf("expected PodGroup backfilled to NotAdmitted in UnadmittedWFs, got unadmitted=%d", len(a.UnadmittedWFs))
+	}
+	pg := a.UnadmittedWFs[0]
+	if pg.PriorityClass != "wpc-top" || pg.PriorityValue != 1000 || pg.PriorityKind != "WPC" {
+		t.Errorf("PodGroup failed to upgrade PriorityClass -> WPC: got (%q, %d, %q)", pg.PriorityClass, pg.PriorityValue, pg.PriorityKind)
+	}
+	if pg.PGTotalCount == nil || *pg.PGTotalCount != 2 {
+		t.Errorf("PodGroup failed to backfill PGTotalCount=2 from later member: got %v", pg.PGTotalCount)
+	}
+
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	if strings.Contains(md, "|  |") {
+		t.Errorf("empty-resourceGroups ClusterQueue rendered malformed GFM empty column '|  |':\n%s", md)
+	}
+	if !strings.Contains(md, "| `cq-empty-rg` |") {
+		t.Errorf("expected cq-empty-rg row in ClusterQueue table")
+	}
+}

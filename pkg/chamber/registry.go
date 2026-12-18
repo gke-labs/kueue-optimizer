@@ -32,6 +32,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -138,24 +139,37 @@ func listRegistryImagesWithClient(ctx context.Context, client *http.Client, base
 
 	var entries []RegistryImageEntry
 	for _, repo := range catalog.Repositories {
-		var tags []string
 		tCtx, tCancel := context.WithTimeout(ctx, 10*time.Second)
 		tReq, err := http.NewRequestWithContext(tCtx, http.MethodGet, fmt.Sprintf("%s/v2/%s/tags/list", cleanBase, repo), nil)
-		if err == nil {
-			if tResp, tErr := client.Do(tReq); tErr == nil {
-				tBody, _ := io.ReadAll(tResp.Body)
-				_ = tResp.Body.Close()
-				if tResp.StatusCode >= 200 && tResp.StatusCode < 300 {
-					var td struct {
-						Tags []string `json:"tags"`
-					}
-					if json.Unmarshal(tBody, &td) == nil {
-						tags = td.Tags
-					}
-				}
-			}
+		if err != nil {
+			tCancel()
+			return nil, fmt.Errorf("build /v2/%s/tags/list request: %w", repo, err)
 		}
+		tResp, tErr := client.Do(tReq)
+		if tErr != nil {
+			tCancel()
+			return nil, fmt.Errorf("GET /v2/%s/tags/list: %w", repo, tErr)
+		}
+		tBody, rErr := io.ReadAll(tResp.Body)
+		_ = tResp.Body.Close()
 		tCancel()
+		if rErr != nil {
+			return nil, fmt.Errorf("read /v2/%s/tags/list response: %w", repo, rErr)
+		}
+		if tResp.StatusCode == http.StatusNotFound {
+			// Repository deleted/GC'd between /v2/_catalog and /v2/<repo>/tags/list.
+			continue
+		}
+		if tResp.StatusCode < 200 || tResp.StatusCode >= 300 {
+			return nil, fmt.Errorf("GET /v2/%s/tags/list returned HTTP %d", repo, tResp.StatusCode)
+		}
+		var td struct {
+			Tags []string `json:"tags"`
+		}
+		if err := json.Unmarshal(tBody, &td); err != nil {
+			return nil, fmt.Errorf("decode /v2/%s/tags/list: %w", repo, err)
+		}
+		tags := td.Tags
 		slices.Sort(tags)
 		for _, t := range tags {
 			digest, _ := fetchRegistryManifestDigestWithClient(ctx, client, cleanBase, repo, t)
@@ -285,6 +299,30 @@ func assignRegistryPortsFromServices(svcList *corev1.ServiceList, mgrs []*Chambe
 		mgr.setRegistryPort(chosen, true)
 	}
 	return nil
+}
+
+// AdoptExistingRegistryNodePort inspects only this chamber's own kwok-registry Service
+// (never listing unrelated namespaces' Services or printing collision warnings) and updates
+// the manager's effective registry port if a NodePort is already assigned.
+func (m *ChamberManager) AdoptExistingRegistryNodePort(ctx context.Context) int {
+	curPort := m.EffectiveRegistryPort()
+	host, err := m.EnsureHostClient()
+	if err != nil || host == nil || host.Clientset() == nil {
+		return curPort
+	}
+	svcCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	svc, err := host.Clientset().CoreV1().Services(m.ChamberNamespace).Get(svcCtx, "kwok-registry", metav1.GetOptions{})
+	cancel()
+	if err != nil || svc == nil {
+		return curPort
+	}
+	for _, p := range svc.Spec.Ports {
+		if p.NodePort > 0 {
+			m.setRegistryPort(int(p.NodePort), true)
+			return int(p.NodePort)
+		}
+	}
+	return curPort
 }
 
 // ResolveClusterRegistryPort inspects all host Services to reuse an existing kwok-registry NodePort

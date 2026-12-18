@@ -208,8 +208,12 @@ func ComputeExactWorkloadWaitTimes(
 				continue
 			}
 			if tAdmit > endEpoch+1e-6 {
-				if workloadWasPreemptedOrRequeued(wl) && tCreated <= endEpoch+1e-6 {
-					excludedPreempted++
+				if tCreated <= endEpoch+1e-6 {
+					if workloadWasPreemptedOrRequeued(wl) {
+						excludedPreempted++
+					} else {
+						excludedNotAdmitted++
+					}
 				}
 				continue
 			}
@@ -315,9 +319,15 @@ func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, 
 	}
 	summary := &StarvationSummary{}
 	for _, wl := range iterDeduplicatedTypedWorkloads(snap.Workloads) {
-		if hasTypedConditionTrue(wl.Status.Conditions, "Admitted") ||
-			hasTypedConditionTrue(wl.Status.Conditions, "Finished") {
-			continue
+		if cAdm := getTypedCondition(wl.Status.Conditions, "Admitted"); cAdm != nil && cAdm.Status == metav1.ConditionTrue {
+			if tAdm, okAdm := timeToEpoch(cAdm.LastTransitionTime.Time); !okAdm || tAdm <= endEpoch+1e-6 {
+				continue
+			}
+		}
+		if cFin := getTypedCondition(wl.Status.Conditions, "Finished"); cFin != nil && cFin.Status == metav1.ConditionTrue {
+			if tFin, okFin := timeToEpoch(cFin.LastTransitionTime.Time); !okFin || tFin <= endEpoch+1e-6 {
+				continue
+			}
 		}
 		if wl.Spec.Active != nil && !*wl.Spec.Active {
 			continue

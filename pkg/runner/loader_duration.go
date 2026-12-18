@@ -197,7 +197,7 @@ func applyMissingDurationPolicy(
 				alreadySeen := false
 				if wInfo.CreationEpoch != nil && *wInfo.CreationEpoch > 0 {
 					for _, swCE := range seenSWCreationEpochs[okKey] {
-						if swCE <= 0 || math.Abs(swCE-*wInfo.CreationEpoch) <= 0.5 {
+						if swCE <= 0 || math.Abs(swCE-*wInfo.CreationEpoch) <= 2.0 {
 							alreadySeen = true
 							break
 						}

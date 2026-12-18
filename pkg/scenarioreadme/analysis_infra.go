@@ -244,9 +244,13 @@ func parseInfraEvents(
 			}
 			applyInfraMapEvent(out.lqsByKey, schema.NamespaceNameKey{Namespace: ns, Name: name}, name != "", evType, pl, inInitialWindow)
 		case "Configuration":
-			if evType == "Deleted" {
-				out.kueueConfiguration = nil
-			} else if evType == "New" || evType == "Update" || evType == "" {
+			if inInitialWindow {
+				if evType == "Deleted" {
+					out.kueueConfiguration = nil
+				} else if evType == "New" || evType == "Update" || evType == "" {
+					out.kueueConfiguration = pl
+				}
+			} else if (evType == "New" || evType == "Update" || evType == "") && out.kueueConfiguration == nil {
 				out.kueueConfiguration = pl
 			}
 		case "Pod":

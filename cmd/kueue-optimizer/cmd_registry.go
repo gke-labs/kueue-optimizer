@@ -145,7 +145,7 @@ func runRegistryGCAndPrint(ctx context.Context, mgr *chamber.ChamberManager, std
 func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	asJSON := false
 	const usage = "Usage:\n  kueue-optimizer registry status [flags]"
-	return withRegistryManager(ctx, "registry status", usage, "", true, args, stdout, stderr,
+	return withRegistryManager(ctx, "registry status", usage, "", false, args, stdout, stderr,
 		func(fs *cliFlagSet) {
 			fs.BoolVar(&asJSON, "json", false, "Emit machine-readable JSON output")
 		},
@@ -156,28 +156,30 @@ func runRegistryStatus(ctx context.Context, args []string, stdout, stderr io.Wri
 }
 
 func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManager, asJSON bool, stdout, stderr io.Writer) int {
+	emitErr := func(errMsg string) int {
+		if asJSON {
+			raw, _ := json.MarshalIndent(map[string]any{
+				"namespace": mgr.ChamberNamespace,
+				"running":   false,
+				"error":     errMsg,
+			}, "", "  ")
+			fmt.Fprintln(stdout, string(raw))
+		} else {
+			fmt.Fprintf(stderr, "ERROR: %s\n", errMsg)
+		}
+		return 1
+	}
+
 	host, err := mgr.EnsureHostClient()
 	if err != nil {
-		fmt.Fprintf(stderr, "ERROR: %v\n", err)
-		return 1
+		return emitErr(err.Error())
 	}
 	depCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	dep, depErr := host.GetDeployment(depCtx, mgr.ChamberNamespace, "kwok-registry")
 	cancel()
 	if depErr != nil {
 		if !apierrors.IsNotFound(depErr) {
-			errMsg := fmt.Sprintf("failed to query kwok-registry deployment in namespace '%s': %v", mgr.ChamberNamespace, depErr)
-			if asJSON {
-				raw, _ := json.MarshalIndent(map[string]any{
-					"namespace": mgr.ChamberNamespace,
-					"running":   false,
-					"error":     errMsg,
-				}, "", "  ")
-				fmt.Fprintln(stdout, string(raw))
-			} else {
-				fmt.Fprintf(stderr, "ERROR: %s\n", errMsg)
-			}
-			return 1
+			return emitErr(fmt.Sprintf("failed to query kwok-registry deployment in namespace '%s': %v", mgr.ChamberNamespace, depErr))
 		}
 		dep = nil
 	}
@@ -196,11 +198,16 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 		return 1
 	}
 
+	regPort := mgr.AdoptExistingRegistryNodePort(ctx)
 	readyReplicas := int(dep.Status.ReadyReplicas)
-	memUsage, memErr := mgr.GetChamberRegistryMemoryUsage(ctx)
+	var (
+		memUsage *chamber.RegistryMemoryUsage
+		memErr   error
+		listErr  error
+	)
 	images := []chamber.RegistryImageEntry{}
-	var listErr error
 	if readyReplicas > 0 {
+		memUsage, memErr = mgr.GetChamberRegistryMemoryUsage(ctx)
 		listed, lErr := mgr.ListChamberRegistryImages(ctx)
 		if lErr != nil {
 			listErr = lErr
@@ -209,7 +216,6 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 		}
 	}
 
-	regPort := mgr.EffectiveRegistryPort()
 	if asJSON {
 		var memJSON any = map[string]any{}
 		if memUsage != nil {

@@ -199,11 +199,18 @@ func TestSessionSubdirAndCollisionHandling(t *testing.T) {
 	if cfg1.ExecutionTimeFile != extExec {
 		t.Errorf("external ExecutionTimeFile should not be rebased: got %q, want %q", cfg1.ExecutionTimeFile, extExec)
 	}
+	wantDict1 := filepath.Join(filepath.Dir(dictPath), "dict-scrape-20261209T153000Z.txt")
+	if cfg1.DictionaryFile != wantDict1 {
+		t.Errorf("DictionaryFile #1 = %q, want per-session %q", cfg1.DictionaryFile, wantDict1)
+	}
 
-	// Second call at the exact same UTC second must allocate -1 instead of colliding.
+	// Second call at the exact same UTC second must allocate -1 for BOTH session subdir and dictionary
+	// so restarts on persistent volumes never overwrite earlier per-session dictionaries.
 	cfg2, _, _, err := parseFlags("cluster-scraper", []string{
 		"--output-dir", baseDir,
 		"--session-subdir",
+		"--hash-names",
+		"--dictionary-file", dictPath,
 	}, &stderr)
 	if err != nil {
 		t.Fatalf("parseFlags #2 failed: %v", err)
@@ -214,6 +221,10 @@ func TestSessionSubdirAndCollisionHandling(t *testing.T) {
 	wantDir2 := filepath.Join(baseDir, "scrape-20261209T153000Z-1")
 	if cfg2.OutputDir != wantDir2 {
 		t.Fatalf("OutputDir #2 = %q, want %q", cfg2.OutputDir, wantDir2)
+	}
+	wantDict2 := filepath.Join(filepath.Dir(dictPath), "dict-scrape-20261209T153000Z-1.txt")
+	if cfg2.DictionaryFile != wantDict2 {
+		t.Errorf("DictionaryFile #2 = %q, want per-session %q", cfg2.DictionaryFile, wantDict2)
 	}
 
 	// Dictionary inside --output-dir must still be rejected with --session-subdir.

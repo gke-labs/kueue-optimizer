@@ -283,27 +283,33 @@ func TestChamberClientCloseIdleConnectionsUnwrapsWrappersAndStopsAPIRequestRecon
 	}
 }
 
-func TestHealthTrackingWatchWatchListBookmarkAndCleanEOF(t *testing.T) {
+func TestHealthTrackingWatchCleanEOFErrorAndRaceImmunity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. WatchList mode (SendInitialEvents=true): stays unhealthy until k8s.io/initial-events-end=true
-	// bookmark arrives, and drops back to unhealthy immediately on clean EOF (PF drop).
+	// 1. classicListWatch opts out of WatchList streaming so Reflector always finishes
+	// List -> store.Replace() before opening Watch (preventing SendInitialEvents=true races).
+	lw := &classicListWatch{}
+	if !lw.IsWatchListSemanticsUnSupported() {
+		t.Fatalf("expected classicListWatch.IsWatchListSemanticsUnSupported() == true")
+	}
+
+	// 2. Clean EOF (port-forward drop) and watch.Error clear healthy immediately.
 	ti := &trackedInformer{name: "pods", watchAttemptedCh: make(chan struct{})}
-	stopped := atomic.Bool{}
-	markHealthy := func(target *trackedInformer, gen uint64) {
-		if !stopped.Load() && target.watchGen.Load() == gen {
-			target.healthy.Store(true)
+	onTerminated := func(target *trackedInformer, hw *healthTrackingWatch, gen uint64) {
+		if target.watchGen.Load() == gen && target.activeWatch == hw {
+			target.healthy.Store(false)
+			target.activeWatch = nil
 		}
 	}
 
-	// Attempt 1: WatchList opens, sends ADDED, then closes with clean EOF BEFORE bookmark.
 	fake1 := watch.NewFake()
 	gen1 := ti.watchGen.Add(1)
-	hw1 := newHealthTrackingWatch(fake1, ti, gen1, true, markHealthy)
-	if ti.healthy.Load() {
-		t.Fatalf("WatchList mode must NOT mark healthy before initial-events-end bookmark")
-	}
+	hw1 := newHealthTrackingWatch(fake1, ti, gen1, onTerminated)
+	ti.activeWatch = hw1
+	ti.healthy.Store(true)
+	hw1.start()
+
 	fake1.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p1"}})
 	select {
 	case ev := <-hw1.ResultChan():
@@ -313,10 +319,11 @@ func TestHealthTrackingWatchWatchListBookmarkAndCleanEOF(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("timed out waiting for Added event")
 	}
-	if ti.healthy.Load() {
-		t.Fatalf("WatchList mode must remain unhealthy after ADDED before bookmark")
+	if !ti.healthy.Load() {
+		t.Fatalf("expected healthy=true while classic watch stream is active")
 	}
-	fake1.Stop() // clean EOF before bookmark
+	// Simulate clean port-forward EOF (channel closes without watch.Error / WatchErrorHandler).
+	fake1.Stop()
 	select {
 	case _, ok := <-hw1.ResultChan():
 		if ok {
@@ -326,62 +333,36 @@ func TestHealthTrackingWatchWatchListBookmarkAndCleanEOF(t *testing.T) {
 		t.Fatal("timed out waiting for clean EOF close")
 	}
 	if ti.healthy.Load() {
-		t.Fatalf("WatchList mode must stay unhealthy after pre-bookmark EOF")
-	}
-
-	// Attempt 2: WatchList receives initial-events-end bookmark -> stays unhealthy until
-	// handleWatch calls ResultChan() post-store.Replace -> healthy=true -> clean EOF -> healthy=false!
-	fake2 := watch.NewFake()
-	gen2 := ti.watchGen.Add(1)
-	hw2 := newHealthTrackingWatch(fake2, ti, gen2, true, markHealthy)
-	fake2.Action(watch.Bookmark, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			ResourceVersion: "42",
-			Annotations:     map[string]string{metav1.InitialEventsAnnotationKey: "true"},
-		},
-	})
-	select {
-	case ev := <-hw2.ResultChan():
-		if ev.Type != watch.Bookmark {
-			t.Fatalf("expected Bookmark event, got %v", ev.Type)
-		}
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for Bookmark event")
-	}
-	if ti.healthy.Load() {
-		t.Fatalf("WatchList mode must NOT mark healthy before Reflector.handleWatch resumes ResultChan() after store.Replace")
-	}
-	// Simulate Reflector.handleWatch calling ResultChan() after store.Replace completes.
-	_ = hw2.ResultChan()
-	deadlineHealthy := time.Now().Add(time.Second)
-	for !ti.healthy.Load() && time.Now().Before(deadlineHealthy) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !ti.healthy.Load() {
-		t.Fatalf("expected healthy=true once handleWatch called ResultChan() post-bookmark")
-	}
-	// Simulate clean port-forward drop (channel closes without watch.Error / WatchErrorHandler).
-	fake2.Stop()
-	select {
-	case _, ok := <-hw2.ResultChan():
-		if ok {
-			t.Fatalf("expected closed ResultChan after port-forward EOF")
-		}
-	case <-ctx.Done():
-		t.Fatal("timed out waiting for ResultChan close on EOF")
-	}
-	if ti.healthy.Load() {
 		t.Fatalf("expected healthy=false immediately upon clean EOF / port-forward drop")
 	}
 
-	// Attempt 3: WatchList receives watch.Error -> healthy=false immediately.
+	// 3. Pre-closed watch (immediate EOF before ResultChan is ever read) never stays healthy=true.
+	fakeClosed := watch.NewFake()
+	fakeClosed.Stop()
+	gen2 := ti.watchGen.Add(1)
+	hw2 := newHealthTrackingWatch(fakeClosed, ti, gen2, onTerminated)
+	ti.activeWatch = hw2
+	ti.healthy.Store(true)
+	hw2.start()
+	select {
+	case _, ok := <-hw2.ResultChan():
+		if ok {
+			t.Fatalf("expected closed ResultChan on immediate EOF")
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for immediate EOF close")
+	}
+	if ti.healthy.Load() {
+		t.Fatalf("expected healthy=false after immediate EOF (must never be clobbered back to true)")
+	}
+
+	// 4. watch.Error immediately clears healthy=false.
 	fake3 := watch.NewFake()
 	gen3 := ti.watchGen.Add(1)
-	hw3 := newHealthTrackingWatch(fake3, ti, gen3, false, markHealthy)
-	markHealthy(ti, gen3)
-	if !ti.healthy.Load() {
-		t.Fatalf("expected healthy=true in classic watch mode")
-	}
+	hw3 := newHealthTrackingWatch(fake3, ti, gen3, onTerminated)
+	ti.activeWatch = hw3
+	ti.healthy.Store(true)
+	hw3.start()
 	fake3.Error(&metav1.Status{Status: "Failure", Message: "expired"})
 	select {
 	case ev := <-hw3.ResultChan():
@@ -396,7 +377,46 @@ func TestHealthTrackingWatchWatchListBookmarkAndCleanEOF(t *testing.T) {
 	}
 	hw3.Stop()
 
-	// 2. Concurrent Stop() during Start() never leaves HasSynced()==true or IsHealthy()==true.
+	// 5. MarkUnhealthy() racing with an in-flight Watch() open bumps watchGen so the stale
+	// Watch() cannot overwrite healthy back to true when it returns!
+	csRace := fake.NewSimpleClientset(
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-race", Namespace: "default"}},
+	)
+	schemeRace := runtime.NewScheme()
+	dynRace := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(schemeRace, map[k8sschema.GroupVersionResource]string{
+		WorkloadV1Beta2GVR:     "WorkloadList",
+		ClusterQueueV1Beta2GVR: "ClusterQueueList",
+	})
+	inWatch := make(chan struct{})
+	releaseWatch := make(chan struct{})
+	var watchCalls atomic.Int32
+	csRace.PrependWatchReactor("pods", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		n := watchCalls.Add(1)
+		if n == 1 {
+			close(inWatch)
+			<-releaseWatch
+			return true, watch.NewFake(), nil
+		}
+		return true, nil, errors.New("block subsequent pod watch so stale gen cannot recover")
+	})
+	wcRace := NewClusterWatchCacheFromClients(csRace, dynRace, false)
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- wcRace.Start(ctx, 5*time.Second)
+	}()
+	<-inWatch
+	// Call MarkUnhealthy() BEFORE the first Watch() returns.
+	wcRace.MarkUnhealthy()
+	close(releaseWatch)
+	if err := <-startDone; err != nil {
+		t.Fatalf("wcRace.Start: %v", err)
+	}
+	defer wcRace.Stop()
+	if wcRace.podInf.healthy.Load() || wcRace.IsHealthy() {
+		t.Fatalf("stale Watch() returning after concurrent MarkUnhealthy() wrongly set healthy=true")
+	}
+
+	// 6. Concurrent Stop() during Start() never leaves HasSynced()==true or IsHealthy()==true.
 	cs := fake.NewSimpleClientset()
 	scheme := runtime.NewScheme()
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
@@ -488,5 +508,54 @@ func TestChamberClientTriggerReconnectRespectsCloseWhileWaitingOnLock(t *testing
 	}
 	if got := sfCalls.Load(); got != 1 {
 		t.Fatalf("singleflight triggerReconnect invoked reconnectFn %d times for 4 concurrent callers, want 1", got)
+	}
+
+	// Canceled caller must NOT poison a healthy waiter on reconnectMu.
+	inPoison := make(chan struct{})
+	var poisonCalls atomic.Int32
+	cc3, err := NewChamberClientFromConfig(&rest.Config{
+		Host: "https://127.0.0.1:16496",
+	}, func(rctx context.Context) error {
+		n := poisonCalls.Add(1)
+		if n == 1 {
+			close(inPoison)
+			<-rctx.Done()
+			return rctx.Err()
+		}
+		return rctx.Err()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cc3.Close()
+
+	// Pre-canceled ctx fast-fails without invoking reconnectFn.
+	preCanceled, cancelPre := context.WithCancel(context.Background())
+	cancelPre()
+	if err := cc3.triggerReconnect(preCanceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled triggerReconnect err = %v, want context.Canceled", err)
+	}
+	if got := poisonCalls.Load(); got != 0 {
+		t.Fatalf("pre-canceled triggerReconnect invoked reconnectFn %d times, want 0", got)
+	}
+
+	ctxShort, cancelShort := context.WithCancel(context.Background())
+	errShortCh := make(chan error, 1)
+	go func() { errShortCh <- cc3.triggerReconnect(ctxShort) }()
+	<-inPoison
+
+	errHealthyCh := make(chan error, 1)
+	go func() { errHealthyCh <- cc3.triggerReconnect(context.Background()) }()
+	time.Sleep(30 * time.Millisecond)
+	cancelShort()
+
+	if err := <-errShortCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("short caller err = %v, want context.Canceled", err)
+	}
+	if err := <-errHealthyCh; err != nil {
+		t.Fatalf("healthy waiter was poisoned by canceled caller's error: %v", err)
+	}
+	if got := poisonCalls.Load(); got != 2 {
+		t.Fatalf("expected healthy waiter to retry reconnect after canceled leader (calls=%d, want 2)", got)
 	}
 }

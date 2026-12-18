@@ -261,6 +261,7 @@ type workloadExecState struct {
 	lastRecordedAdmittedTime           time.Time
 	lastRecordedAdmittedInterruptCount int
 	lastInterruptTime                  time.Time
+	lastRevocationTime                 time.Time
 	lastAccumulatedPastSec             int32
 	sawNotAdmittedSinceInterrupt       bool
 	lastAdmittedCluster                string

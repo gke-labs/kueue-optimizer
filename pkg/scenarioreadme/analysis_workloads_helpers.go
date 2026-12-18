@@ -319,6 +319,34 @@ func buildParsedWorkload(execIndex *schema.ExecutionTimeIndex, p buildWorkloadPa
 	}, nil
 }
 
+func prioritySourceRank(explicit bool, prioKind string) int {
+	if !explicit {
+		return 0
+	}
+	switch prioKind {
+	case "WPC":
+		return 3
+	case "PriorityClass":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func parsePodGroupTotalCount(annotations, labels map[string]any) *int {
+	pgTotRaw := strings.TrimSpace(firstNonEmpty(
+		annotations["kueue.x-k8s.io/pod-group-total-count"],
+		labels["kueue.x-k8s.io/pod-group-total-count"],
+	))
+	if pgTotRaw == "" {
+		return nil
+	}
+	if n, err := strconv.Atoi(pgTotRaw); err == nil {
+		return &n
+	}
+	return nil
+}
+
 func handlePodGroupMemberEvent(
 	state *workflowParseState,
 	execIndex *schema.ExecutionTimeIndex,
@@ -409,11 +437,19 @@ func handlePodGroupMemberEvent(
 		if existingPG.LocalQueue == "<none>" && lqName != "<none>" {
 			existingPG.LocalQueue = lqName
 		}
-		if !existingPG.PriorityExplicit && pcExplicit {
+		if wlState == "NotAdmitted" {
+			existingPG.WorkloadState = "NotAdmitted"
+		}
+		if existingPG.PGTotalCount == nil {
+			if pgTotCnt := parsePodGroupTotalCount(annotations, labels); pgTotCnt != nil {
+				existingPG.PGTotalCount = pgTotCnt
+			}
+		}
+		if prioritySourceRank(pcExplicit, pcKind) > prioritySourceRank(existingPG.PriorityExplicit, existingPG.PriorityKind) {
 			existingPG.PriorityClass = pcName
 			existingPG.PriorityValue = pcVal
 			existingPG.PriorityKind = pcKind
-			existingPG.PriorityExplicit = true
+			existingPG.PriorityExplicit = pcExplicit
 		}
 		return nil
 	}
@@ -427,16 +463,7 @@ func handlePodGroupMemberEvent(
 	state.podToPGKey[schema.NamespaceNameKey{Namespace: wfNS, Name: wfName}] = pgKey
 	state.activeTopWorkflows[wfKey] = evCreationEp
 
-	pgTotRaw := strings.TrimSpace(firstNonEmpty(
-		annotations["kueue.x-k8s.io/pod-group-total-count"],
-		labels["kueue.x-k8s.io/pod-group-total-count"],
-	))
-	var pgTotCnt *int
-	if pgTotRaw != "" {
-		if n, err := strconv.Atoi(pgTotRaw); err == nil {
-			pgTotCnt = &n
-		}
-	}
+	pgTotCnt := parsePodGroupTotalCount(annotations, labels)
 
 	parsedPG, err := buildParsedWorkload(execIndex, buildWorkloadParams{
 		name:             pgName,

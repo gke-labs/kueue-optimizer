@@ -236,7 +236,7 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
 	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash in denylist mode when --hash-names or --full-anonymization is enabled (may be repeated; incompatible with --hash-all-labels/--allow-plain-labels/--hash-label-keys)")
 	fs.StringVar(&outputDir, "output-dir", ".", "Directory where infra.json, workflows.json, and execution-time.json are created")
-	fs.BoolVar(&sessionSubdir, "session-subdir", false, "Create a unique UTC timestamped subdirectory (scrape-YYYYMMDDTHHMMSSZ) inside --output-dir for each run so Pod restarts or repeated runs on a persistent volume never truncate earlier traces")
+	fs.BoolVar(&sessionSubdir, "session-subdir", false, "Create a unique UTC timestamped subdirectory (scrape-YYYYMMDDTHHMMSSZ) inside --output-dir (and suffix --dictionary-file with the session name) for each run so Pod restarts or repeated runs on persistent volumes never truncate earlier traces or dictionaries")
 	fs.StringVar(&checkReadyFile, "check-ready-file", "", "Probe whether the readiness marker file written via KUEUE_OPTIMIZER_READY_FILE exists and reports ready=true, then exit 0 (ready) or 1 (not ready); intended for Kubernetes readinessProbe on shell-less images")
 	fs.StringVar(&infraFile, "infra-file", "infra.json", "Path (or filename in --output-dir) for infrastructure & pod scrape events")
 	fs.StringVar(&workflowsFile, "workflows-file", "workflows.json", "Path (or filename in --output-dir) for workflow creation/update events")
@@ -378,8 +378,9 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 }
 
 // applySessionSubdir creates a unique UTC timestamped subdirectory inside cfg.OutputDir
-// when cfg.SessionSubdir is enabled and rebases trace output paths inside cfg.OutputDir
-// into that session directory so restarts never truncate earlier captures.
+// when cfg.SessionSubdir is enabled, rebases trace output paths inside cfg.OutputDir into
+// that session directory, and suffixes cfg.DictionaryFile (when set) with the session name
+// so Pod restarts never truncate earlier traces or overwrite earlier per-session dictionaries.
 func applySessionSubdir(cfg *Config, now time.Time) error {
 	if cfg == nil || !cfg.SessionSubdir {
 		return nil
@@ -393,6 +394,7 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 	}
 	prefix := "scrape-" + now.UTC().Format("20060102T150405Z")
 	var sessionDir string
+	var sessionName string
 	for attempt := 0; attempt < 1000; attempt++ {
 		name := prefix
 		if attempt > 0 {
@@ -402,6 +404,7 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 		err := os.Mkdir(cand, 0o755)
 		if err == nil {
 			sessionDir = cand
+			sessionName = name
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
@@ -424,6 +427,34 @@ func applySessionSubdir(cfg *Config, now time.Time) error {
 	cfg.InfraFile = rebase(cfg.InfraFile)
 	cfg.WorkflowsFile = rebase(cfg.WorkflowsFile)
 	cfg.ExecutionTimeFile = rebase(cfg.ExecutionTimeFile)
+	if cfg.DictionaryFile != "" {
+		dictDir := filepath.Dir(cfg.DictionaryFile)
+		dictBase := filepath.Base(cfg.DictionaryFile)
+		ext := filepath.Ext(dictBase)
+		stem := strings.TrimSuffix(dictBase, ext)
+		if stem == "" {
+			stem = dictBase
+			ext = ""
+		}
+		var sessionDict string
+		for attempt := 0; attempt < 1000; attempt++ {
+			candName := fmt.Sprintf("%s-%s%s", stem, sessionName, ext)
+			if attempt > 0 {
+				candName = fmt.Sprintf("%s-%s-%d%s", stem, sessionName, attempt, ext)
+			}
+			cand := filepath.Join(dictDir, candName)
+			if _, statErr := os.Lstat(cand); errors.Is(statErr, os.ErrNotExist) {
+				sessionDict = cand
+				break
+			} else if statErr != nil {
+				return fmt.Errorf("check session dictionary path %s: %w", cand, statErr)
+			}
+		}
+		if sessionDict == "" {
+			return fmt.Errorf("failed to allocate unique session dictionary file alongside %s", cfg.DictionaryFile)
+		}
+		cfg.DictionaryFile = sessionDict
+	}
 	cfg.OutputDir = sessionDir
 	return nil
 }

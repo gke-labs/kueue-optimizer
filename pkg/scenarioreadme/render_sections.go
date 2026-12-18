@@ -256,16 +256,24 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 
 	md = append(md, "#### ClusterQueue Quotas, Preemption & Fair-Sharing Configuration", "")
 	if len(a.CQsByName) > 0 {
-		resHdrParts := make([]string, len(quotaResOrdered))
-		resSepParts := make([]string, len(quotaResOrdered))
-		for i, rk := range quotaResOrdered {
-			resHdrParts[i] = fmt.Sprintf("Nominal `%s`", rk)
-			resSepParts[i] = "---:"
+		hasQuotaCols := len(quotaResOrdered) > 0
+		if hasQuotaCols {
+			resHdrParts := make([]string, len(quotaResOrdered))
+			resSepParts := make([]string, len(quotaResOrdered))
+			for i, rk := range quotaResOrdered {
+				resHdrParts[i] = fmt.Sprintf("Nominal `%s`", rk)
+				resSepParts[i] = "---:"
+			}
+			md = append(md,
+				fmt.Sprintf("| ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | %s | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |", strings.Join(resHdrParts, " | ")),
+				fmt.Sprintf("| :--- | :--- | :--- | :---: | :--- | %s | :--- | :--- |", strings.Join(resSepParts, " | ")),
+			)
+		} else {
+			md = append(md,
+				"| ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |",
+				"| :--- | :--- | :--- | :---: | :--- | :--- | :--- |",
+			)
 		}
-		md = append(md,
-			fmt.Sprintf("| ClusterQueue | Cohort | Queueing Strategy | FS Weight | Flavors | %s | Borrowing / Lending Limits | Preemption Policy (`withinCQ` / `reclaim` / `borrow`) |", strings.Join(resHdrParts, " | ")),
-			fmt.Sprintf("| :--- | :--- | :--- | :---: | :--- | %s | :--- | :--- |", strings.Join(resSepParts, " | ")),
-		)
 
 		totalNomAcrossAll := make(map[string]float64)
 		for _, chName := range slices.Sorted(maps.Keys(cohortRGCache)) {
@@ -334,23 +342,34 @@ func renderKueueSetupSection(a *ScenarioAnalysis, cqRGCache map[string]RGTotals,
 			preStr := fmt.Sprintf("`%s` / `%s` / `%s`", wCQ, rec, bwc)
 			flvStr := joinCodeList(rg.FlavorsUsed, "—")
 
-			md = append(md, fmt.Sprintf(
-				"| `%s` | %s | `%s` | `%s` | %s | %s | %s | %s |",
-				cqName, cRef, qStrat, fsW, flvStr, strings.Join(nomCells, " | "), blStr, preStr,
-			))
+			if hasQuotaCols {
+				md = append(md, fmt.Sprintf(
+					"| `%s` | %s | `%s` | `%s` | %s | %s | %s | %s |",
+					cqName, cRef, qStrat, fsW, flvStr, strings.Join(nomCells, " | "), blStr, preStr,
+				))
+			} else {
+				md = append(md, fmt.Sprintf(
+					"| `%s` | %s | `%s` | `%s` | %s | %s | %s |",
+					cqName, cRef, qStrat, fsW, flvStr, blStr, preStr,
+				))
+			}
 		}
 
-		totCells := make([]string, len(quotaResOrdered))
-		for i, rk := range quotaResOrdered {
-			tVal := totalNomAcrossAll[rk]
-			cCap := a.ClusterCap[rk]
-			pctS := ""
-			if cCap > 0 {
-				pctS = fmt.Sprintf(" (%.1f%% of cluster)", 100.0*tVal/cCap)
+		if hasQuotaCols {
+			totCells := make([]string, len(quotaResOrdered))
+			for i, rk := range quotaResOrdered {
+				tVal := totalNomAcrossAll[rk]
+				cCap := a.ClusterCap[rk]
+				pctS := ""
+				if cCap > 0 {
+					pctS = fmt.Sprintf(" (%.1f%% of cluster)", 100.0*tVal/cCap)
+				}
+				totCells[i] = fmt.Sprintf("**%s**%s", FmtQuantity(tVal, rk), pctS)
 			}
-			totCells[i] = fmt.Sprintf("**%s**%s", FmtQuantity(tVal, rk), pctS)
+			md = append(md, fmt.Sprintf("| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | %s | — | — |", strings.Join(totCells, " | ")), "")
+		} else {
+			md = append(md, "")
 		}
-		md = append(md, fmt.Sprintf("| **Total Nominal Quota (CQs + Cohort)** | — | — | — | — | %s | — | — |", strings.Join(totCells, " | ")), "")
 	} else {
 		md = append(md, "*(No `ClusterQueue` objects defined in `infra.json`.)*", "")
 	}

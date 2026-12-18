@@ -3,12 +3,11 @@ name: multikueue-chambers
 description: >-
   Spin up, connect, operate, and aggregate statistics across a MultiKueue
   federation of isolated kueue-optimizer chambers (1 management chamber + N worker
-  chambers) using `./bin/kueue-optimizer multikueue-demo`, `pkg/chamber`, and
+  chambers) using `./bin/kueue-optimizer testrunner`, `pkg/chamber`, and
   `./bin/kueue-optimizer multikueue-metrics`. Use whenever setting up or
   testing MultiKueue job dispatching across management and worker clusters,
-  verifying cross-chamber kubeconfig connectivity, submitting custom JobSets
-  through a management LocalQueue to worker chambers, or aggregating worker
-  fleet metrics.
+  verifying cross-chamber kubeconfig connectivity, replaying multi-cluster
+  scenarios, or aggregating worker fleet metrics.
 ---
 
 # MultiKueue Multi-Chamber Federation (`kueue-optimizer`)
@@ -41,28 +40,22 @@ Every **`kueue-optimizer` chamber** runs a complete virtual control plane in its
 
 ## 2. Spin Up & Wire 1 Management + N Worker Chambers
 
-### Option A: Single-Command Setup (`--setup-only`) for Custom Experiments
+### Option A: Replay or Stage a MultiKueue Scenario (`kueue-optimizer testrunner`)
 
-Use `--setup-only` to deploy all `1 + N` chambers in parallel, configure nodes/queues on workers, connect all workers to management, verify `Active=True` connectivity, and keep the chambers running so you can submit custom `JobSet`s to the management cluster:
+Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `./bin/kueue-optimizer testrunner`. Use `--no-cleanup` to keep the chambers running afterwards for inspection or custom workload submission:
 
 ```bash
 make build-cli
 
-# Deploy & connect 1 management chamber + 3 worker chambers (8 x 4 CPU nodes each):
-./bin/kueue-optimizer multikueue-demo \
-  --setup-only \
-  --workers 3 \
-  --nodes 8 \
-  --node-cpu 4 \
-  --node-memory-gb 16 \
+# Replay a 1-manager + 2-worker MultiKueue scenario and keep chambers running for inspection:
+./bin/kueue-optimizer testrunner \
+  testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline \
   --namespace-prefix kueue-optimizer-mk \
-  --base-port 16443
-
-# Or via Make:
-make multikueue-setup WORKERS=3 NODES=8
+  --base-port 16443 \
+  --no-cleanup
 ```
 
-Verify connectivity and inspect the management & worker clusters. Because `multikueue-demo --setup-only` (and `testrunner --no-cleanup`) calls `federation.Close()` on exit, it closes its background `kubectl port-forward` processes when the command finishes — **restart `make port-forward` for each chamber you want to reach locally** (in separate terminals) before running `kubectl`:
+Verify connectivity and inspect the management & worker clusters. Because `testrunner --no-cleanup` calls `federation.Close()` on exit, it closes its in-process API-server port-forwards when the command finishes — **restart `make port-forward` for each chamber you want to reach locally** (in separate terminals) before running `kubectl`:
 
 ```bash
 # 1. Restart API-server port-forwards for management (and any worker you inspect locally):
@@ -99,7 +92,10 @@ defer federation.Close()
 
 workerNodes := make(map[string][]map[string]any, len(topology.Workers))
 for _, w := range topology.Workers {
-    nodes, _ := chamber.BuildWorkerChamberManifests(topology, w)
+    nodes, _, err := chamber.BuildWorkerChamberManifests(topology, w, true, 1)
+    if err != nil {
+        return err
+    }
     workerNodes[w.ClusterName] = nodes
 }
 
@@ -108,42 +104,20 @@ _, err = chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFeder
 })
 defer federation.CleanupChambers(ctx, true, 0)
 
-conn, err := chamber.ConfigureMultiKueueFederation(ctx, federation, chamber.ConfigureFederationOptions{})
-// Submit JobSets via federation.Manager.ApplyManifestsParallel(...)
+conn, err := chamber.ConfigureMultiKueueFederation(ctx, federation, chamber.ConfigureMultiKueueFederationOptions{})
+// Submit JobSets via federation.Manager.ChamberClient().ApplyManifestsParallel(...)
 // Monitor dispatch across workers via chamber.QueryMultiKueueStatus(ctx, federation, ...)
 ```
 
 ---
 
-## 3. Run `kueue-optimizer multikueue-demo` & Aggregate Worker Statistics
-
-### Synthetic MultiKueue Demo (`3` Workers × `8 × 4` CPU Nodes, `60` JobSets)
-
-```bash
-# Preview generated topology, MultiKueue CRs, worker nodes, and 60 JobSets offline:
-./bin/kueue-optimizer multikueue-demo --dry-run
-
-# Run full end-to-end MultiKueue demo (spins up 1 manager + 3 workers, submits 60 JobSets to manager,
-# watches execution across workers, aggregates worker + manager stats, and cleans up):
-./bin/kueue-optimizer multikueue-demo
-
-# Or via Make (customizing worker count, nodes, or JobSets):
-make multikueue-demo WORKERS=3 NODES=8 JOBSETS=60
-```
-
-Customizing images or cluster scale:
-
-```bash
-# Test a custom Kueue image on manager only vs. all chambers (pushed to each chamber's kwok-registry):
-./bin/kueue-optimizer multikueue-demo --manager-kueue-image my-kueue:dev --workers 3 --jobsets 60
-./bin/kueue-optimizer multikueue-demo --kueue-build-dir ./kueue --workers 3 --jobsets 60
-```
+## 3. Replay MultiKueue Scenarios & Aggregate Worker Statistics
 
 ### Standalone Worker Statistics Aggregation (`./bin/kueue-optimizer multikueue-metrics`)
 
-When running workloads manually against an active `--setup-only` or `--no-cleanup` federation, record `start_epoch` before submitting and `end_epoch` once workloads finish, then aggregate statistics across all worker chambers and the management chamber.
+When running workloads manually against an active `--no-cleanup` federation, record `start_epoch` before submitting and `end_epoch` once workloads finish, then aggregate statistics across all worker chambers and the management chamber.
 
-> **Port-forwarding requirement for Section 5:** `kueue-optimizer multikueue-metrics` auto-port-forwards each chamber's Prometheus when `--*-prometheus-url` is omitted, **but** Section 5 physical saturation fetches live `Node`/`Workload`/`Pod` snapshots via `client-go` using each chamber's `./kwok-<ns>.kubeconfig`. Because `--setup-only` / `--no-cleanup` stops API-server port-forwards on exit, either keep `make port-forward` running for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) before invoking `kueue-optimizer multikueue-metrics`, or supply pre-captured `--manager-snapshot-json` and `--worker-snapshot-jsons` — otherwise snapshot fetches fail silently and Section 5 reports empty saturation.
+> **Port-forwarding requirement for Section 5:** `kueue-optimizer multikueue-metrics` auto-port-forwards each chamber's Prometheus when `--*-prometheus-url` is omitted, **but** Section 5 physical saturation fetches live `Node`/`Workload`/`Pod` snapshots via `client-go` using each chamber's `./kwok-<ns>.kubeconfig`. Because `--no-cleanup` stops API-server port-forwards on exit, either keep `make port-forward` running for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) before invoking `kueue-optimizer multikueue-metrics`, or supply pre-captured `--manager-snapshot-json` and `--worker-snapshot-jsons` — otherwise snapshot fetches fail silently and Section 5 reports empty saturation.
 
 ```bash
 # Ensure `make port-forward` is active for mgr and each worker (or pass --*-snapshot-json):
@@ -167,7 +141,7 @@ Report sections produced:
 
 When capturing traces from a live MultiKueue federation (`scraper/`), pass `--cluster-name` per cluster (`management`, `worker-01`, ...) and `--kueue-namespace` if Kueue runs outside `kueue-system`. `cluster-scraper` scrapes `AdmissionCheck`, `MultiKueueConfig`, credential-free `MultiKueueCluster` (worker cluster name and sanitized metadata only — `spec.clusterSource` and `.status` are stripped, and Secrets, ClusterProfiles, tokens, and connection ConfigMaps are never read), scheduling-only `Configuration.multiKueue`, and cross-cluster workload linkage (`workloadName`, `prebuiltWorkloadName`, `assignedClusterName`, `nominatedClusterNames`, `multiKueueOrigin`, `multiKueueOriginUID`), while scoping `Namespace`/`LocalQueue`/workflow/per-pod output to Kueue's `managedJobsNamespaceSelector` and aggregating out-of-scope running pods per node into `infra-pods/unmanaged-pods-<node>` records with `aggregatedPodCount` per [`scraper/SCRAPER-SCHEMA.md`](../../scraper/SCRAPER-SCHEMA.md).
 
-If scraping chambers left alive by `--setup-only` or `--no-cleanup`, restart `make port-forward` for each target chamber first (e.g., `make port-forward NAMESPACE=kueue-optimizer-mk-mgr LOCAL_APISERVER_PORT=16443` and `NAMESPACE=kueue-optimizer-mk-worker-01 LOCAL_APISERVER_PORT=16444`):
+If scraping chambers left alive by `--no-cleanup`, restart `make port-forward` for each target chamber first (e.g., `make port-forward NAMESPACE=kueue-optimizer-mk-mgr LOCAL_APISERVER_PORT=16443` and `NAMESPACE=kueue-optimizer-mk-worker-01 LOCAL_APISERVER_PORT=16444`):
 
 ```bash
 ./scraper/cluster-scraper --kubeconfig kwok-kueue-optimizer-mk-mgr.kubeconfig --cluster-name management --output-dir ./traces/mgr
@@ -176,9 +150,9 @@ If scraping chambers left alive by `--setup-only` or `--no-cleanup`, restart `ma
 
 ### Replaying Multi-Cluster Scenarios with `kueue-optimizer testrunner` (`testscenarios/self-test-multikueue/`)
 
-Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `./bin/kueue-optimizer testrunner`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers, accepts `--base-prometheus-port` and `--base-registry-port` aliases matching `kueue-optimizer multikueue-demo`, bootstraps `t0` paired workloads/pods across management and workers, replays timed arrivals/outages/node failures, optionally captures synchronized scrapes (`--scrape-output-dir` alongside `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, plus optional per-cluster `--scrape-dictionary-file` resolved relative to `cwd` outside `--scrape-output-dir` as `<stem>.<cluster><suffix>`), and reports fleet + per-worker metrics (`--metrics-json-out`).
+Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `./bin/kueue-optimizer testrunner`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers, accepts `--base-prometheus-port` and `--base-registry-port` aliases, bootstraps `t0` paired workloads/pods across management and workers, replays timed arrivals/outages/node failures, optionally captures synchronized scrapes (`--scrape-output-dir` alongside `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, plus optional per-cluster `--scrape-dictionary-file` resolved relative to `cwd` outside `--scrape-output-dir` as `<stem>.<cluster><suffix>`), and reports fleet + per-worker metrics (`--metrics-json-out`).
 
-- **Prometheus scrape interval**: Just like single-chamber runs, `kueue-optimizer testrunner` auto-selects `2s` scraping on MultiKueue scenario directories when the planned replay is `<= 120s`, neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is explicitly set, and `--skip-chamber-deploy` is not used (longer replays and `kueue-optimizer multikueue-demo` keep `10s`; reused chambers keep their deployed interval).
+- **Prometheus scrape interval**: Just like single-chamber runs, `kueue-optimizer testrunner` auto-selects `2s` scraping on MultiKueue scenario directories when the planned replay is `<= 120s`, neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is explicitly set, and `--skip-chamber-deploy` is not used (longer replays keep `10s`; reused chambers keep their deployed interval).
 
 ```bash
 ./bin/kueue-optimizer testrunner \
@@ -208,22 +182,20 @@ For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding
 - **Mandatory Post-Run Hygiene**:
 
   ```bash
-  # Tear down federation chambers if left running (--setup-only / --no-cleanup):
-  ./bin/kueue-optimizer multikueue-demo --cleanup \
-    --namespace-prefix kueue-optimizer-mk --workers 3 --base-port 16443
-  # Or when custom namespaces were used:
-  ./bin/kueue-optimizer multikueue-demo --cleanup --workers 3 \
-    --manager-namespace <mgr-ns> --worker-namespaces <w1-ns>,<w2-ns>,<w3-ns>
-  # Or via Make:
-  make multikueue-demo-clean WORKERS=3
+  # Tear down federation chambers if left running (--no-cleanup):
+  ./bin/kueue-optimizer testrunner --cleanup \
+    testscenarios/self-test-multikueue/<scenario> \
+    --namespace-prefix kueue-optimizer-mk --base-port 16443
+  # Or remove individual chambers by namespace:
+  ./bin/kueue-optimizer chamber delete --namespace <chamber-ns>
   # Verify zero leftover chambers across all prefixes (including custom prefixes like mk01..mk30):
   kubectl get ns -l kueue-optimizer.gke.io/chamber=true
   ```
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
-| `MultiKueueCluster` `Active=False` (`no matches for kind ...`) | Manager `integrations.frameworks` enabled a CRD (`TrainJob`, `RayCluster`, `LeaderWorkerSet`) not installed in worker chambers | Use `schema.ChamberInstalledIntegrationFrameworks` via `CreateMultiKueueFederation` / `ChamberManagerOptions{KueueIntegrationsFrameworks: ...}` |
+| `MultiKueueCluster` `Active=False` (`no matches for kind ...`) | Manager `integrations.frameworks` enabled a CRD (`TrainJob`, `RayCluster`, `LeaderWorkerSet`) not installed in worker chambers | Use `schema.ChamberInstalledIntegrationFrameworks` via `CreateMultiKueueFederation` / `ChamberOptions{KueueIntegrationsFrameworks: ...}` |
 | `MultiKueueCluster` `Active=False` (`ClientConnectionFailed`) | Secret `kubeconfig` missing/malformed or points to `127.0.0.1` instead of service DNS | Confirm worker `external-kubeconfig` targets `https://kwok-kube-apiserver.<worker-ns>.svc:6443` and Secret key is `kubeconfig` in `kueue-system` |
 | Workloads admitted on manager then stuck / evicted remotely | Missing mirrored `Namespace` or `LocalQueue` name mismatch on worker | Ensure worker chamber defines identical `--workload-namespace` (`ai-lab`) and `--local-queue` (`ai-lab-lq`) |
 | JobSets remain `Pending` on all workers | Single JobSet requests exceed a worker's total CPU/RAM or single-node capacity | Keep each JobSet `<= min(worker_total_cpu, ...)` and each pod `<= node_cpu` / `node_memory_gb` |
-| Section 5 saturation shows `mgr_gc_recovered=0` and empty completed count | Missing `--manager-snapshot-json` / `--manager-kubeconfig` after MultiKueue deleted remote worker workloads, or closed port-forwards after `--setup-only` / `--no-cleanup` | Pass both `--manager-snapshot-json` / `--manager-kubeconfig` and worker snapshots/kubeconfigs to `kueue-optimizer multikueue-metrics`; when using `--*-kubeconfig`, first restart `make port-forward` for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) |
+| Section 5 saturation shows `mgr_gc_recovered=0` and empty completed count | Missing `--manager-snapshot-json` / `--manager-kubeconfig` after MultiKueue deleted remote worker workloads, or closed port-forwards after `--no-cleanup` | Pass both `--manager-snapshot-json` / `--manager-kubeconfig` and worker snapshots/kubeconfigs to `kueue-optimizer multikueue-metrics`; when using `--*-kubeconfig`, first restart `make port-forward` for the management and every worker chamber (`NAMESPACE=<ns> LOCAL_APISERVER_PORT=<port>`) |

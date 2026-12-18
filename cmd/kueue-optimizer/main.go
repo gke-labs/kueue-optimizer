@@ -13,8 +13,8 @@
 // limitations under the License.
 
 // Command kueue-optimizer provides the unified Go CLI for chamber lifecycle,
-// scenario replay, metrics reporting, synthetic demos, README generation,
-// manifest transforms, scenario suite generation, and offline verification.
+// scenario replay, metrics reporting, README generation, manifest transforms,
+// scenario suite generation, and offline verification.
 package main
 
 import (
@@ -39,8 +39,6 @@ Subcommands:
   registry            Manage per-chamber in-memory OCI image registry (status, stage, push, build-kueue, delete, gc, port-forward)
   metrics             Print single-chamber Kueue Prometheus catalog & saturation report
   multikueue-metrics  Aggregate Kueue Prometheus & saturation statistics across MultiKueue chambers
-  demo                Run the synthetic single-chamber Kueue demo
-  multikueue-demo     Run the synthetic 1-manager + N-worker MultiKueue federation demo
   scenario-readme     Generate or drift-check auto-generated scenario README.md summaries
   upstream-manifests  Transform upstream KWOK/Kueue/JobSet manifests and patch Kustomize namespaces
   gen-scenarios       Generate or drift-check deterministic scenario suites (sample-scrape, self-tests, self-tests-multikueue)
@@ -58,8 +56,6 @@ var rootSubcommands = map[string]subcommandHandler{
 	"registry":           runRegistryCmd,
 	"metrics":            runMetricsCmd,
 	"multikueue-metrics": runMultiKueueMetricsCmd,
-	"demo":               runDemoCmd,
-	"multikueue-demo":    runMultiKueueDemoCmd,
 	"scenario-readme":    runScenarioReadmeCmd,
 	"upstream-manifests": runUpstreamManifestsCmd,
 	"gen-scenarios":      runGenScenariosCmd,

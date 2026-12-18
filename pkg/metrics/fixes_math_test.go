@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
@@ -1106,7 +1107,97 @@ func TestPass5MetricsFixes(t *testing.T) {
 		t.Errorf("wait stats cross-section mismatch: %+v (want preempted=1, notAdmitted=1)", ws)
 	}
 	starv := ComputeStarvationSummary(snap, 100, 200)
-	if starv == nil || starv.UnadmittedCount != 1 {
-		t.Errorf("starvation boundary mismatch at tCreated==endEpoch: %+v (want UnadmittedCount=1)", starv)
+	// Both preemptReAdmitAfterEnd (re-admitted at t=201 > endEpoch) and unadmittedAtBoundary (created at t=200)
+	// were unadmitted at endEpoch=200.
+	if starv == nil || starv.UnadmittedCount != 2 {
+		t.Errorf("starvation boundary mismatch at endEpoch=200: %+v (want UnadmittedCount=2)", starv)
+	}
+	starvBoundaryOnly := ComputeStarvationSummary(&k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, unadmittedAtBoundary}}, 100, 200)
+	if starvBoundaryOnly == nil || starvBoundaryOnly.UnadmittedCount != 1 {
+		t.Errorf("starvation boundary mismatch at tCreated==endEpoch: %+v (want UnadmittedCount=1)", starvBoundaryOnly)
+	}
+}
+
+func TestPass6MetricsFixes(t *testing.T) {
+	// 1. (Item #6) Window boundary and interruption parity across Saturation, WaitStats, and Starvation:
+	//   (a) Workload created AFTER endEpoch -> Saturation returns out_of_window (not pending).
+	//   (b) Unadmitted workload with Evicted=False (Reason=Preempted) -> Saturation returns excluded_interrupted.
+	//   (c) Non-preempted workload created inside window and admitted AFTER endEpoch (no active pods):
+	//       - Saturation returns pending (not admitted_pending_pods),
+	//       - WaitStats increments ExcludedNotAdmittedCount,
+	//       - Starvation counts UnadmittedCount.
+	postWindowWL := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-post-window", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(210, 0).UTC())},
+	}
+	if cls := classifyTypedWorkloadForSaturation(&postWindowWL, nil, 100, 200); cls.Outcome != "out_of_window" {
+		t.Errorf("post-window workload classified as %q, want out_of_window", cls.Outcome)
+	}
+
+	evictedFalsePreempted := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-evicted-false-preempt", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(110, 0).UTC())},
+		Status: kueuev1beta2.WorkloadStatus{
+			Conditions: []metav1.Condition{
+				{Type: "Evicted", Status: metav1.ConditionFalse, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(140, 0).UTC())},
+				{Type: "Admitted", Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(time.Unix(140, 0).UTC())},
+			},
+		},
+	}
+	if cls := classifyTypedWorkloadForSaturation(&evictedFalsePreempted, nil, 100, 200); cls.Outcome != "excluded_interrupted" {
+		t.Errorf("unadmitted Evicted=False(Preempted) workload classified as %q, want excluded_interrupted", cls.Outcome)
+	}
+
+	admittedAfterEnd := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-admit-after-end", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(120, 0).UTC())},
+		Status: kueuev1beta2.WorkloadStatus{
+			Conditions: []metav1.Condition{
+				{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(205, 0).UTC())},
+			},
+		},
+	}
+	if cls := classifyTypedWorkloadForSaturation(&admittedAfterEnd, []*corev1.Pod{{Status: corev1.PodStatus{Phase: corev1.PodPending}}}, 100, 200); cls.Outcome != "pending" {
+		t.Errorf("workload admitted after endEpoch classified as %q, want pending (not admitted_pending_pods)", cls.Outcome)
+	}
+
+	snap := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{postWindowWL, admittedAfterEnd}}
+	ws := ComputeExactWorkloadWaitTimes(snap, 100, 200, nil)
+	if ws == nil || ws.ExcludedNotAdmittedCount != 1 || ws.ExcludedPreemptedCount != 0 {
+		t.Errorf("WaitStats for workload admitted after endEpoch = %+v, want ExcludedNotAdmittedCount=1", ws)
+	}
+	starv := ComputeStarvationSummary(snap, 100, 200)
+	if starv == nil || starv.UnadmittedCount != 1 || math.Abs(starv.MaxUnadmittedWaitSec-80.0) > 1e-6 {
+		t.Errorf("Starvation for workload admitted after endEpoch = %+v, want UnadmittedCount=1 MaxUnadmittedWaitSec=80", starv)
+	}
+
+	// 2. (Item #12) indexQuotaSeriesByResource must NOT insert an entity with only out-of-window or NaN samples.
+	end := 200.0
+	resMap, entitiesByRes := indexQuotaSeriesByResource([]Series{
+		{
+			Metric: map[string]string{"cluster_queue": "cq-live", "flavor": "f", "resource": "cpu"},
+			Values: []SamplePair{{150, "4"}},
+		},
+		{
+			Metric: map[string]string{"cluster_queue": "cq-out-of-window", "flavor": "f", "resource": "cpu"},
+			Values: []SamplePair{{50, "4"}, {250, "4"}},
+		},
+		{
+			Metric: map[string]string{"cluster_queue": "cq-nan-only", "flavor": "f", "resource": "cpu"},
+			Values: []SamplePair{{150, "NaN"}, {160, "+Inf"}},
+		},
+		{
+			Metric: map[string]string{"cluster_queue": "cq-ghost-res", "flavor": "f", "resource": "nvidia.com/gpu"},
+			Values: []SamplePair{{50, "8"}},
+		},
+	}, 100.0, "cluster_queue", &end, false, nil, false)
+	if _, ok := entitiesByRes["cpu"]["cq-live"]; !ok {
+		t.Errorf("expected cq-live in entitiesByRes[cpu]")
+	}
+	if _, leaked := entitiesByRes["cpu"]["cq-out-of-window"]; leaked {
+		t.Errorf("out-of-window CQ leaked into entitiesByRes[cpu]")
+	}
+	if _, leaked := entitiesByRes["cpu"]["cq-nan-only"]; leaked {
+		t.Errorf("NaN/Inf-only CQ leaked into entitiesByRes[cpu]")
+	}
+	if _, leaked := resMap["nvidia.com/gpu"]; leaked {
+		t.Errorf("out-of-window resource leaked into resMap")
 	}
 }

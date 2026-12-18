@@ -379,9 +379,19 @@ func matchInitialPodsToCandidates(
 			!scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}] &&
 			(pOName == "" || !scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pOName}]) {
 			newIdx := len(candidates)
+			origPNS := strings.TrimSpace(asString(pe.Payload["namespace"]))
+			if origPNS == "" {
+				origPNS = strings.TrimSpace(asString(asMap(pe.Payload["metadata"])["namespace"]))
+			}
+			if origPNS == "" {
+				origPNS = pe.Namespace
+			}
 			var wInfo *schema.WorkloadExecutionInfo
 			if execIndex != nil {
-				wInfo = execIndex.ByWorkloadName[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}]
+				wInfo = execIndex.ByWorkloadName[schema.NamespaceNameKey{Namespace: origPNS, Name: pWL}]
+				if wInfo == nil && origPNS != pe.Namespace {
+					wInfo = execIndex.ByWorkloadName[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pWL}]
+				}
 			}
 			kind := pOKind
 			if kind == "" {
@@ -397,7 +407,7 @@ func matchInitialPodsToCandidates(
 			}
 			candidates = append(candidates, &admittedInitialCandidate{
 				Namespace:         pe.Namespace,
-				OrigNamespace:     pe.Namespace,
+				OrigNamespace:     origPNS,
 				Kind:              kind,
 				Name:              name,
 				LocalQueueName:    lq,

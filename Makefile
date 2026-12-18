@@ -21,21 +21,12 @@ LOCAL_PROMETHEUS_PORT ?= 19090
 PROMETHEUS_SCRAPE_INTERVAL ?=
 ADHOC_ONLY ?= 0
 BUILD_ARGS ?=
-MULTIKUEUE_NAMESPACE_PREFIX ?= kueue-optimizer-mk
-MULTIKUEUE_PREFIX ?= $(MULTIKUEUE_NAMESPACE_PREFIX)
-WORKER_COUNT ?= 3
-WORKERS ?= $(WORKER_COUNT)
-NODE_COUNT ?= 8
-NODES ?= $(NODE_COUNT)
-JOBSET_COUNT ?= 60
-JOBSETS ?= $(JOBSET_COUNT)
 SCRAPER_IMAGE ?= kueue-cluster-scraper:local
 
 NAMESPACE_FLAG = $(if $(filter command line environment,$(origin NAMESPACE)),--namespace "$(NAMESPACE)")
 SCRAPE_INTERVAL_FLAG = $(if $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),--scrape-interval $(strip $(PROMETHEUS_SCRAPE_INTERVAL)))
 EFFECTIVE_SCRAPE_INTERVAL = $(or $(strip $(PROMETHEUS_SCRAPE_INTERVAL)),10s)
 _CHAMBER_FLAGS := --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(SCRAPE_INTERVAL_FLAG)
-_MK_COMMON_FLAGS := --namespace-prefix $(MULTIKUEUE_PREFIX) --workers $(WORKERS) --base-port $(LOCAL_APISERVER_PORT)
 
 ifeq ($(ADHOC_ONLY),1)
 _RENDER_ADHOC_FLAG := --adhoc-only
@@ -103,26 +94,6 @@ port-forward: local-kubeconfig ## Port-forward the chamber kwok-kube-apiserver i
 .PHONY: port-forward-prometheus
 port-forward-prometheus: ## Port-forward the chamber Prometheus HTTP query interface to localhost:$(LOCAL_PROMETHEUS_PORT)
 	kubectl -n $(NAMESPACE) port-forward svc/prometheus $(LOCAL_PROMETHEUS_PORT):9090
-
-.PHONY: demo
-demo: build-cli ## Run the synthetic demo (deploy chamber, 10x 4CPU/16Gi nodes, StrictFIFO ClusterQueue, and 20 JobSets)
-	$(KUEUE_OPTIMIZER_BIN) demo $(_CHAMBER_FLAGS) $(DEMO_ARGS)
-
-.PHONY: demo-clean
-demo-clean: build-cli ## Tear down the chamber deployed by the demo in NAMESPACE
-	$(KUEUE_OPTIMIZER_BIN) demo --cleanup --namespace $(NAMESPACE) --port $(LOCAL_APISERVER_PORT) $(DEMO_ARGS)
-
-.PHONY: multikueue-demo
-multikueue-demo: build-cli ## Deploy 1 management + WORKER_COUNT/WORKERS workers (NODE_COUNT/NODES x 4 CPU each, default 3 x 8), run JOBSET_COUNT/JOBSETS JobSets, and aggregate stats
-	$(KUEUE_OPTIMIZER_BIN) multikueue-demo $(_MK_COMMON_FLAGS) --nodes $(NODES) --jobsets $(JOBSETS) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
-
-.PHONY: multikueue-setup
-multikueue-setup: build-cli ## Spin up and connect 1 management + WORKER_COUNT/WORKERS worker chambers (NODE_COUNT/NODES nodes each, --setup-only, leaves chambers running)
-	$(KUEUE_OPTIMIZER_BIN) multikueue-demo --setup-only $(_MK_COMMON_FLAGS) --nodes $(NODES) $(SCRAPE_INTERVAL_FLAG) $(MULTIKUEUE_ARGS)
-
-.PHONY: multikueue-demo-clean
-multikueue-demo-clean: build-cli ## Tear down MultiKueue federation chambers for MULTIKUEUE_NAMESPACE_PREFIX/MULTIKUEUE_PREFIX, WORKER_COUNT/WORKERS, and LOCAL_APISERVER_PORT
-	$(KUEUE_OPTIMIZER_BIN) multikueue-demo --cleanup $(_MK_COMMON_FLAGS) $(MULTIKUEUE_ARGS)
 
 .PHONY: testrunner
 testrunner: build-cli ## Replay a scraped test scenario (default: testscenarios/demo) per SCRAPER-SCHEMA.md (passes --namespace only when NAMESPACE is explicitly set)

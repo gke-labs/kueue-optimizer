@@ -973,3 +973,203 @@ func TestPass5ScraperFixes(t *testing.T) {
 		t.Errorf("banner with --full-anonymization --extra-hash-labels topology.kubernetes.io/* lied about plaintext:\n%s", extraTopoStr)
 	}
 }
+
+func TestPass6GracefulEvictionRevocationNoPhantomAttempt(t *testing.T) {
+	s := newTestScraper(t, Config{HashNames: false}, nil, nil, nil)
+	t0 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+
+	// Case 1: Standard Kueue graceful preemption (t=0 Admitted -> t=10 Evicted=True while Admitted=True,
+	// Accum=0 -> t=12 Admitted=False LTT=t=12 Accum=12 -> t=15 Finished=True OwnerNotFound while queued).
+	// Must emit ONLY 1 PartialExecution (10s) and zero phantom attempt #2!
+	wlGracefulDel := testWorkload("team-a", "wl-graceful-del",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-graceful-del", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wlGracefulDel.UID = "uid-graceful-del"
+	s.handleWorkloadWatchEventAt(watch.Added, wlGracefulDel, t0)
+
+	wlGracefulEv := wlGracefulDel.DeepCopy()
+	wlGracefulEv.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGracefulEv, t0.Add(10*time.Second))
+
+	past12 := int32(12)
+	wlGracefulRev := wlGracefulDel.DeepCopy()
+	wlGracefulRev.Status.Admission = nil
+	wlGracefulRev.Status.AccumulatedPastExecutionTimeSeconds = &past12
+	wlGracefulRev.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGracefulRev, t0.Add(12*time.Second))
+
+	wlGracefulOwnerGone := wlGracefulRev.DeepCopy()
+	wlGracefulOwnerGone.Status.Conditions = append(wlGracefulOwnerGone.Status.Conditions, metav1.Condition{
+		Type:               kueuev1beta2.WorkloadFinished,
+		Status:             metav1.ConditionTrue,
+		Reason:             kueuev1beta2.WorkloadFinishedReasonOwnerNotFound,
+		LastTransitionTime: metav1.NewTime(t0.Add(15 * time.Second)),
+	})
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGracefulOwnerGone, t0.Add(15*time.Second))
+
+	// Case 2: Same graceful preemption where the t=12 revocation event was ALSO skipped by a watch gap
+	// before t=15 Finished=True OwnerNotFound. Must still emit ONLY 1 PartialExecution (10s)!
+	wlGracefulSkipRev := testWorkload("team-a", "wl-graceful-skip-rev",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-graceful-skip-rev", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wlGracefulSkipRev.UID = "uid-graceful-skip-rev"
+	s.handleWorkloadWatchEventAt(watch.Added, wlGracefulSkipRev, t0)
+
+	wlSkipEv := wlGracefulSkipRev.DeepCopy()
+	wlSkipEv.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlSkipEv, t0.Add(10*time.Second))
+
+	wlSkipDel := wlGracefulSkipRev.DeepCopy()
+	wlSkipDel.Status.Admission = nil
+	wlSkipDel.Status.AccumulatedPastExecutionTimeSeconds = &past12
+	wlSkipDel.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+		{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadFinishedReasonOwnerNotFound, LastTransitionTime: metav1.NewTime(t0.Add(15 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlSkipDel, t0.Add(15*time.Second))
+
+	// Case 3: Graceful eviction (t=10) -> revocation (t=12, Accum=12) -> watch gap skips attempt #2
+	// re-admission -> attempt #2 finishes cleanly (t=70, Accum=32) -> FullExecution duration = 20s (32-12)!
+	wlGracefulFull2 := testWorkload("team-a", "wl-graceful-full2",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-graceful-full2", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wlGracefulFull2.UID = "uid-graceful-full2"
+	s.handleWorkloadWatchEventAt(watch.Added, wlGracefulFull2, t0)
+
+	wlGF2Ev := wlGracefulFull2.DeepCopy()
+	wlGF2Ev.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGF2Ev, t0.Add(10*time.Second))
+
+	wlGF2Rev := wlGracefulFull2.DeepCopy()
+	wlGF2Rev.Status.Admission = nil
+	wlGF2Rev.Status.AccumulatedPastExecutionTimeSeconds = &past12
+	wlGF2Rev.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGF2Rev, t0.Add(12*time.Second))
+
+	past32 := int32(32)
+	wlGF2Done := wlGracefulFull2.DeepCopy()
+	wlGF2Done.Status.Admission = nil
+	wlGF2Done.Status.AccumulatedPastExecutionTimeSeconds = &past32
+	wlGF2Done.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Finished", LastTransitionTime: metav1.NewTime(t0.Add(70 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionFalse, Reason: "Requeued", LastTransitionTime: metav1.NewTime(t0.Add(50 * time.Second))},
+		{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: kueuev1beta2.WorkloadFinishedReasonSucceeded, LastTransitionTime: metav1.NewTime(t0.Add(70 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGF2Done, t0.Add(70*time.Second))
+
+	// Case 4: Graceful eviction (t=10) -> revocation (t=12, Accum=12) -> watch gap skips attempt #2
+	// re-admission -> attempt #2 evicted (t=75, Accum=37) -> PartialExecution #2 duration = 25s (37-12)!
+	wlGracefulPart2 := testWorkload("team-a", "wl-graceful-part2",
+		withWlCreated(t0),
+		withWlOwner("batch/v1", "Job", "job-graceful-part2", true),
+		withWlQueue("lq-main"),
+		withWlAdmitted("cq-main", t0),
+	)
+	wlGracefulPart2.UID = "uid-graceful-part2"
+	s.handleWorkloadWatchEventAt(watch.Added, wlGracefulPart2, t0)
+
+	wlGP2Ev1 := wlGracefulPart2.DeepCopy()
+	wlGP2Ev1.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted", LastTransitionTime: metav1.NewTime(t0)},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGP2Ev1, t0.Add(10*time.Second))
+
+	wlGP2Rev1 := wlGracefulPart2.DeepCopy()
+	wlGP2Rev1.Status.Admission = nil
+	wlGP2Rev1.Status.AccumulatedPastExecutionTimeSeconds = &past12
+	wlGP2Rev1.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(12 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(10 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGP2Rev1, t0.Add(12*time.Second))
+
+	past37 := int32(37)
+	wlGP2Ev2 := wlGracefulPart2.DeepCopy()
+	wlGP2Ev2.Status.Admission = nil
+	wlGP2Ev2.Status.AccumulatedPastExecutionTimeSeconds = &past37
+	wlGP2Ev2.Status.Conditions = []metav1.Condition{
+		{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted", LastTransitionTime: metav1.NewTime(t0.Add(75 * time.Second))},
+		{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: "Preempted", LastTransitionTime: metav1.NewTime(t0.Add(75 * time.Second))},
+	}
+	s.handleWorkloadWatchEventAt(watch.Modified, wlGP2Ev2, t0.Add(75*time.Second))
+
+	raw, err := os.ReadFile(s.execTimeLog.path)
+	if err != nil {
+		t.Fatalf("read execTimeLog: %v", err)
+	}
+	byWL := map[string][]ExecutionTimeEvent{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var ev ExecutionTimeEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		byWL[ev.Payload.WorkloadName] = append(byWL[ev.Payload.WorkloadName], ev)
+	}
+
+	// Verify Cases 1 & 2: exactly 1 PartialExecution (10s), zero phantom attempt #2!
+	for _, name := range []string{"wl-graceful-del", "wl-graceful-skip-rev"} {
+		var partials []ExecutionTimeEvent
+		for _, ev := range byWL[name] {
+			if ev.EventType == ExecutionEventPartial {
+				partials = append(partials, ev)
+			}
+		}
+		if len(partials) != 1 {
+			t.Fatalf("%s: expected exactly 1 PartialExecution (no phantom attempt #2), got %d: %+v", name, len(partials), partials)
+		}
+		if partials[0].Payload.ExecutionDurationSeconds == nil || *partials[0].Payload.ExecutionDurationSeconds != 10.0 {
+			t.Errorf("%s: PartialExecution[0] dur = %v, want 10.0", name, partials[0].Payload.ExecutionDurationSeconds)
+		}
+	}
+
+	// Verify Case 3: FullExecution duration = 20s (32 - 12).
+	var fullEv *ExecutionTimeEvent
+	for i := range byWL["wl-graceful-full2"] {
+		if byWL["wl-graceful-full2"][i].EventType == ExecutionEventFull {
+			fullEv = &byWL["wl-graceful-full2"][i]
+		}
+	}
+	if fullEv == nil || fullEv.Payload.ExecutionDurationSeconds == nil || *fullEv.Payload.ExecutionDurationSeconds != 20.0 {
+		t.Fatalf("wl-graceful-full2 FullExecution = %+v, want duration 20.0", fullEv)
+	}
+
+	// Verify Case 4: PartialExecution #2 duration = 25s (37 - 12).
+	var part2 []ExecutionTimeEvent
+	for _, ev := range byWL["wl-graceful-part2"] {
+		if ev.EventType == ExecutionEventPartial {
+			part2 = append(part2, ev)
+		}
+	}
+	if len(part2) != 2 || part2[1].Payload.ExecutionDurationSeconds == nil || *part2[1].Payload.ExecutionDurationSeconds != 25.0 {
+		t.Fatalf("wl-graceful-part2 PartialExecutions = %+v, want 2 partials with #2 duration 25.0", part2)
+	}
+}

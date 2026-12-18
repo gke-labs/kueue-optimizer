@@ -530,44 +530,6 @@ func bindCleanupTailFlags(fs *cliFlagSet, noCleanup, cleanupAfter *bool) {
 	fs.BoolVar(cleanupAfter, "cleanup-after", false, "Tear down the chamber(s) after watching workloads complete (overrides NO_CLEANUP env)")
 }
 
-type commonDemoNodeQueueTarget struct {
-	nodes, nodeCPU, nodeMemoryGB, nodePods   *int
-	resourceFlavor, clusterQueue, localQueue *string
-}
-
-func bindCommonDemoNodeQueueFlags(fs *cliFlagSet, t commonDemoNodeQueueTarget, withNodesPerWorkerAlias bool) {
-	nodesUsage := "Number of simulated KWOK nodes"
-	if withNodesPerWorkerAlias {
-		nodesUsage += " per worker (alias: --nodes-per-worker)"
-	}
-	fs.IntVar(t.nodes, "nodes", *t.nodes, nodesUsage)
-	if withNodesPerWorkerAlias {
-		fs.addAlias("nodes-per-worker", "nodes")
-	}
-	fs.IntVar(t.nodeCPU, "node-cpu", *t.nodeCPU, "CPUs per simulated KWOK node")
-	fs.IntVar(t.nodeMemoryGB, "node-memory-gb", *t.nodeMemoryGB, "Memory (GiB) per simulated KWOK node")
-	fs.IntVar(t.nodePods, "node-pods", *t.nodePods, "Max pods per simulated KWOK node")
-	fs.StringVar(t.resourceFlavor, "resource-flavor", *t.resourceFlavor, "ResourceFlavor name")
-	fs.StringVar(t.clusterQueue, "cluster-queue", *t.clusterQueue, "ClusterQueue name")
-	fs.StringVar(t.localQueue, "local-queue", *t.localQueue, "LocalQueue name")
-}
-
-type commonDemoJobSetTarget struct {
-	jobSets, minPods, maxPods, minCPU, maxCPU, minMemGB, maxMemGB *int
-	execSeconds                                                   *string
-}
-
-func bindCommonDemoJobSetFlags(fs *cliFlagSet, t commonDemoJobSetTarget) {
-	fs.IntVar(t.jobSets, "jobsets", *t.jobSets, "Number of JobSets to create")
-	fs.IntVar(t.minPods, "min-pods", *t.minPods, "Minimum pods per JobSet")
-	fs.IntVar(t.maxPods, "max-pods", *t.maxPods, "Maximum pods per JobSet")
-	fs.IntVar(t.minCPU, "min-cpu", *t.minCPU, "Minimum CPU request per pod")
-	fs.IntVar(t.maxCPU, "max-cpu", *t.maxCPU, "Maximum CPU request per pod")
-	fs.IntVar(t.minMemGB, "min-mem-gb", *t.minMemGB, "Minimum memory request (GiB) per pod")
-	fs.IntVar(t.maxMemGB, "max-mem-gb", *t.maxMemGB, "Maximum memory request (GiB) per pod")
-	fs.StringVar(t.execSeconds, "exec-seconds", *t.execSeconds, "Pod execution duration in seconds")
-}
-
 type commonMetricsEpochTarget struct {
 	workloadNamespace, queueingStrategy *string
 	startEpoch, endEpoch, step          *float64

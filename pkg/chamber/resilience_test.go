@@ -1235,3 +1235,76 @@ func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *
 		t.Errorf("preloaded-only query (no live steps requested) expected Reachable=true")
 	}
 }
+
+func TestPass6RegistryListTagsErrorAndWFPRDisableGateReconciliation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. listRegistryImagesWithClient returns an error on /v2/<repo>/tags/list HTTP 500 or malformed JSON
+	// instead of silently returning an empty list, while skipping HTTP 404 (deleted/GC'd repo).
+	reg500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/_catalog":
+			_, _ = w.Write([]byte(`{"repositories":["kueue"]}`))
+		case "/v2/kueue/tags/list":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg500.Close()
+	if entries, err := listRegistryImagesWithClient(ctx, reg500.Client(), reg500.URL, "localhost:5000"); err == nil {
+		t.Fatalf("listRegistryImagesWithClient swallowed HTTP 500 on tags/list and returned %+v", entries)
+	}
+
+	regBadJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/_catalog":
+			_, _ = w.Write([]byte(`{"repositories":["kueue"]}`))
+		case "/v2/kueue/tags/list":
+			_, _ = w.Write([]byte(`{not-json`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer regBadJSON.Close()
+	if entries, err := listRegistryImagesWithClient(ctx, regBadJSON.Client(), regBadJSON.URL, "localhost:5000"); err == nil {
+		t.Fatalf("listRegistryImagesWithClient swallowed invalid JSON on tags/list and returned %+v", entries)
+	}
+
+	reg404GC := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/_catalog":
+			_, _ = w.Write([]byte(`{"repositories":["gc-repo","live-repo"]}`))
+		case "/v2/gc-repo/tags/list":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v2/live-repo/tags/list":
+			_, _ = w.Write([]byte(`{"tags":["v1"]}`))
+		case "/v2/live-repo/manifests/v1":
+			w.Header().Set("Docker-Content-Digest", "sha256:abc")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer reg404GC.Close()
+	gotEntries, err := listRegistryImagesWithClient(ctx, reg404GC.Client(), reg404GC.URL, "localhost:5000")
+	if err != nil || len(gotEntries) != 1 || gotEntries[0].Repository != "live-repo" || gotEntries[0].Tag != "v1" {
+		t.Fatalf("listRegistryImagesWithClient with GC'd 404 repo = (%+v, %v), want 1 live-repo:v1 entry", gotEntries, err)
+	}
+
+	// 2. ParseKueueConfigurationPayload with waitForPodsReady.enable=false MUST still reconcile
+	// featureGates (rejecting WaitForPodsReadyUnscheduledTimeout=true together with DisableWaitForPodsReady).
+	_, err = ParseKueueConfigurationPayload(map[string]any{
+		"apiVersion": "config.kueue.x-k8s.io/v1beta2",
+		"kind":       "Configuration",
+		"waitForPodsReady": map[string]any{
+			"enable": false,
+		},
+		"featureGates": map[string]any{
+			"WaitForPodsReadyUnscheduledTimeout": true,
+		},
+	}, "test-config")
+	if err == nil || !strings.Contains(err.Error(), "WaitForPodsReadyUnscheduledTimeout") {
+		t.Fatalf("expected waitForPodsReady.enable=false + WaitForPodsReadyUnscheduledTimeout=true to be rejected, got err=%v", err)
+	}
+}

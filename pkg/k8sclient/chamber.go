@@ -255,16 +255,24 @@ func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
 	if c == nil || c.closed.Load() || c.reconnectFn == nil {
 		return nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	seenGen := c.reconnectGen.Load()
 	c.reconnectMu.Lock()
 	defer c.reconnectMu.Unlock()
 	if c.closed.Load() {
 		return nil
 	}
-	// Singleflight deduplication: if another goroutine completed a reconnect while we waited on
-	// reconnectMu, reuse its result instead of running N serial port-forward reconnects.
-	if c.reconnectGen.Load() != seenGen {
-		return c.lastReconnectErr
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Singleflight deduplication: if another goroutine completed a successful reconnect while
+	// we waited on reconnectMu, reuse that success instead of running N serial port-forward
+	// reconnects. Never poison healthy waiters with a prior caller's failure (e.g. a canceled
+	// or short-deadline context): let the waiting caller attempt reconnect with its own ctx.
+	if c.reconnectGen.Load() != seenGen && c.lastReconnectErr == nil {
+		return nil
 	}
 	err := c.reconnectFn(ctx)
 	c.lastReconnectErr = err

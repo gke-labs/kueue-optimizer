@@ -16,6 +16,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -369,7 +370,7 @@ func simulateWorkerClusterOutage(
 				}
 			}
 			st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
-		} else if st.isStopRequested != nil && st.isStopRequested() {
+		} else if (st.isStopRequested != nil && st.isStopRequested()) || errors.Is(ctx.Err(), context.Canceled) {
 			st.health.AbortOutage(clusterName, outageEpoch, wasOffline, wroteSnap, hadPrevSnap, prevSnap)
 		}
 		return fmt.Errorf("scale %s/deployment/kwok-kube-apiserver to 0: %w", ns, err)

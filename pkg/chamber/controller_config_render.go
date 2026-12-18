@@ -138,6 +138,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 	}
 
 	var wfprClean map[string]any
+	var validatedWFPR *WaitForPodsReadyConfig
 	if rawWFPR, exists := doc["waitForPodsReady"]; exists && rawWFPR != nil {
 		m := schema.AsMap(rawWFPR)
 		if m == nil {
@@ -195,7 +196,8 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 			rawBB = reqStrat["backoffBaseSeconds"]
 			rawBM = reqStrat["backoffMaxSeconds"]
 		}
-		validatedWFPR, err := ResolveWaitForPodsReadyConfig(ResolveWaitForPodsReadyOptions{
+		var err error
+		validatedWFPR, err = ResolveWaitForPodsReadyConfig(ResolveWaitForPodsReadyOptions{
 			Enabled:               &enTrue,
 			RawTimeout:            wfprClean["timeout"],
 			RawRecoveryTimeout:    wfprClean["recoveryTimeout"],
@@ -210,19 +212,16 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		if err != nil {
 			return nil, err
 		}
+	}
+
+afterWFPR:
+	{
+		var err error
 		_, fgParsed, err = ReconcileWaitForPodsReadyFeatureGates(validatedWFPR, fgParsed, nil, nil)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		var err error
-		_, fgParsed, err = ReconcileWaitForPodsReadyFeatureGates(nil, fgParsed, nil, nil)
-		if err != nil {
-			return nil, err
-		}
 	}
-
-afterWFPR:
 	rawFGCopy := maps.Clone(fgParsed)
 	fgSanitized, fgWarnings := SanitizeKueueFeatureGates(fgParsed, "", false)
 

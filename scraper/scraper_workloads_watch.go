@@ -410,6 +410,11 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 	interruptReason := conds.interruptReason
 	interruptMsg := conds.interruptMsg
 	isPreempted := conds.isPreempted
+	prevEvictionStillActive := st.interruptionCount > 0 &&
+		!st.lastInterruptTime.IsZero() &&
+		(conds.isEvicted || conds.isPreempted) &&
+		!conds.interruptTime.IsZero() &&
+		!conds.interruptTime.After(st.lastInterruptTime)
 	finishedOverrideApplied := false
 	if conds.isFinished && !finishedCleanly && wasEverAdmitted {
 		overrideWithFinished := interruptionCategory == ""
@@ -420,7 +425,7 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			}
 			existingPartialKey := existingTime.Format(time.RFC3339Nano) + "/" + interruptionCategory + "/" + interruptReason
 			reAdmittedAfterInterrupt := !interruptTime.IsZero() &&
-				((conds.admittedCond != nil && !conds.admittedCond.LastTransitionTime.IsZero() && conds.admittedCond.LastTransitionTime.Time.After(interruptTime)) ||
+				((conds.isAdmitted && conds.admittedCond != nil && !conds.admittedCond.LastTransitionTime.IsZero() && conds.admittedCond.LastTransitionTime.Time.After(interruptTime)) ||
 					(!st.currentAdmittedTime.IsZero() && st.currentAdmittedTime.After(interruptTime)) ||
 					(!st.lastAdmittedTime.IsZero() && st.lastAdmittedTime.After(interruptTime)))
 			if st.recordedPartialKeys[existingPartialKey] ||
@@ -510,19 +515,31 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 				}
 			}
 		}
-		if !observedAdmittedAt && st.interruptionCount > 0 {
+		if !observedAdmittedAt && st.interruptionCount > 0 && !prevEvictionStillActive {
 			// Standard Kueue revocation clears Admitted=False; detect a watch-gap attempt #2+
-			// via Admitted.LastTransitionTime advancing past attempt #1's interruption OR
-			// AccumulatedPastExecutionTimeSeconds growing strictly past attempt #1's baseline.
+			// only once attempt #1's prior eviction is no longer active AND either we already
+			// observed attempt #1 lose admission or a strictly newer eviction/preemption fired.
+			// Never misclassify attempt #1's delayed graceful revocation (Admitted=False after
+			// Evicted=True) or subsequent deletion while queued as a phantom attempt #2.
+			revBaseline := st.lastInterruptTime
+			if st.lastRevocationTime.After(revBaseline) {
+				revBaseline = st.lastRevocationTime
+			}
 			admitTransitionAfterPrev := conds.admittedCond != nil &&
 				!conds.admittedCond.LastTransitionTime.IsZero() &&
+				!revBaseline.IsZero() &&
+				conds.admittedCond.LastTransitionTime.Time.After(revBaseline)
+			newEvictionOrPreemption := !finishedOverrideApplied &&
+				!interruptTime.IsZero() &&
 				!st.lastInterruptTime.IsZero() &&
-				conds.admittedCond.LastTransitionTime.Time.After(st.lastInterruptTime)
-			if admitTransitionAfterPrev || curAccumPast > st.lastAccumulatedPastSec {
-				gapReAdmitted = true
-				if deltaPast := curAccumPast - st.lastAccumulatedPastSec; deltaPast > 0 {
-					admittedAt = interruptTime.Add(-time.Duration(deltaPast) * time.Second)
-					observedAdmittedAt = true
+				interruptTime.After(st.lastInterruptTime)
+			if st.sawNotAdmittedSinceInterrupt || newEvictionOrPreemption {
+				if admitTransitionAfterPrev || curAccumPast > st.lastAccumulatedPastSec {
+					gapReAdmitted = true
+					if deltaPast := curAccumPast - st.lastAccumulatedPastSec; deltaPast > 0 {
+						admittedAt = interruptTime.Add(-time.Duration(deltaPast) * time.Second)
+						observedAdmittedAt = true
+					}
 				}
 			}
 		}
@@ -629,21 +646,25 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 				}
 			}
 		}
-		if admittedAt.IsZero() && st.interruptionCount > 0 {
+		if admittedAt.IsZero() && st.interruptionCount > 0 && !prevEvictionStillActive {
 			// Distinguish completion winning a preemption race on the SAME attempt #1
 			// (Admitted stayed True with unchanged LastTransitionTime == st.lastAdmittedTime
 			// and !st.sawNotAdmittedSinceInterrupt) from a watch-gap attempt #2+ where
 			// attempt #1 actually lost admission or Admitted/AccumulatedPastExecutionTimeSeconds advanced.
+			revBaseline := st.lastInterruptTime
+			if st.lastRevocationTime.After(revBaseline) {
+				revBaseline = st.lastRevocationTime
+			}
 			admitAfterPrev := conds.admittedCond != nil &&
 				!conds.admittedCond.LastTransitionTime.IsZero() &&
-				!st.lastInterruptTime.IsZero() &&
-				conds.admittedCond.LastTransitionTime.Time.After(st.lastInterruptTime)
+				!revBaseline.IsZero() &&
+				conds.admittedCond.LastTransitionTime.Time.After(revBaseline)
 			sameAttemptPreemptRace := conds.isAdmitted &&
 				!st.sawNotAdmittedSinceInterrupt &&
 				st.currentlyAdmitted &&
 				!admitAfterPrev &&
 				curAccumPast <= st.lastAccumulatedPastSec
-			if !sameAttemptPreemptRace && (admitAfterPrev || curAccumPast > st.lastAccumulatedPastSec || (!conds.isAdmitted && !st.lastInterruptTime.IsZero() && finishedAt.After(st.lastInterruptTime))) {
+			if !sameAttemptPreemptRace && (admitAfterPrev || curAccumPast > st.lastAccumulatedPastSec || (!conds.isAdmitted && conds.admittedCond == nil && !revBaseline.IsZero() && finishedAt.After(revBaseline))) {
 				gapNewAttempt = true
 				if deltaPast := curAccumPast - st.lastAccumulatedPastSec; deltaPast > 0 {
 					admittedAt = finishedAt.Add(-time.Duration(deltaPast) * time.Second)
@@ -718,6 +739,15 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 		st.currentAdmittedTime = time.Time{}
 		if st.interruptionCount > 0 {
 			st.sawNotAdmittedSinceInterrupt = true
+			if curAccumPast > st.lastAccumulatedPastSec {
+				st.lastAccumulatedPastSec = curAccumPast
+			}
+			if conds.admittedCond != nil && !conds.admittedCond.LastTransitionTime.IsZero() {
+				revTime := conds.admittedCond.LastTransitionTime.Time.UTC()
+				if revTime.After(st.lastRevocationTime) {
+					st.lastRevocationTime = revTime
+				}
+			}
 		}
 	}
 

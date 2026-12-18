@@ -72,15 +72,6 @@ func indexQuotaSeriesByResource(
 				}
 			}
 		}
-		if entitiesByRes[res] == nil {
-			entitiesByRes[res] = make(map[string]struct{})
-		}
-		entitiesByRes[res][entity] = struct{}{}
-
-		if resMap[res] == nil {
-			resMap[res] = make(map[float64]map[entityFlavorKey]float64)
-		}
-		resTSMap := resMap[res]
 		subKey := flv
 		if secondaryFromCQFlavor {
 			subKey = strings.TrimSpace(s.Metric["cluster_queue"]) + ":" + flv
@@ -93,6 +84,14 @@ func indexQuotaSeriesByResource(
 				continue
 			}
 			if ts >= start-1e-9 && (end == nil || ts <= *end+1e-9) {
+				if entitiesByRes[res] == nil {
+					entitiesByRes[res] = make(map[string]struct{})
+				}
+				entitiesByRes[res][entity] = struct{}{}
+				if resMap[res] == nil {
+					resMap[res] = make(map[float64]map[entityFlavorKey]float64)
+				}
+				resTSMap := resMap[res]
 				bucket := resTSMap[ts]
 				if bucket == nil {
 					bucket = make(map[entityFlavorKey]float64)

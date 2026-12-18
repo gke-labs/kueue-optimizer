@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1258,5 +1259,195 @@ func TestPass5RunnerFixes(t *testing.T) {
 	}
 	if intervals := stopHealth.Report().WorkerOutageIntervals["w1"]; len(intervals) != 0 {
 		t.Errorf("canceled ScaleDeployment(0) left phantom OutageInterval: %+v", intervals)
+	}
+}
+
+func TestPass6RunnerFixes(t *testing.T) {
+	// 1. (Item #5) resolveCandidatePriority:
+	//   (a) Missing WPC label must NOT fall through to PodSpec K8s priorityClassName.
+	//   (b) Workload with neither WPC nor PodSpec priorityClassName uses lowest-value globalDefault K8s PC.
+	pi := &parsedInfra{
+		PriorityClassesByName: map[string]map[string]any{},
+		K8sPriorityClasses: map[string]map[string]any{
+			"k8s-high":     {"value": 900},
+			"def-higher":   {"value": 50, "globalDefault": true},
+			"def-lowest-b": {"value": 10, "globalDefault": true},
+			"def-lowest-a": {"value": 10, "globalDefault": true},
+		},
+	}
+	candMissingWPC := &admittedInitialCandidate{
+		Kind: "Job",
+		RawObj: map[string]any{
+			"metadata": map[string]any{
+				"labels": map[string]any{"kueue.x-k8s.io/priority-class": "missing-wpc"},
+			},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{"priorityClassName": "k8s-high"},
+				},
+			},
+		},
+	}
+	pcName, prioVal, err := resolveCandidatePriority(candMissingWPC, pi, map[string]any{"kueue.x-k8s.io/priority-class": "missing-wpc"}, nil, nil)
+	if err != nil {
+		t.Fatalf("resolveCandidatePriority(missing-wpc): %v", err)
+	}
+	if pcName != "missing-wpc" || prioVal != nil {
+		t.Errorf("missing WPC leaked K8s PriorityClass value: pcName=%q prioVal=%v (want missing-wpc, nil)", pcName, prioVal)
+	}
+
+	candGlobalDef := &admittedInitialCandidate{
+		Kind: "Job",
+		RawObj: map[string]any{
+			"metadata": map[string]any{},
+			"spec": map[string]any{
+				"template": map[string]any{
+					"spec": map[string]any{},
+				},
+			},
+		},
+	}
+	_, defVal, err := resolveCandidatePriority(candGlobalDef, pi, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("resolveCandidatePriority(globalDefault): %v", err)
+	}
+	if defVal == nil || *defVal != 10 {
+		t.Errorf("expected lowest-value globalDefault priority 10, got %v", defVal)
+	}
+
+	// 2. (Item #13) Context canceled DURING EnsureKWOKConnection rollback (after ScaleDeployment(0) failed
+	// while ctx was still live) must still abort the phantom OutageInterval.
+	ctxRoll, cancelRoll := context.WithCancel(context.Background())
+	var hitCount atomic.Int32
+	rollSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hitCount.Add(1)
+		if n >= 2 {
+			// Cancel ctx during rollback reconnect after ScaleDeployment(0) already failed.
+			cancelRoll()
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer rollSrv.Close()
+	hostRoll, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: rollSrv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wMgrRoll, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-outage-rollback-cancel",
+		HostClient:       hostRoll,
+		Out:              &bytes.Buffer{},
+		ErrOut:           &bytes.Buffer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wMgrRoll.Close()
+	rollHealth := newWorkerHealth()
+	errRoll := simulateWorkerClusterOutage(ctxRoll, &chamber.MultiKueueFederation{
+		Workers: map[string]*chamber.ChamberManager{"w1": wMgrRoll},
+	}, "w1", true, 5.0, &outageState{
+		health: rollHealth,
+		out:    &bytes.Buffer{},
+		errOut: &bytes.Buffer{},
+	})
+	if errRoll == nil {
+		t.Fatalf("expected ScaleDeployment error")
+	}
+	if rollHealth.OfflineSnapshot()["w1"] {
+		t.Errorf("ctx canceled during EnsureKWOKConnection rollback left phantom offline state on w1")
+	}
+	if intervals := rollHealth.Report().WorkerOutageIntervals["w1"]; len(intervals) != 0 {
+		t.Errorf("ctx canceled during rollback left phantom OutageInterval: %+v", intervals)
+	}
+
+	// 3. (Item #14) applyMissingDurationPolicy matches CreationEpoch within 2.0s (aligned with SelectIncarnation)
+	// so a 1.2s timestamp drift does NOT double-count an already-indexed incarnation in imputation.
+	ceWF := 1000.0
+	ceExec := 1001.2 // 1.2s drift > 0.5s, <= 2.0s
+	durDup := 999.0
+	durOther := 20.0
+	execIdxDrift := &schema.ExecutionTimeIndex{
+		AllWorkloads: []*schema.WorkloadExecutionInfo{
+			{Namespace: "default", OwnerKind: "Job", OwnerName: "drift-job", LocalQueueName: "lq-main", CreationEpoch: &ceExec, FullDurationSec: &durDup},
+			{Namespace: "default", OwnerKind: "Job", OwnerName: "other-job", LocalQueueName: "lq-other", CreationEpoch: &ceWF, FullDurationSec: &durOther},
+		},
+	}
+	swDrift := []ScheduledWorkflow{
+		{Namespace: "default", ObjectKind: "Job", Name: "drift-job", LocalQueueName: "lq-main", CreationEpoch: ceWF, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: map[string]any{"kind": "Job"}},
+		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-main", CreationEpoch: 1500, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: map[string]any{"kind": "Job", "metadata": map[string]any{}}},
+	}
+	_, impCnt, err := applyMissingDurationPolicy(swDrift, execIdxDrift, "impute", 5, 1.0, 0.1, nil, nil, "")
+	if err != nil || impCnt != 1 {
+		t.Fatalf("applyMissingDurationPolicy(2s drift) = (%d, %v)", impCnt, err)
+	}
+	if swDrift[1].ExecutionDurationSec != 50.0 {
+		t.Errorf("1.2s CreationEpoch drift double-counted execIndex entry into imputation: got %v, want 50.0", swDrift[1].ExecutionDurationSec)
+	}
+
+	// 4. (Item #16) matchInitialPodsToCandidates under --workload-namespace looks up execIndex.ByWorkloadName
+	// using the pod payload's original namespace and preserves OrigNamespace on synthetic candidates.
+	durSynth := 77.0
+	execIdxNS := &schema.ExecutionTimeIndex{
+		ByWorkloadName: map[schema.NamespaceNameKey]*schema.WorkloadExecutionInfo{
+			{Namespace: "orig-team", Name: "wl-synth"}: {
+				Namespace:       "orig-team",
+				WorkloadName:    "wl-synth",
+				LocalQueueName:  "lq-orig",
+				FullDurationSec: &durSynth,
+			},
+		},
+	}
+	cands, _, _ := matchInitialPodsToCandidates(
+		nil,
+		[]schema.InitialPodEntry{
+			{
+				Namespace: "override-ns",
+				PodName:   "synth-pod-0",
+				Payload: map[string]any{
+					"namespace":    "orig-team",
+					"workloadName": "wl-synth",
+					"ownerKind":    "PodGroup",
+					"ownerName":    "pg-synth",
+				},
+			},
+		},
+		&parsedInfra{},
+		execIdxNS,
+		map[schema.NamespaceNameKey]bool{},
+		initialBuildOptions{},
+	)
+	if len(cands) != 1 || cands[0].OrigNamespace != "orig-team" || cands[0].ExecInfo == nil || cands[0].LocalQueueName != "lq-orig" {
+		t.Errorf("synthetic pod candidate under --workload-namespace lost orig namespace/execInfo: %+v", cands)
+	}
+
+	// 5. (Item #17 & #19) --duration 0 rejected; --no-cleanup --no-cleanup=false --cleanup-after accepted;
+	// --cleanup-after + --no-wait-for-completion / --no-watch rejected.
+	for _, badDur := range []string{"0", "0s", "-5s"} {
+		o := DefaultTestrunnerOptions()
+		o.Duration = badDur
+		if _, err := parseCommonRunFlags(o); err == nil {
+			t.Errorf("parseCommonRunFlags accepted invalid --duration %q", badDur)
+		}
+	}
+	oReenable := DefaultTestrunnerOptions()
+	oReenable.CleanupAfter = true
+	oReenable.NoCleanup = false
+	oReenable.NoCleanupExplicit = false
+	oReenable.RawArgv = []string{"--no-cleanup", "--no-cleanup=false", "--cleanup-after"}
+	if err := ValidateTestrunnerFlags(oReenable, false); err != nil {
+		t.Errorf("ValidateTestrunnerFlags falsely rejected --no-cleanup --no-cleanup=false --cleanup-after: %v", err)
+	}
+	oConflictWait := DefaultTestrunnerOptions()
+	oConflictWait.CleanupAfter = true
+	oConflictWait.WaitForCompletion = false
+	oConflictWait.WaitForCompletionExplicitFalse = true
+	if err := ValidateTestrunnerFlags(oConflictWait, false); err == nil {
+		t.Errorf("ValidateTestrunnerFlags accepted --cleanup-after + --no-wait-for-completion")
+	}
+	oConflictWaitArgv := DefaultTestrunnerOptions()
+	oConflictWaitArgv.CleanupAfter = true
+	oConflictWaitArgv.RawArgv = []string{"--cleanup-after", "--no-watch"}
+	if err := ValidateTestrunnerFlags(oConflictWaitArgv, false); err == nil {
+		t.Errorf("ValidateTestrunnerFlags accepted --cleanup-after + --no-watch via RawArgv")
 	}
 }

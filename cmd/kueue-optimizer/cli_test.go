@@ -75,8 +75,6 @@ func TestHelpRootAndAllSubcommands(t *testing.T) {
 		{"registry", "port-forward", "--help"},
 		{"metrics", "--help"},
 		{"multikueue-metrics", "--help"},
-		{"demo", "--help"},
-		{"multikueue-demo", "--help"},
 		{"scenario-readme", "--help"},
 		{"upstream-manifests", "--help"},
 		{"upstream-manifests", "help", "render-kwok-nodes"},
@@ -118,10 +116,12 @@ func TestHelpRootAndAllSubcommands(t *testing.T) {
 		})
 	}
 
-	// Unknown subcommand must return exit code 2.
-	code, _, errOut := runCLI(t, "nonexistent-subcommand")
-	if code != 2 || !strings.Contains(errOut, "unknown subcommand") {
-		t.Fatalf("expected exit 2 + unknown subcommand error, got code=%d stderr=%q", code, errOut)
+	// Unknown (and removed) subcommands must return exit code 2.
+	for _, unknown := range []string{"nonexistent-subcommand", "demo", "multikueue-demo"} {
+		code, _, errOut := runCLI(t, unknown)
+		if code != 2 || !strings.Contains(errOut, "unknown subcommand") {
+			t.Fatalf("subcommand %q: expected exit 2 + unknown subcommand error, got code=%d stderr=%q", unknown, code, errOut)
+		}
 	}
 }
 
@@ -290,24 +290,6 @@ func TestTestrunnerDryRun(t *testing.T) {
 	}
 	if !strings.Contains(out, "KUEUE-OPTIMIZER TESTRUNNER") && !strings.Contains(out, "Scenario") {
 		t.Fatalf("expected scenario outline on stdout, got:\n%s", out)
-	}
-}
-
-func TestDemoAndMultiKueueDemoDryRun(t *testing.T) {
-	code, out, errOut := runCLI(t, "demo", "best-effort", "--dry-run", "--nodes", "4", "--jobsets", "3")
-	if code != 0 {
-		t.Fatalf("demo --dry-run failed (code=%d): stderr=%s", code, errOut)
-	}
-	if !strings.Contains(out, "BestEffortFIFO") {
-		t.Fatalf("expected BestEffortFIFO in demo dry-run output, got:\n%s", out)
-	}
-
-	code, out, errOut = runCLI(t, "multikueue-demo", "--dry-run", "--workers", "2", "--nodes", "4", "--jobsets", "4")
-	if code != 0 {
-		t.Fatalf("multikueue-demo --dry-run failed (code=%d): stderr=%s", code, errOut)
-	}
-	if !strings.Contains(out, "worker-01") || !strings.Contains(out, "worker-02") {
-		t.Fatalf("expected worker-01 and worker-02 in multikueue-demo dry-run output, got:\n%s", out)
 	}
 }
 

@@ -308,13 +308,15 @@ func resolveCandidatePriority(
 			prioVal = &v
 		}
 	}
-	if prioVal == nil && pcName != "" && asString(labels["kueue.x-k8s.io/priority-class"]) == "" {
+	hasWPCLabel := asString(labels["kueue.x-k8s.io/priority-class"]) != ""
+	if prioVal == nil && pcName != "" && !hasWPCLabel {
 		if kpc, ok := pi.K8sPriorityClasses[pcName]; ok {
 			v := asInt(kpc["value"], 0)
 			prioVal = &v
 		}
 	}
-	if prioVal == nil && len(cand.RawObj) > 0 && cand.Kind != "" {
+	explicitPodSpecPC := false
+	if prioVal == nil && !hasWPCLabel && len(cand.RawObj) > 0 && cand.Kind != "" {
 		for _, wfTpl := range schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind) {
 			pSp := asMap(wfTpl.Template["spec"])
 			if pSp == nil {
@@ -322,12 +324,32 @@ func resolveCandidatePriority(
 			}
 			k8sPC := strings.TrimSpace(asString(pSp["priorityClassName"]))
 			if k8sPC != "" {
+				explicitPodSpecPC = true
 				if kpc, ok := pi.K8sPriorityClasses[k8sPC]; ok {
 					v := asInt(kpc["value"], 0)
 					prioVal = &v
 					break
 				}
 			}
+		}
+	}
+	if prioVal == nil && pcName == "" && !hasWPCLabel && !explicitPodSpecPC {
+		var bestName string
+		var bestVal int
+		hasGlobalDefault := false
+		for kName, kpc := range pi.K8sPriorityClasses {
+			if b, ok := schema.AsBool(kpc["globalDefault"]); ok && b {
+				v := asInt(kpc["value"], 0)
+				if !hasGlobalDefault || v < bestVal || (v == bestVal && kName < bestName) {
+					bestName = kName
+					bestVal = v
+					hasGlobalDefault = true
+				}
+			}
+		}
+		if hasGlobalDefault {
+			v := bestVal
+			prioVal = &v
 		}
 	}
 	if pcName != "" && prioVal == nil && fallbackWhenNamed != nil {

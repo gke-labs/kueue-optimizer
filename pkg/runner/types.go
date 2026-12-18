@@ -99,6 +99,7 @@ type TestrunnerOptions struct {
 	InitialWindow                      string
 	SkipInitialOffset                  bool
 	WaitForCompletion                  bool
+	WaitForCompletionExplicitFalse     bool
 	MetricsReport                      bool
 	NoCleanup                          bool
 	NoCleanupExplicit                  bool
