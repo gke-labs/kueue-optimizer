@@ -15,60 +15,35 @@
 package runner
 
 import (
+	"slices"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// FilterCQAdmissionChecks strips disallowed AdmissionChecks from a ClusterQueue doc in place
+// FilterCQAdmissionChecks strips disallowed AdmissionChecks from a ClusterQueue in place
 // and returns the sorted stripped check names. Passing nil allowedChecks strips every AdmissionCheck.
-func FilterCQAdmissionChecks(cqDoc map[string]any, allowedChecks map[string]bool) []string {
-	cqSpec := asMap(cqDoc["spec"])
-	if cqSpec == nil {
+func FilterCQAdmissionChecks(cq *kueuev1beta2.ClusterQueue, allowedChecks map[string]bool) []string {
+	if cq == nil || cq.Spec.AdmissionChecksStrategy == nil {
 		return nil
 	}
 	var stripped []string
-	if rawAC, ok := cqSpec["admissionChecks"]; ok {
-		var kept []any
-		for _, x := range asSlice(rawAC) {
-			name := asString(x)
-			if allowedChecks != nil && allowedChecks[name] {
-				kept = append(kept, x)
-			} else if name != "" {
+	if allowedChecks == nil {
+		for _, entry := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+			if name := string(entry.Name); name != "" {
 				stripped = append(stripped, name)
 			}
 		}
-		if len(kept) > 0 {
-			cqSpec["admissionChecks"] = kept
-		} else {
-			delete(cqSpec, "admissionChecks")
-		}
-	}
-	for _, acsKey := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
-		rawACS, ok := cqSpec[acsKey]
-		if !ok {
-			continue
-		}
-		acsMap := asMap(rawACS)
-		if allowedChecks == nil {
-			delete(cqSpec, acsKey)
-			for _, entry := range asSlice(acsMap["admissionChecks"]) {
-				if name := asString(asMap(entry)["name"]); name != "" {
-					stripped = append(stripped, name)
-				}
-			}
-			continue
-		}
-		if acsMap == nil {
-			continue
-		}
-		entries := asSlice(acsMap["admissionChecks"])
-		if entries == nil {
-			continue
-		}
-		var kept []any
-		for _, entry := range entries {
-			eName := asString(asMap(entry)["name"])
+		cq.Spec.AdmissionChecksStrategy = nil
+	} else if cq.Spec.AdmissionChecksStrategy.AdmissionChecks != nil {
+		var kept []kueuev1beta2.AdmissionCheckStrategyRule
+		for _, entry := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+			eName := string(entry.Name)
 			if eName == "" || allowedChecks[eName] {
 				kept = append(kept, entry)
 			} else {
@@ -76,16 +51,15 @@ func FilterCQAdmissionChecks(cqDoc map[string]any, allowedChecks map[string]bool
 			}
 		}
 		if len(kept) > 0 {
-			acsMap["admissionChecks"] = kept
+			cq.Spec.AdmissionChecksStrategy.AdmissionChecks = kept
 		} else {
-			delete(cqSpec, acsKey)
+			cq.Spec.AdmissionChecksStrategy = nil
 		}
 	}
 	if len(stripped) > 0 {
-		meta := ensureMap(cqDoc, "metadata")
-		ann := copyStringAnyMap(asMap(meta["annotations"]))
+		ann := copyStringMap(cq.Annotations)
 		mergedSet := map[string]bool{}
-		for _, s := range strings.Split(asString(ann["kueue-optimizer.gke.io/stripped-admission-checks"]), ",") {
+		for _, s := range strings.Split(ann["kueue-optimizer.gke.io/stripped-admission-checks"], ",") {
 			if st := strings.TrimSpace(s); st != "" {
 				mergedSet[st] = true
 			}
@@ -94,7 +68,7 @@ func FilterCQAdmissionChecks(cqDoc map[string]any, allowedChecks map[string]bool
 			mergedSet[s] = true
 		}
 		ann["kueue-optimizer.gke.io/stripped-admission-checks"] = strings.Join(sortedMapKeys(mergedSet), ",")
-		meta["annotations"] = ann
+		cq.Annotations = ann
 	}
 	strippedSet := map[string]bool{}
 	for _, s := range stripped {
@@ -104,15 +78,14 @@ func FilterCQAdmissionChecks(cqDoc map[string]any, allowedChecks map[string]bool
 }
 
 // AttachCQAdmissionChecks merges extension AdmissionCheck attach rules into a ClusterQueue's
-// spec.admissionChecksStrategy, migrating legacy spec.admissionChecks / admissionCheckStrategy.
-func AttachCQAdmissionChecks(cqDoc map[string]any, rules []chamber.AdmissionCheckAttachRule) []string {
-	if len(rules) == 0 || cqDoc == nil {
+// spec.admissionChecksStrategy and returns the newly attached check names.
+func AttachCQAdmissionChecks(cq *kueuev1beta2.ClusterQueue, rules []chamber.AdmissionCheckAttachRule) []string {
+	if len(rules) == 0 || cq == nil {
 		return nil
 	}
-	cqName := strings.TrimSpace(asString(asMap(cqDoc["metadata"])["name"]))
-	cqSpec := ensureMap(cqDoc, "spec")
+	cqName := strings.TrimSpace(cq.Name)
 
-	_, allFlvs := extractCQResourceGroupFlavors(cqDoc)
+	_, allFlvs := extractCQResourceGroupFlavors(cq)
 	cqFlavors := make(map[string]bool, len(allFlvs))
 	for _, fn := range allFlvs {
 		cqFlavors[fn] = true
@@ -120,27 +93,18 @@ func AttachCQAdmissionChecks(cqDoc map[string]any, rules []chamber.AdmissionChec
 
 	type applicableRule struct {
 		name    string
-		flavors []string
+		flavors []kueuev1beta2.ResourceFlavorReference
 	}
 	var applicable []applicableRule
 	for _, rule := range rules {
-		if len(rule.ClusterQueues) > 0 {
-			matchedCQ := false
-			for _, candidate := range rule.ClusterQueues {
-				if candidate == cqName {
-					matchedCQ = true
-					break
-				}
-			}
-			if !matchedCQ {
-				continue
-			}
+		if len(rule.ClusterQueues) > 0 && !slices.Contains(rule.ClusterQueues, cqName) {
+			continue
 		}
-		var matchedFlavors []string
+		var matchedFlavors []kueuev1beta2.ResourceFlavorReference
 		if len(rule.OnFlavors) > 0 {
 			for _, f := range rule.OnFlavors {
 				if cqFlavors[f] {
-					matchedFlavors = append(matchedFlavors, f)
+					matchedFlavors = append(matchedFlavors, kueuev1beta2.ResourceFlavorReference(f))
 				}
 			}
 			if len(matchedFlavors) == 0 {
@@ -153,38 +117,14 @@ func AttachCQAdmissionChecks(cqDoc map[string]any, rules []chamber.AdmissionChec
 		return nil
 	}
 
-	legacyAC := asSlice(cqSpec["admissionChecks"])
-	delete(cqSpec, "admissionChecks")
-	aliasACS := asMap(cqSpec["admissionCheckStrategy"])
-	delete(cqSpec, "admissionCheckStrategy")
-
-	acs := asMap(cqSpec["admissionChecksStrategy"])
-	if acs == nil {
-		if aliasACS != nil {
-			acs = copyStringAnyMap(aliasACS)
-		} else {
-			acs = map[string]any{}
-		}
-		cqSpec["admissionChecksStrategy"] = acs
+	if cq.Spec.AdmissionChecksStrategy == nil {
+		cq.Spec.AdmissionChecksStrategy = &kueuev1beta2.AdmissionChecksStrategy{}
 	}
-	entries := asSlice(acs["admissionChecks"])
-	if entries == nil {
-		entries = []any{}
-	}
-
-	seenNames := map[string]bool{}
+	entries := cq.Spec.AdmissionChecksStrategy.AdmissionChecks
+	seenNames := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if eMap := asMap(e); eMap != nil {
-			if n := asString(eMap["name"]); n != "" {
-				seenNames[n] = true
-			}
-		}
-	}
-	for _, rawName := range legacyAC {
-		acN := strings.TrimSpace(asString(rawName))
-		if acN != "" && !seenNames[acN] {
-			entries = append(entries, map[string]any{"name": acN})
-			seenNames[acN] = true
+		if n := string(e.Name); n != "" {
+			seenNames[n] = true
 		}
 	}
 
@@ -193,61 +133,161 @@ func AttachCQAdmissionChecks(cqDoc map[string]any, rules []chamber.AdmissionChec
 		if seenNames[app.name] {
 			continue
 		}
-		newEntry := map[string]any{"name": app.name}
-		if len(app.flavors) > 0 {
-			flvSlice := make([]any, len(app.flavors))
-			for i, f := range app.flavors {
-				flvSlice[i] = f
-			}
-			newEntry["onFlavors"] = flvSlice
-		}
-		entries = append(entries, newEntry)
+		entries = append(entries, kueuev1beta2.AdmissionCheckStrategyRule{
+			Name:      kueuev1beta2.AdmissionCheckReference(app.name),
+			OnFlavors: app.flavors,
+		})
 		seenNames[app.name] = true
 		attached = append(attached, app.name)
 	}
-	acs["admissionChecks"] = entries
+	cq.Spec.AdmissionChecksStrategy.AdmissionChecks = entries
 	return attached
 }
 
+// migrateLegacyCQAdmissionChecks folds legacy spec.admissionChecks and singular
+// spec.admissionCheckStrategy into v1beta2 spec.admissionChecksStrategy so typed
+// decoding into kueuev1beta2.ClusterQueue retains all configured checks.
+func migrateLegacyCQAdmissionChecks(cqSpec map[string]any) {
+	legacyAC := schema.AsSlice(cqSpec["admissionChecks"])
+	delete(cqSpec, "admissionChecks")
+	aliasACS := schema.AsMap(cqSpec["admissionCheckStrategy"])
+	delete(cqSpec, "admissionCheckStrategy")
+	if len(legacyAC) == 0 && aliasACS == nil {
+		return
+	}
+	acs := schema.AsMap(cqSpec["admissionChecksStrategy"])
+	entries := schema.AsSlice(acs["admissionChecks"])
+	seenNames := map[string]bool{}
+	for _, e := range entries {
+		if n := schema.FormatScalar(schema.AsMap(e)["name"]); n != "" {
+			seenNames[n] = true
+		}
+	}
+	for _, e := range schema.AsSlice(aliasACS["admissionChecks"]) {
+		n := schema.FormatScalar(schema.AsMap(e)["name"])
+		if n != "" && seenNames[n] {
+			continue
+		}
+		entries = append(entries, e)
+		if n != "" {
+			seenNames[n] = true
+		}
+	}
+	for _, rawName := range legacyAC {
+		acN := strings.TrimSpace(schema.FormatScalar(rawName))
+		if acN != "" && !seenNames[acN] {
+			entries = append(entries, map[string]any{"name": acN})
+			seenNames[acN] = true
+		}
+	}
+	if len(entries) > 0 {
+		if acs == nil {
+			acs = schema.EnsureMap(cqSpec, "admissionChecksStrategy")
+		}
+		acs["admissionChecks"] = entries
+		cqSpec["admissionChecksStrategy"] = acs
+	}
+}
+
 func prepareKueueOrNSDoc(
-	obj map[string]any,
+	obj *unstructured.Unstructured,
 	overrideNamespace string,
 	overrideQueueingStrategy string,
 	overrideCQFairSharingPreemption bool,
 	preserveMultiKueue bool,
 	allowedAdmissionChecks map[string]bool,
-) map[string]any {
-	doc := deepCopyMap(obj)
-	delete(doc, "status")
-	meta := cleanMetadata(asMap(doc["metadata"]), true, false)
-	kind := asString(doc["kind"])
-	if overrideNamespace != "" && kind == "LocalQueue" {
-		meta["namespace"] = overrideNamespace
+) *unstructured.Unstructured {
+	doc := copyUnstructured(obj)
+	if doc == nil {
+		return nil
 	}
-	doc["metadata"] = meta
-	if kind == "Namespace" {
-		delete(doc, "spec")
-	} else if kind == "ClusterQueue" {
-		cqSpec := ensureMap(doc, "spec")
-		if allowedAdmissionChecks != nil {
-			FilterCQAdmissionChecks(doc, allowedAdmissionChecks)
-		} else if !preserveMultiKueue {
-			FilterCQAdmissionChecks(doc, nil)
+	doc = ensureUnstructuredObject(doc)
+	delete(doc.Object, "status")
+	cleanUnstructuredMetadata(doc, true)
+	kind := doc.GetKind()
+	if overrideNamespace != "" && kind == "LocalQueue" {
+		doc.SetNamespace(overrideNamespace)
+	}
+	switch kind {
+	case "Namespace":
+		delete(doc.Object, "spec")
+	case "Cohort":
+		if spec := schema.AsMap(doc.Object["spec"]); spec != nil {
+			if legacyParent := strings.TrimSpace(schema.FormatScalar(spec["parent"])); legacyParent != "" &&
+				strings.TrimSpace(schema.FormatScalar(spec["parentName"])) == "" {
+				spec["parentName"] = legacyParent
+			}
+			delete(spec, "parent")
+			doc.Object["spec"] = spec
+		}
+	case "ClusterQueue":
+		cqSpec := schema.EnsureMap(doc.Object, "spec")
+		if legacyCohort := strings.TrimSpace(schema.FormatScalar(cqSpec["cohort"])); legacyCohort != "" &&
+			strings.TrimSpace(schema.FormatScalar(cqSpec["cohortName"])) == "" {
+			cqSpec["cohortName"] = legacyCohort
+		}
+		delete(cqSpec, "cohort")
+		migrateLegacyCQAdmissionChecks(cqSpec)
+		if allowedAdmissionChecks != nil || !preserveMultiKueue {
+			if rawACS, hasACS := cqSpec["admissionChecksStrategy"]; hasACS {
+				acsMap := schema.AsMap(rawACS)
+				if allowedAdmissionChecks == nil && acsMap == nil {
+					delete(cqSpec, "admissionChecksStrategy")
+				} else if acsMap != nil {
+					if acsTyped, err := schema.MapToTyped[kueuev1beta2.AdmissionChecksStrategy](acsMap); err == nil && acsTyped != nil {
+						rawEntries := schema.AsSlice(acsMap["admissionChecks"])
+						if rawEntries == nil {
+							acsTyped.AdmissionChecks = nil
+						} else if len(acsTyped.AdmissionChecks) == 0 {
+							acsTyped.AdmissionChecks = []kueuev1beta2.AdmissionCheckStrategyRule{}
+						}
+						meta := schema.EnsureMap(doc.Object, "metadata")
+						rawAnn := schema.AsMap(meta["annotations"])
+						var existingAnn map[string]string
+						if prev := strings.TrimSpace(schema.FormatScalar(rawAnn["kueue-optimizer.gke.io/stripped-admission-checks"])); prev != "" {
+							existingAnn = map[string]string{"kueue-optimizer.gke.io/stripped-admission-checks": prev}
+						}
+						tmpCQ := &kueuev1beta2.ClusterQueue{
+							ObjectMeta: metav1.ObjectMeta{Annotations: existingAnn},
+							Spec:       kueuev1beta2.ClusterQueueSpec{AdmissionChecksStrategy: acsTyped},
+						}
+						stripped := FilterCQAdmissionChecks(tmpCQ, allowedAdmissionChecks)
+						if tmpCQ.Spec.AdmissionChecksStrategy == nil {
+							delete(cqSpec, "admissionChecksStrategy")
+						} else if len(stripped) > 0 {
+							if outU, uErr := schema.ToUnstructured(&kueuev1beta2.ClusterQueue{
+								Spec: kueuev1beta2.ClusterQueueSpec{AdmissionChecksStrategy: tmpCQ.Spec.AdmissionChecksStrategy},
+							}); uErr == nil && outU != nil {
+								if outACS, ok, _ := unstructured.NestedFieldNoCopy(outU.Object, "spec", "admissionChecksStrategy"); ok {
+									cqSpec["admissionChecksStrategy"] = outACS
+								}
+							}
+						}
+						if len(stripped) > 0 {
+							if rawAnn == nil {
+								rawAnn = schema.EnsureMap(meta, "annotations")
+							}
+							rawAnn["kueue-optimizer.gke.io/stripped-admission-checks"] = tmpCQ.Annotations["kueue-optimizer.gke.io/stripped-admission-checks"]
+							meta["annotations"] = rawAnn
+						}
+					}
+				}
+			}
 		}
 		if overrideQueueingStrategy != "" {
 			cqSpec["queueingStrategy"] = overrideQueueingStrategy
 		}
 		if overrideCQFairSharingPreemption {
-			fsSpec := ensureMap(cqSpec, "fairSharing")
+			fsSpec := schema.EnsureMap(cqSpec, "fairSharing")
 			if fsSpec["weight"] == nil {
-				fsSpec["weight"] = 1
+				fsSpec["weight"] = int64(1)
 			}
-			preSpec := ensureMap(cqSpec, "preemption")
-			wCQ := asString(preSpec["withinClusterQueue"])
+			preSpec := schema.EnsureMap(cqSpec, "preemption")
+			wCQ := schema.FormatScalar(preSpec["withinClusterQueue"])
 			if wCQ == "" || wCQ == "Never" {
 				preSpec["withinClusterQueue"] = "LowerPriority"
 			}
-			rCoh := asString(preSpec["reclaimWithinCohort"])
+			rCoh := schema.FormatScalar(preSpec["reclaimWithinCohort"])
 			if rCoh == "" || rCoh == "Never" {
 				preSpec["reclaimWithinCohort"] = "Any"
 			}

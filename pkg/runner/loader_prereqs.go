@@ -21,6 +21,12 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -33,8 +39,8 @@ func schedulePostT0NonKueuePods(
 	initialPods []InitialPodSpec,
 	opts initialBuildOptions,
 	suppressedWorkerMKNamesByNS map[string]map[string]bool,
-) {
-	var podEntries []schema.InitialPodEntry
+) error {
+	var podEntries []schema.ScrapedPodEntry
 	if len(pi.PodIncarnations) > 0 {
 		podEntries = append(podEntries, pi.PodIncarnations...)
 	} else {
@@ -44,7 +50,7 @@ func schedulePostT0NonKueuePods(
 				d := dep
 				delPtr = &d
 			}
-			podEntries = append(podEntries, schema.InitialPodEntry{
+			podEntries = append(podEntries, schema.ScrapedPodEntry{
 				Namespace:   pKey.Namespace,
 				PodName:     pKey.Name,
 				EvEpoch:     ev.Epoch,
@@ -56,7 +62,7 @@ func schedulePostT0NonKueuePods(
 
 	hasAnyEnrichedLinkage := false
 	for _, pe := range podEntries {
-		if asString(pe.Payload["workloadName"]) != "" || asString(pe.Payload["ownerName"]) != "" {
+		if pe.Payload != nil && (pe.Payload.WorkloadName != "" || pe.Payload.OwnerName != "") {
 			hasAnyEnrichedLinkage = true
 			break
 		}
@@ -107,7 +113,10 @@ func schedulePostT0NonKueuePods(
 			nextSeq = ie.Seq + 1
 		}
 		if ie.ObjectKind == "Pod" {
-			nm := asString(asMap(ie.Manifest["metadata"])["name"])
+			var nm string
+			if ie.Manifest != nil {
+				nm = ie.Manifest.GetName()
+			}
 			if nm == "" {
 				nm = ie.Name
 			}
@@ -117,7 +126,10 @@ func schedulePostT0NonKueuePods(
 		}
 	}
 	for _, ip := range initialPods {
-		nm := asString(asMap(ip.Manifest["metadata"])["name"])
+		var nm string
+		if ip.Manifest != nil {
+			nm = ip.Manifest.Name
+		}
 		if nm == "" {
 			nm = ip.Name
 		}
@@ -142,15 +154,23 @@ func schedulePostT0NonKueuePods(
 			continue
 		}
 		pl := pe.Payload
-		pMeta := asMap(pl["metadata"])
-		pLabels := asMap(pMeta["labels"])
-		pOwnerKind := asString(pl["ownerKind"])
-		pOwnerName := asString(pl["ownerName"])
+		var pOwnerKind, pOwnerName, pWorkloadName, placement string
+		var pLabels, pMetaAnns map[string]string
+		if pl != nil {
+			pOwnerKind = pl.OwnerKind
+			pOwnerName = pl.OwnerName
+			pWorkloadName = pl.WorkloadName
+			placement = pl.Placement
+			if pl.Metadata != nil {
+				pLabels = pl.Metadata.Labels
+				pMetaAnns = pl.Metadata.Annotations
+			}
+		}
 		isAgg := isAggregatedUnmanagedPodPayload(pl)
-		isKueuePod := !isAgg && (asString(pl["workloadName"]) != "" ||
-			asString(pLabels["kueue.x-k8s.io/queue-name"]) != "" ||
-			getPodMetaAnnotationOrLabel(pMeta, "kueue.x-k8s.io/pod-group-name") != "" ||
-			asString(pLabels["kueue.x-k8s.io/managed"]) == "true")
+		isKueuePod := !isAgg && (pWorkloadName != "" ||
+			pLabels["kueue.x-k8s.io/queue-name"] != "" ||
+			firstNonEmpty(strings.TrimSpace(pMetaAnns["kueue.x-k8s.io/pod-group-name"]), strings.TrimSpace(pLabels["kueue.x-k8s.io/pod-group-name"])) != "" ||
+			pLabels["kueue.x-k8s.io/managed"] == "true")
 
 		if !isAgg && !isKueuePod && pOwnerName != "" && pOwnerKind != "DaemonSet" && pOwnerKind != "StatefulSet" && pOwnerKind != "Node" {
 			if kueueWFNamesByNS[pe.Namespace][pOwnerName] {
@@ -181,13 +201,12 @@ func schedulePostT0NonKueuePods(
 		}
 
 		_, isInf, execStr := computeCompressedPodDuration(pe.EvEpoch, pe.DeleteEpoch, opts)
-		placement := asString(pl["placement"])
 		reqs := extractPodResourceRequests(pl)
 		k8sPodName := allocateK8sName(pe.PodName, usedNames, "p", true)
 		evTSISO := schema.FormatEpochISO(&pe.EvEpoch, true)
 		aggCount := 1
-		if isAgg {
-			aggCount = max(1, asInt(pl["aggregatedPodCount"], 1))
+		if cnt, ok := aggregatedPodCount(pl); ok {
+			aggCount = max(1, cnt)
 		}
 		postNodeTols := tolerationsFromNodeTaints(pi.Nodes[placement])
 		pAnns := map[string]string{
@@ -214,6 +233,10 @@ func schedulePostT0NonKueuePods(
 			placement,
 			postNodeTols,
 		)
+		podManifest, err := schema.ObjectToUnstructuredForSSA(podDoc, false)
+		if err != nil {
+			return fmt.Errorf("convert post-t0 pod %s/%s to unstructured: %w", opts.InfraPodsNamespace, k8sPodName, err)
+		}
 		rawOff := max(0.0, pe.EvEpoch-opts.T0Epoch)
 		pi.ScheduledInfraEvents = append(pi.ScheduledInfraEvents, ScheduledInfraEvent{
 			TargetWallOffsetSec: rawOff / opts.Speedup,
@@ -225,7 +248,7 @@ func schedulePostT0NonKueuePods(
 			ObjectKind:          "Pod",
 			Name:                k8sPodName,
 			Namespace:           opts.InfraPodsNamespace,
-			Manifest:            podDoc,
+			Manifest:            podManifest,
 		})
 		nextSeq++
 	}
@@ -236,6 +259,7 @@ func schedulePostT0NonKueuePods(
 		}
 		return pi.ScheduledInfraEvents[i].Seq < pi.ScheduledInfraEvents[j].Seq
 	})
+	return nil
 }
 
 func synthesizeReferencedObjects(
@@ -246,7 +270,7 @@ func synthesizeReferencedObjects(
 	scheduledWorkflows []ScheduledWorkflow,
 	scheduledUpdates []ScheduledWorkflowUpdate,
 	infraPodsNamespace string,
-) ([]map[string]any, []string, error) {
+) ([]runtime.Object, []string, error) {
 	referencedNS := map[string]bool{infraPodsNamespace: true}
 	for ns := range pi.Namespaces {
 		referencedNS[ns] = true
@@ -293,26 +317,31 @@ func synthesizeReferencedObjects(
 		}
 	}
 
-	ensureCohortForCQ := func(cqDoc map[string]any) error {
-		if cName := asString(asMap(cqDoc["spec"])["cohortName"]); cName != "" {
-			cClean, err := schema.ValidateDNSSubdomain(cName, "ClusterQueue spec.cohortName")
-			if err != nil {
-				return err
-			}
-			if _, exists := pi.CohortsByName[cClean]; !exists {
-				pi.CohortsByName[cClean] = chamber.BuildCohortManifest(cClean)
-			}
+	ensureCohortName := func(cName string) error {
+		if cName == "" {
+			return nil
+		}
+		cClean, err := schema.ValidateDNSSubdomain(cName, "ClusterQueue spec.cohortName")
+		if err != nil {
+			return err
+		}
+		if _, exists := pi.CohortsByName[cClean]; !exists {
+			pi.CohortsByName[cClean] = chamber.BuildCohortManifest(cClean)
 		}
 		return nil
 	}
 	for _, cqDoc := range sortedMapValues(pi.CQs) {
-		if err := ensureCohortForCQ(cqDoc); err != nil {
+		if cqDoc == nil {
+			continue
+		}
+		if err := ensureCohortName(string(cqDoc.Spec.CohortName)); err != nil {
 			return nil, nil, err
 		}
 	}
 	for _, ie := range pi.ScheduledInfraEvents {
-		if ie.ObjectKind == "ClusterQueue" && len(ie.Manifest) > 0 {
-			if err := ensureCohortForCQ(ie.Manifest); err != nil {
+		if ie.ObjectKind == "ClusterQueue" && ie.Manifest != nil && len(ie.Manifest.Object) > 0 {
+			cName, _, _ := unstructured.NestedString(ie.Manifest.Object, "spec", "cohortName")
+			if err := ensureCohortName(cName); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -333,7 +362,10 @@ func synthesizeReferencedObjects(
 			}
 		}
 		for _, pInit := range iwl.Pods {
-			pcRaw := strings.TrimSpace(asString(asMap(pInit.Manifest["spec"])["priorityClassName"]))
+			if pInit.Manifest == nil {
+				continue
+			}
+			pcRaw := strings.TrimSpace(pInit.Manifest.Spec.PriorityClassName)
 			if pcRaw != "" && pcRaw != "system-cluster-critical" && pcRaw != "system-node-critical" {
 				pcK8s, err := schema.ValidateDNSSubdomain(pcRaw, "PodSpec priorityClassName")
 				if err != nil {
@@ -363,39 +395,16 @@ func synthesizeReferencedObjects(
 		}
 	}
 
-	type wfEntry struct {
-		kind     string
-		manifest map[string]any
-	}
-	var allWFManifests []wfEntry
-	for _, sw := range scheduledWorkflows {
-		allWFManifests = append(allWFManifests, wfEntry{kind: sw.ObjectKind, manifest: sw.Manifest})
-	}
-	for _, iwl := range initialWorkloads {
-		if iwl.ResubmitItem != nil {
-			allWFManifests = append(allWFManifests, wfEntry{kind: iwl.ResubmitItem.ObjectKind, manifest: iwl.ResubmitItem.Manifest})
-		}
-	}
-	for _, idep := range initialDeployments {
-		allWFManifests = append(allWFManifests, wfEntry{kind: "Deployment", manifest: idep.Manifest})
-	}
-	for _, su := range scheduledUpdates {
-		allWFManifests = append(allWFManifests, wfEntry{kind: su.ObjectKind, manifest: su.Manifest})
-	}
-
-	for _, item := range allWFManifests {
-		wMeta := asMap(item.manifest["metadata"])
-		wLabels := asMap(wMeta["labels"])
-		wAnn := asMap(wMeta["annotations"])
-		if pcName := asString(wLabels["kueue.x-k8s.io/priority-class"]); pcName != "" {
+	ensureWPCFromMeta := func(labels, anns map[string]string) error {
+		if pcName := labels["kueue.x-k8s.io/priority-class"]; pcName != "" {
 			pcClean, err := schema.ValidateDNSSubdomain(pcName, "kueue.x-k8s.io/priority-class")
 			if err != nil {
-				return nil, nil, err
+				return err
 			}
 			if _, exists := pi.PriorityClassesByName[pcClean]; !exists {
 				var prioVal *int
-				if rawP := wAnn["kueue-optimizer.gke.io/priority"]; rawP != nil {
-					if iv, err := strconv.Atoi(strings.TrimSpace(asString(rawP))); err == nil {
+				if rawP := strings.TrimSpace(anns["kueue-optimizer.gke.io/priority"]); rawP != "" {
+					if iv, err := strconv.Atoi(rawP); err == nil {
 						prioVal = &iv
 					}
 				}
@@ -408,64 +417,145 @@ func synthesizeReferencedObjects(
 				pi.PriorityClassesByName[pcClean] = chamber.BuildWorkloadPriorityClassManifest(pcClean, effPrio)
 			}
 		}
-
-		mKind := asString(item.manifest["kind"])
-		if mKind == "" {
-			mKind = item.kind
+		return nil
+	}
+	ensureK8sPC := func(pcK8sRaw string) error {
+		pcK8sRaw = strings.TrimSpace(pcK8sRaw)
+		if pcK8sRaw == "" || pcK8sRaw == "system-cluster-critical" || pcK8sRaw == "system-node-critical" {
+			return nil
 		}
-		for _, tpl := range schema.IterWorkflowPodTemplates(item.manifest, mKind) {
-			pSp := asMap(tpl.Template["spec"])
+		pcK8s, err := schema.ValidateDNSSubdomain(pcK8sRaw, "PodSpec priorityClassName")
+		if err != nil {
+			return err
+		}
+		if _, exists := pi.K8sPriorityClasses[pcK8s]; !exists {
+			fmt.Fprintf(os.Stderr, "WARNING: PriorityClass %q not found in infra.json; synthesizing with neutral priority 0\n", pcK8s)
+			pi.K8sPriorityClasses[pcK8s] = chamber.BuildPriorityClassManifest(pcK8s, 0, false, "")
+		}
+		return nil
+	}
+	ensureRuntimeClass := func(rcRaw string, loadOverhead func() (corev1.ResourceList, error)) error {
+		rcRaw = strings.TrimSpace(rcRaw)
+		if rcRaw == "" {
+			return nil
+		}
+		rcN, err := schema.ValidateDNSSubdomain(rcRaw, "PodSpec runtimeClassName")
+		if err != nil {
+			return err
+		}
+		if _, exists := pi.RuntimeClassesByName[rcN]; !exists {
+			rcDoc := chamber.BuildRuntimeClassManifest(rcN, "kwok")
+			if loadOverhead != nil {
+				overhead, err := loadOverhead()
+				if err != nil {
+					return err
+				}
+				if len(overhead) > 0 {
+					rcDoc.Overhead = &nodev1.Overhead{PodFixed: overhead}
+				}
+			}
+			pi.RuntimeClassesByName[rcN] = rcDoc
+		}
+		return nil
+	}
+	inspectUnstructuredWF := func(kind string, manifest *unstructured.Unstructured) error {
+		if manifest == nil || manifest.Object == nil {
+			return nil
+		}
+		if err := ensureWPCFromMeta(
+			unstructuredMetaStringMap(manifest, "labels"),
+			unstructuredMetaStringMap(manifest, "annotations"),
+		); err != nil {
+			return err
+		}
+		mKind := manifest.GetKind()
+		if mKind == "" {
+			mKind = kind
+		}
+		for _, tpl := range schema.IterWorkflowPodTemplates(manifest.Object, mKind) {
+			pSp := schema.AsMap(tpl.Template["spec"])
 			if pSp == nil {
 				continue
 			}
-			if rcRaw := strings.TrimSpace(asString(pSp["runtimeClassName"])); rcRaw != "" {
-				rcN, err := schema.ValidateDNSSubdomain(rcRaw, "PodSpec runtimeClassName")
-				if err != nil {
-					return nil, nil, err
-				}
-				if _, exists := pi.RuntimeClassesByName[rcN]; !exists {
-					rcDoc := chamber.BuildRuntimeClassManifest(rcN, "kwok")
-					if ovB := asMap(pSp["overhead"]); len(ovB) > 0 {
-						podFixed := map[string]any{}
-						for k, v := range ovB {
-							podFixed[k] = asString(v)
-						}
-						rcDoc["overhead"] = map[string]any{"podFixed": podFixed}
+			if rcRaw := schema.FormatScalar(pSp["runtimeClassName"]); strings.TrimSpace(rcRaw) != "" {
+				if err := ensureRuntimeClass(rcRaw, func() (corev1.ResourceList, error) {
+					ovB := schema.AsMap(pSp["overhead"])
+					if len(ovB) == 0 {
+						return nil, nil
 					}
-					pi.RuntimeClassesByName[rcN] = rcDoc
+					podFixed := make(corev1.ResourceList, len(ovB))
+					for k, v := range ovB {
+						rawQ := schema.FormatScalar(v)
+						qty, err := resource.ParseQuantity(rawQ)
+						if err != nil {
+							return nil, fmt.Errorf("parse PodSpec overhead %q=%q: %w", k, rawQ, err)
+						}
+						podFixed[corev1.ResourceName(k)] = qty
+					}
+					return podFixed, nil
+				}); err != nil {
+					return err
 				}
 			}
-			if pcK8sRaw := strings.TrimSpace(asString(pSp["priorityClassName"])); pcK8sRaw != "" &&
-				pcK8sRaw != "system-cluster-critical" && pcK8sRaw != "system-node-critical" {
-				pcK8s, err := schema.ValidateDNSSubdomain(pcK8sRaw, "PodSpec priorityClassName")
-				if err != nil {
-					return nil, nil, err
-				}
-				if _, exists := pi.K8sPriorityClasses[pcK8s]; !exists {
-					fmt.Fprintf(os.Stderr, "WARNING: PriorityClass %q not found in infra.json; synthesizing with neutral priority 0\n", pcK8s)
-					pi.K8sPriorityClasses[pcK8s] = chamber.BuildPriorityClassManifest(pcK8s, 0, false, "")
-				}
+			if err := ensureK8sPC(schema.FormatScalar(pSp["priorityClassName"])); err != nil {
+				return err
 			}
+		}
+		return nil
+	}
+
+	for _, sw := range scheduledWorkflows {
+		if err := inspectUnstructuredWF(sw.ObjectKind, sw.Manifest); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, iwl := range initialWorkloads {
+		if iwl.ResubmitItem != nil {
+			if err := inspectUnstructuredWF(iwl.ResubmitItem.ObjectKind, iwl.ResubmitItem.Manifest); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	for _, idep := range initialDeployments {
+		if idep.Manifest == nil {
+			continue
+		}
+		if err := ensureWPCFromMeta(idep.Manifest.Labels, idep.Manifest.Annotations); err != nil {
+			return nil, nil, err
+		}
+		pSpec := &idep.Manifest.Spec.Template.Spec
+		if pSpec.RuntimeClassName != nil {
+			if err := ensureRuntimeClass(*pSpec.RuntimeClassName, func() (corev1.ResourceList, error) {
+				if len(pSpec.Overhead) == 0 {
+					return nil, nil
+				}
+				return pSpec.Overhead.DeepCopy(), nil
+			}); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := ensureK8sPC(pSpec.PriorityClassName); err != nil {
+			return nil, nil, err
+		}
+	}
+	for _, su := range scheduledUpdates {
+		if err := inspectUnstructuredWF(su.ObjectKind, su.Manifest); err != nil {
+			return nil, nil, err
 		}
 	}
 
-	var prereqDocs []map[string]any
-	appendSorted := func(m map[string]map[string]any) {
-		for _, k := range sortedMapKeys(m) {
-			prereqDocs = append(prereqDocs, m[k])
-		}
-	}
-	appendSorted(pi.Namespaces)
-	appendSorted(pi.RuntimeClassesByName)
-	appendSorted(pi.K8sPriorityClasses)
-	appendSorted(pi.Topologies)
-	appendSorted(pi.FlavorsByName)
-	appendSorted(pi.CohortsByName)
-	appendSorted(pi.PriorityClassesByName)
-	appendSorted(pi.MultiKueueClustersByName)
-	appendSorted(pi.MultiKueueConfigsByName)
-	appendSorted(pi.AdmissionChecksByName)
-	appendSorted(pi.CQs)
+	var prereqDocs []runtime.Object
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.Namespaces)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.RuntimeClassesByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.K8sPriorityClasses)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.Topologies)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.FlavorsByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.CohortsByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.PriorityClassesByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.MultiKueueClustersByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.MultiKueueConfigsByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.AdmissionChecksByName)
+	prereqDocs = appendSortedRuntimeObjects(prereqDocs, pi.CQs)
 
 	for _, k := range sortedNSNameKeys(pi.LQsByKey) {
 		prereqDocs = append(prereqDocs, pi.LQsByKey[k])
@@ -476,6 +566,13 @@ func synthesizeReferencedObjects(
 		workloadNS = []string{"default"}
 	}
 	return prereqDocs, workloadNS, nil
+}
+
+func appendSortedRuntimeObjects[V runtime.Object](dst []runtime.Object, m map[string]V) []runtime.Object {
+	for _, k := range sortedMapKeys(m) {
+		dst = append(dst, m[k])
+	}
+	return dst
 }
 
 func shiftScheduledEventOffsets(

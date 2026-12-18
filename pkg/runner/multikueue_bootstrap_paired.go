@@ -17,9 +17,16 @@ package runner
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
+
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -38,17 +45,22 @@ type t0Link struct {
 	Link                MultiKueueInitialLink
 	Kind                string
 	Name                string
-	MgrParent           map[string]any
+	MgrParent           *unstructured.Unstructured
 	AgeOffsetSec        float64
-	MgrWorkload         map[string]any
-	MgrPod              map[string]any
+	MgrWorkload         *kueuev1beta2.Workload
+	MgrPod              *corev1.Pod
 	WorkerParentName    string
-	TopologyAssignments map[string]map[string]any
+	TopologyAssignments map[string]*kueuev1beta2.TopologyAssignment
 }
 
-func (l *t0Link) Namespace() string    { return l.Link.ManagerIWL.Namespace }
-func (l *t0Link) WorkloadName() string { return schema.MetaName(l.MgrWorkload) }
-func (l *t0Link) IsFinite() bool       { return iwlIsFinite(l.Link.SourceIWL(), l.MgrParent) }
+func (l *t0Link) Namespace() string { return l.Link.ManagerIWL.Namespace }
+func (l *t0Link) WorkloadName() string {
+	if l == nil || l.MgrWorkload == nil {
+		return ""
+	}
+	return l.MgrWorkload.Name
+}
+func (l *t0Link) IsFinite() bool { return iwlIsFinite(l.Link.SourceIWL(), l.MgrParent) }
 
 func rfc3339FromEpoch(epoch float64) string {
 	return time.Unix(0, int64(epoch*1e9)).UTC().Format(time.RFC3339)
@@ -62,7 +74,7 @@ func podPlacements(iwl InitialWorkloadPodGroup) []string {
 	return out
 }
 
-func t0PlacementHosts(iwl InitialWorkloadPodGroup, nodesByName map[string]map[string]any) []string {
+func t0PlacementHosts(iwl InitialWorkloadPodGroup, nodesByName map[string]*corev1.Node) []string {
 	if len(iwl.Pods) == 0 {
 		return nil
 	}
@@ -70,10 +82,10 @@ func t0PlacementHosts(iwl InitialWorkloadPodGroup, nodesByName map[string]map[st
 	for _, p := range iwl.Pods {
 		pl := strings.TrimSpace(p.Placement)
 		nodeDoc, ok := nodesByName[pl]
-		if !ok {
+		if !ok || nodeDoc == nil {
 			return nil
 		}
-		h := asString(asMap(asMap(nodeDoc["metadata"])["labels"])[hostnameLabel])
+		h := nodeDoc.Labels[hostnameLabel]
 		if h == "" {
 			h = pl
 		}
@@ -82,215 +94,248 @@ func t0PlacementHosts(iwl InitialWorkloadPodGroup, nodesByName map[string]map[st
 	return sortedMapKeys(hostSet)
 }
 
-func prepareT0Parent(doc map[string]any, kind string, onManagement bool) {
-	meta := ensureMap(doc, "metadata")
-	labels := ensureMap(meta, "labels")
-	spec := ensureMap(doc, "spec")
-	if kind == "Pod" {
-		labels[managedLabel] = "true"
-		delete(spec, "nodeName")
-		delete(spec, "suspend")
-		delete(spec, "managedBy")
-		spec["schedulingGates"] = normalizeKueuePodGates(spec["schedulingGates"])
+func prepareT0Parent(doc *unstructured.Unstructured, kind string, onManagement bool) {
+	if doc == nil {
 		return
 	}
-	spec["suspend"] = true
+	if doc.Object == nil {
+		doc.Object = make(map[string]any)
+	}
+	if kind == "Pod" {
+		labels := copyStringMap(doc.GetLabels())
+		labels[managedLabel] = "true"
+		doc.SetLabels(labels)
+		unstructured.RemoveNestedField(doc.Object, "spec", "nodeName")
+		unstructured.RemoveNestedField(doc.Object, "spec", "suspend")
+		unstructured.RemoveNestedField(doc.Object, "spec", "managedBy")
+		var existingGates []corev1.PodSchedulingGate
+		if pod, err := schema.FromUnstructured[corev1.Pod](doc); err == nil && pod != nil {
+			existingGates = pod.Spec.SchedulingGates
+		}
+		normGates := normalizeKueuePodGates(existingGates)
+		gatesAny := make([]any, 0, len(normGates))
+		for i := range normGates {
+			if gm, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&normGates[i]); err == nil {
+				gatesAny = append(gatesAny, gm)
+			}
+		}
+		mkSetNestedField(doc.Object, gatesAny, "spec", "schedulingGates")
+		return
+	}
+	mkSetNestedField(doc.Object, true, "spec", "suspend")
 	if !onManagement {
-		delete(spec, "managedBy")
+		unstructured.RemoveNestedField(doc.Object, "spec", "managedBy")
 	} else {
-		spec["managedBy"] = multiKueueManagedBy
+		mkSetNestedField(doc.Object, multiKueueManagedBy, "spec", "managedBy")
 	}
 }
 
-func buildMgrT0Parent(mIWL InitialWorkloadPodGroup) map[string]any {
-	var doc map[string]any
-	if len(mIWL.RawParentManifest) > 0 {
-		doc = deepCopyMap(mIWL.RawParentManifest)
+func buildMgrT0Parent(mIWL InitialWorkloadPodGroup) *unstructured.Unstructured {
+	var doc *unstructured.Unstructured
+	if mIWL.RawParentManifest != nil && len(mIWL.RawParentManifest.Object) > 0 {
+		doc = copyUnstructured(mIWL.RawParentManifest)
 	} else {
-		var podDoc map[string]any
-		if len(mIWL.Pods) > 0 {
-			podDoc = mIWL.Pods[0].Manifest
-		}
-		podSpec := deepCopyMap(asMap(podDoc["spec"]))
-		if podSpec == nil {
-			podSpec = make(map[string]any)
-		}
-		delete(podSpec, "nodeName")
-		if asString(podSpec["restartPolicy"]) == "" {
-			podSpec["restartPolicy"] = "Never"
-		}
-		if len(asSlice(podSpec["containers"])) == 0 {
-			podSpec["containers"] = []any{map[string]any{"name": "pause", "image": schema.DefaultPauseImage}}
-		}
-		replayAnns := make(map[string]any)
-		for k, v := range asMap(asMap(podDoc["metadata"])["annotations"]) {
-			if strings.HasPrefix(k, annotationPrefix) && k != T0CompletionHoldAnnotation {
-				replayAnns[k] = v
+		var podSpec corev1.PodSpec
+		replayAnns := make(map[string]string)
+		if len(mIWL.Pods) > 0 && mIWL.Pods[0].Manifest != nil {
+			podSpec = *mIWL.Pods[0].Manifest.Spec.DeepCopy()
+			for k, v := range mIWL.Pods[0].Manifest.Annotations {
+				if strings.HasPrefix(k, annotationPrefix) && k != T0CompletionHoldAnnotation {
+					replayAnns[k] = v
+				}
 			}
+		}
+		podSpec.NodeName = ""
+		if podSpec.RestartPolicy == "" {
+			podSpec.RestartPolicy = corev1.RestartPolicyNever
+		}
+		if len(podSpec.Containers) == 0 {
+			podSpec.Containers = []corev1.Container{{Name: "pause", Image: schema.DefaultPauseImage}}
 		}
 		name := mIWL.OwnerName
 		if name == "" {
 			name = mIWL.WorkloadName
 		}
-		cnt := max(1, len(mIWL.Pods))
-		doc = map[string]any{
-			"apiVersion": "batch/v1",
-			"kind":       "Job",
-			"metadata":   map[string]any{"name": name, "namespace": mIWL.Namespace},
-			"spec": map[string]any{
-				"parallelism": cnt,
-				"completions": cnt,
-				"template": map[string]any{
-					"metadata": map[string]any{"annotations": replayAnns},
-					"spec":     podSpec,
+		cnt := int32(max(1, len(mIWL.Pods)))
+		job := &batchv1.Job{
+			TypeMeta:   metav1.TypeMeta{APIVersion: batchv1.SchemeGroupVersion.String(), Kind: "Job"},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: mIWL.Namespace},
+			Spec: batchv1.JobSpec{
+				Parallelism: ptr.To(cnt),
+				Completions: ptr.To(cnt),
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: replayAnns},
+					Spec:       podSpec,
 				},
 			},
 		}
+		var err error
+		doc, err = schema.ObjectToUnstructuredForSSA(job, false)
+		if err != nil || doc == nil {
+			doc = &unstructured.Unstructured{Object: make(map[string]any)}
+			doc.SetAPIVersion(batchv1.SchemeGroupVersion.String())
+			doc.SetKind("Job")
+			doc.SetName(name)
+			doc.SetNamespace(mIWL.Namespace)
+		}
+		unstructured.RemoveNestedField(doc.Object, "spec", "template", "metadata", "creationTimestamp")
 	}
-	meta := ensureMap(doc, "metadata")
-	labels := copyStringAnyMap(asMap(meta["labels"]))
-	anns := copyStringAnyMap(asMap(meta["annotations"]))
+	labels := copyStringMap(doc.GetLabels())
+	anns := copyStringMap(doc.GetAnnotations())
 	for _, mkKey := range []string{prebuiltWorkloadKey, multiKueueOriginLabel} {
 		delete(labels, mkKey)
 		delete(anns, mkKey)
 	}
-	if mIWL.LocalQueueName != "" && asString(labels[queueNameLabel]) == "" {
+	if mIWL.LocalQueueName != "" && labels[queueNameLabel] == "" {
 		labels[queueNameLabel] = mIWL.LocalQueueName
 	}
-	meta["labels"] = labels
-	if len(anns) > 0 {
-		meta["annotations"] = anns
+	if len(labels) > 0 {
+		doc.SetLabels(labels)
 	} else {
-		delete(meta, "annotations")
+		unstructured.RemoveNestedField(doc.Object, "metadata", "labels")
 	}
-	kind := asString(doc["kind"])
+	if len(anns) > 0 {
+		doc.SetAnnotations(anns)
+	} else {
+		unstructured.RemoveNestedField(doc.Object, "metadata", "annotations")
+	}
+	kind := doc.GetKind()
 	if kind == "" {
 		kind = mIWL.OwnerKind
 	}
 	if kind == "" {
 		kind = "Job"
 	}
-	doc["kind"] = kind
+	doc.SetKind(kind)
 	prepareT0Parent(doc, kind, true)
 	return doc
 }
 
-func stampCompletionHoldOnParentTemplates(parentDoc map[string]any) {
+func stampCompletionHoldOnParentTemplates(parentDoc *unstructured.Unstructured) {
 	for _, tpl := range iterParentPodTemplates(parentDoc) {
-		anns := ensureMap(tpl.Meta, "annotations")
-		if strings.EqualFold(asString(anns[infiniteDurationAnnotation]), "true") ||
-			strings.EqualFold(asString(anns[longRunningAnnotation]), "true") {
+		if tpl.Template == nil {
+			continue
+		}
+		anns := copyStringMap(tpl.Template.GetAnnotations())
+		if strings.EqualFold(anns[infiniteDurationAnnotation], "true") ||
+			strings.EqualFold(anns[longRunningAnnotation], "true") {
 			continue
 		}
 		anns[T0CompletionHoldAnnotation] = "true"
+		tpl.Template.SetAnnotations(anns)
 	}
 }
 
-func buildWorkerT0Parent(item *t0Link) map[string]any {
+func buildWorkerT0Parent(item *t0Link) *unstructured.Unstructured {
 	wIWL := item.Link.WorkerIWL
-	var wRaw map[string]any
-	if wIWL != nil && len(wIWL.RawParentManifest) > 0 {
+	var wRaw *unstructured.Unstructured
+	if wIWL != nil && wIWL.RawParentManifest != nil && len(wIWL.RawParentManifest.Object) > 0 {
 		wRaw = wIWL.RawParentManifest
 	}
-	useWorkerRaw := wRaw != nil && asString(wRaw["kind"]) == item.Kind && (schema.MetaName(wRaw) == "" || schema.MetaName(wRaw) == item.Name)
-	var doc map[string]any
+	useWorkerRaw := wRaw != nil && wRaw.GetKind() == item.Kind && (wRaw.GetName() == "" || wRaw.GetName() == item.Name)
+	var doc *unstructured.Unstructured
 	if useWorkerRaw {
-		doc = deepCopyMap(wRaw)
+		doc = copyUnstructured(wRaw)
 	} else {
-		doc = deepCopyMap(item.MgrParent)
+		doc = copyUnstructured(item.MgrParent)
 	}
-	meta := ensureMap(doc, "metadata")
-	if strings.TrimSpace(asString(meta["name"])) == "" {
-		meta["name"] = item.Name
+	if doc == nil {
+		doc = &unstructured.Unstructured{Object: make(map[string]any)}
+		doc.SetKind(item.Kind)
 	}
-	if strings.TrimSpace(asString(meta["namespace"])) == "" {
-		meta["namespace"] = item.Namespace()
+	if strings.TrimSpace(doc.GetName()) == "" {
+		doc.SetName(item.Name)
 	}
-	labels := copyStringAnyMap(asMap(meta["labels"]))
+	if strings.TrimSpace(doc.GetNamespace()) == "" {
+		doc.SetNamespace(item.Namespace())
+	}
+	labels := copyStringMap(doc.GetLabels())
 	labels[multiKueueOriginLabel] = item.Link.Origin
 	labels[prebuiltWorkloadKey] = item.WorkloadName()
-	if wIWL != nil && wIWL.LocalQueueName != "" && asString(labels[queueNameLabel]) == "" {
+	if wIWL != nil && wIWL.LocalQueueName != "" && labels[queueNameLabel] == "" {
 		labels[queueNameLabel] = wIWL.LocalQueueName
 	}
-	meta["labels"] = labels
-	anns := copyStringAnyMap(asMap(meta["annotations"]))
+	doc.SetLabels(labels)
+	anns := copyStringMap(doc.GetAnnotations())
 	anns[prebuiltWorkloadKey] = item.WorkloadName()
-	meta["annotations"] = anns
+	doc.SetAnnotations(anns)
 	prepareT0Parent(doc, item.Kind, false)
 	if item.IsFinite() {
 		stampCompletionHoldOnParentTemplates(doc)
 	}
 	if item.Kind == "Pod" {
-		syncPodServiceAccountMounts(ensureMap(doc, "spec"), item.MgrPod)
+		syncPodServiceAccountMounts(doc, item.MgrPod)
 	}
 	return doc
 }
 
-func findOwnerWorkload(workloads []map[string]any, ownerKind, ownerName string) map[string]any {
-	var live []map[string]any
+func findOwnerWorkload(workloads []*kueuev1beta2.Workload, ownerKind, ownerName string) *kueuev1beta2.Workload {
+	var live []*kueuev1beta2.Workload
 	for _, wl := range workloads {
-		if asMap(wl["metadata"])["deletionTimestamp"] == nil {
+		if wl != nil && wl.DeletionTimestamp == nil {
 			live = append(live, wl)
 		}
 	}
 	for _, wl := range live {
-		if slices.Contains(schema.OwnerRefNames(wl, ownerKind), ownerName) {
+		if hasOwnerRef(wl.OwnerReferences, ownerKind, ownerName) {
 			return wl
 		}
 	}
 	for _, wl := range live {
-		if WorkloadNameMatchesOwner(schema.MetaName(wl), ownerKind, ownerName) {
+		if WorkloadNameMatchesOwner(wl.Name, ownerKind, ownerName) {
 			return wl
 		}
 	}
 	return nil
 }
 
-func podBelongsToParent(podMeta map[string]any, kind, parentName, workloadName string) bool {
-	if kind == "Pod" {
-		return asString(podMeta["name"]) == parentName
+func podBelongsToParent(pod *corev1.Pod, kind, parentName, workloadName string) bool {
+	if pod == nil {
+		return false
 	}
-	if workloadName != "" && asString(asMap(podMeta["annotations"])[workloadAnnotation]) == workloadName {
+	if kind == "Pod" {
+		return pod.Name == parentName
+	}
+	if workloadName != "" && pod.Annotations[workloadAnnotation] == workloadName {
 		return true
 	}
-	labels := asMap(podMeta["labels"])
 	if kind == "JobSet" {
-		return asString(labels["jobset.sigs.k8s.io/jobset-name"]) == parentName
+		return pod.Labels["jobset.sigs.k8s.io/jobset-name"] == parentName
 	}
-	return asString(labels["batch.kubernetes.io/job-name"]) == parentName || asString(labels["job-name"]) == parentName
+	return pod.Labels["batch.kubernetes.io/job-name"] == parentName || pod.Labels["job-name"] == parentName
 }
 
-func preAdmittedStatus(clusterQueue string, psas []map[string]any, ts, role string) map[string]any {
-	psaAny := make([]any, len(psas))
-	for i, p := range psas {
-		psaAny[i] = deepCopyMap(p)
+func preAdmittedStatus(clusterQueue string, psas []kueuev1beta2.PodSetAssignment, ts, role string) kueuev1beta2.WorkloadStatus {
+	copied := make([]kueuev1beta2.PodSetAssignment, len(psas))
+	for i := range psas {
+		psas[i].DeepCopyInto(&copied[i])
 	}
 	return buildPreAdmittedWorkloadStatus(
-		clusterQueue, psaAny, ts,
+		clusterQueue, copied, ts,
 		fmt.Sprintf("Pre-admitted MultiKueue %s initial workload at t0", role),
 		nil, "",
 	)
 }
 
-func dispatchedStatus(worker string, admissionChecks []string, clusterQueue string, psas []map[string]any, ts string) map[string]any {
-	psaAny := make([]any, len(psas))
-	for i, p := range psas {
-		psaAny[i] = deepCopyMap(p)
+func dispatchedStatus(worker string, admissionChecks []string, clusterQueue string, psas []kueuev1beta2.PodSetAssignment, ts string) kueuev1beta2.WorkloadStatus {
+	copied := make([]kueuev1beta2.PodSetAssignment, len(psas))
+	for i := range psas {
+		psas[i].DeepCopyInto(&copied[i])
 	}
 	st := buildPreAdmittedWorkloadStatus(
-		clusterQueue, psaAny, ts,
+		clusterQueue, copied, ts,
 		"Pre-admitted MultiKueue manager initial workload at t0",
 		admissionChecks,
 		fmt.Sprintf("The workload was admitted on %q", worker),
 	)
-	st["clusterName"] = worker
-	if _, ok := st["admissionChecks"]; !ok {
-		st["admissionChecks"] = []any{}
+	st.ClusterName = ptr.To(worker)
+	if st.AdmissionChecks == nil {
+		st.AdmissionChecks = []kueuev1beta2.AdmissionCheckState{}
 	}
 	return st
 }
 
-func cqAdmissionChecks(cqDoc map[string]any, defaultCheck string) []string {
+func cqAdmissionChecks(cqDoc *kueuev1beta2.ClusterQueue, defaultCheck string) []string {
 	if checks := CQApplicableAdmissionChecks(cqDoc, nil); len(checks) > 0 {
 		return checks
 	}
@@ -300,19 +345,43 @@ func cqAdmissionChecks(cqDoc map[string]any, defaultCheck string) []string {
 	return nil
 }
 
-func listByNamespace(ctx context.Context, client *k8sclient.ChamberClient, pathFmt string, namespaces []string) map[string][]map[string]any {
-	out := make(map[string][]map[string]any)
+func listByNamespace[T any](ctx context.Context, namespaces []string, listFn func(context.Context, string) ([]T, error)) map[string][]T {
+	out := make(map[string][]T)
 	seen := make(map[string]bool)
 	for _, ns := range namespaces {
 		if ns == "" || seen[ns] {
 			continue
 		}
 		seen[ns] = true
-		if items, err := client.ListItems(ctx, fmt.Sprintf(pathFmt, ns), k8sclient.DefaultRequestOptions()); err == nil {
+		if items, err := listFn(ctx, ns); err == nil {
 			out[ns] = items
 		}
 	}
 	return out
+}
+
+func mkListWorkloadsInNS(ctx context.Context, client *k8sclient.ChamberClient, ns string) ([]*kueuev1beta2.Workload, error) {
+	list, err := client.Kueue().KueueV1beta2().Workloads(ns).List(ctx, metav1.ListOptions{})
+	if err != nil || list == nil {
+		return nil, err
+	}
+	out := make([]*kueuev1beta2.Workload, len(list.Items))
+	for i := range list.Items {
+		out[i] = &list.Items[i]
+	}
+	return out, nil
+}
+
+func mkListPodsInNS(ctx context.Context, client *k8sclient.ChamberClient, ns string) ([]*corev1.Pod, error) {
+	list, err := client.Clientset().CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+	if err != nil || list == nil {
+		return nil, err
+	}
+	out := make([]*corev1.Pod, len(list.Items))
+	for i := range list.Items {
+		out[i] = &list.Items[i]
+	}
+	return out, nil
 }
 
 func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, items []*t0Link, timeout time.Duration) error {
@@ -321,7 +390,7 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 		var pending []*t0Link
 		var nss []string
 		for _, it := range items {
-			if len(it.MgrWorkload) == 0 {
+			if it.MgrWorkload == nil {
 				pending = append(pending, it)
 				nss = append(nss, it.Namespace())
 			}
@@ -329,7 +398,9 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 		if len(pending) == 0 {
 			return nil
 		}
-		wlsByNS := listByNamespace(ctx, client, kueueAPI+"/namespaces/%s/workloads", nss)
+		wlsByNS := listByNamespace(ctx, nss, func(c context.Context, ns string) ([]*kueuev1beta2.Workload, error) {
+			return mkListWorkloadsInNS(c, client, ns)
+		})
 		stillMissing := 0
 		for _, it := range pending {
 			if wl := findOwnerWorkload(wlsByNS[it.Namespace()], it.Kind, it.Name); wl != nil {
@@ -344,7 +415,7 @@ func waitForMgrWorkloads(ctx context.Context, client *k8sclient.ChamberClient, i
 		if time.Now().After(deadline) {
 			var missing []string
 			for _, it := range pending {
-				if len(it.MgrWorkload) == 0 {
+				if it.MgrWorkload == nil {
 					missing = append(missing, it.Namespace()+"/"+it.Name)
 				}
 			}
@@ -373,11 +444,13 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 		if len(missing) == 0 {
 			return nil
 		}
-		podsByNS := listByNamespace(ctx, client, "/api/v1/namespaces/%s/pods", nss)
+		podsByNS := listByNamespace(ctx, nss, func(c context.Context, ns string) ([]*corev1.Pod, error) {
+			return mkListPodsInNS(c, client, ns)
+		})
 		still := 0
 		for _, it := range missing {
 			for _, p := range podsByNS[it.Namespace()] {
-				if schema.MetaName(p) == it.Name && asMap(p["metadata"])["deletionTimestamp"] == nil {
+				if p != nil && p.Name == it.Name && p.DeletionTimestamp == nil {
 					it.MgrPod = p
 					break
 				}
@@ -405,14 +478,11 @@ func waitForMgrStandalonePods(ctx context.Context, client *k8sclient.ChamberClie
 }
 
 func expectedPodCountForLink(it *t0Link) int {
-	podSets := asSlice(asMap(it.MgrWorkload["spec"])["podSets"])
-	if len(podSets) > 0 {
+	if it.MgrWorkload != nil && len(it.MgrWorkload.Spec.PodSets) > 0 {
 		total := 0
-		for _, rawPS := range podSets {
-			if ps := asMap(rawPS); ps != nil {
-				if c, ok := asIntExact(ps["count"]); ok && c > 0 {
-					total += c
-				}
+		for _, ps := range it.MgrWorkload.Spec.PodSets {
+			if ps.Count > 0 {
+				total += int(ps.Count)
 			}
 		}
 		if total > 0 {
@@ -422,7 +492,7 @@ func expectedPodCountForLink(it *t0Link) int {
 	return max(1, len(it.Link.SourceIWL().Pods))
 }
 
-func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient, wName string, items []*t0Link, timeout time.Duration) (map[int][]map[string]any, error) {
+func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient, wName string, items []*t0Link, timeout time.Duration) (map[int][]*corev1.Pod, error) {
 	nsSet := make(map[string]bool)
 	expectedPods := make([]int, len(items))
 	for i, it := range items {
@@ -431,7 +501,7 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 	}
 	namespaces := sortedMapKeys(nsSet)
 	adopted := make(map[int]bool, len(items))
-	podsByItem := make(map[int][]map[string]any, len(items))
+	podsByItem := make(map[int][]*corev1.Pod, len(items))
 	deadline := time.Now().Add(timeout)
 
 	for {
@@ -442,12 +512,14 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 					pendingNSS = append(pendingNSS, it.Namespace())
 				}
 			}
-			wlsByNS := listByNamespace(ctx, client, kueueAPI+"/namespaces/%s/workloads", pendingNSS)
-			wlIdx := make(map[[2]string]map[string]any)
+			wlsByNS := listByNamespace(ctx, pendingNSS, func(c context.Context, ns string) ([]*kueuev1beta2.Workload, error) {
+				return mkListWorkloadsInNS(c, client, ns)
+			})
+			wlIdx := make(map[[2]string]*kueuev1beta2.Workload)
 			for ns, list := range wlsByNS {
 				for _, w := range list {
-					if n := schema.MetaName(w); n != "" && asMap(w["metadata"])["deletionTimestamp"] == nil {
-						wlIdx[[2]string{ns, n}] = w
+					if w != nil && w.Name != "" && w.DeletionTimestamp == nil {
+						wlIdx[[2]string{ns, w.Name}] = w
 					}
 				}
 			}
@@ -456,24 +528,25 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 					continue
 				}
 				if wl := wlIdx[[2]string{it.Namespace(), it.WorkloadName()}]; wl != nil {
-					if slices.Contains(schema.OwnerRefNames(wl, it.Kind), it.WorkerParentName) {
+					if hasOwnerRef(wl.OwnerReferences, it.Kind, it.WorkerParentName) {
 						adopted[pos] = true
 					}
 				}
 			}
 		}
 		if len(adopted) == len(items) {
-			podsByNS := listByNamespace(ctx, client, "/api/v1/namespaces/%s/pods", namespaces)
+			podsByNS := listByNamespace(ctx, namespaces, func(c context.Context, ns string) ([]*corev1.Pod, error) {
+				return mkListPodsInNS(c, client, ns)
+			})
 			allOK := true
 			for pos, it := range items {
-				var matched []map[string]any
+				var matched []*corev1.Pod
 				for _, pod := range podsByNS[it.Namespace()] {
-					meta := asMap(pod["metadata"])
-					if meta == nil || meta["deletionTimestamp"] != nil {
+					if pod == nil || pod.DeletionTimestamp != nil {
 						continue
 					}
-					if podBelongsToParent(meta, it.Kind, it.WorkerParentName, it.WorkloadName()) {
-						matched = append(matched, meta)
+					if podBelongsToParent(pod, it.Kind, it.WorkerParentName, it.WorkloadName()) {
+						matched = append(matched, pod)
 					}
 				}
 				podsByItem[pos] = matched
@@ -500,7 +573,7 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 	}
 }
 
-func resolveCQFromCatalog(cat *clusterResourceCatalog, candidates []string) (string, map[string]any) {
+func resolveCQFromCatalog(cat *clusterResourceCatalog, candidates []string) (string, *kueuev1beta2.ClusterQueue) {
 	for _, c := range candidates {
 		if c != "" {
 			if doc, ok := cat.CQsByName[c]; ok {
@@ -520,12 +593,17 @@ func resolveCQFromCatalog(cat *clusterResourceCatalog, candidates []string) (str
 	return "", nil
 }
 
-func ssaApplyWorkloadStatus(ctx context.Context, client *k8sclient.ChamberClient, ns, name string, statusBody map[string]any) error {
-	doc := map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "Workload",
-		"metadata":   map[string]any{"name": name, "namespace": ns},
-		"status":     statusBody,
+func ssaApplyWorkloadStatus(ctx context.Context, client *k8sclient.ChamberClient, ns, name string, statusBody kueuev1beta2.WorkloadStatus) error {
+	doc := &kueuev1beta2.Workload{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "Workload",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+		},
+		Status: statusBody,
 	}
 	return client.SSAPatchStatus(ctx, doc, "kueue-admission")
 }

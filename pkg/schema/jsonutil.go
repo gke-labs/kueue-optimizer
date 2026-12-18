@@ -117,9 +117,9 @@ func decodeNormalizedJSON(data []byte) (any, error) {
 	return normalizeJSONValue(v), nil
 }
 
-// LoadJSONLEvents reads an NDJSON file one line at a time, also supporting legacy JSON array files.
+// loadJSONLEvents reads an NDJSON file one line at a time, also supporting legacy JSON array files.
 // Integer JSON numbers are preserved as int64 and floating-point numbers as float64.
-func LoadJSONLEvents(path string, missingOK bool) ([]map[string]any, error) {
+func loadJSONLEvents(path string, missingOK bool) ([]map[string]any, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

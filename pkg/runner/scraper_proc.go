@@ -462,7 +462,10 @@ func waitForScraperT0Barrier(
 								consumed += int64(len(lineBytes))
 								continue
 							}
-							var ev map[string]any
+							var ev struct {
+								EventType any             `json:"eventType"`
+								Payload   json.RawMessage `json:"payload"`
+							}
 							if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
 								if hasLineEnd {
 									consumed += int64(len(lineBytes))
@@ -471,15 +474,20 @@ func waitForScraperT0Barrier(
 								break
 							}
 							consumed += int64(len(lineBytes))
-							evType := asString(ev["eventType"])
+							evType := schema.FormatScalar(ev.EventType)
 							if evType != "" && evType != "New" {
 								continue
 							}
 							totalEvents++
-							if payload := asMap(ev["payload"]); payload != nil {
-								kind := asString(payload["kind"])
-								if _, tracked := counts[kind]; tracked {
-									counts[kind]++
+							if len(ev.Payload) > 0 {
+								var payload struct {
+									Kind any `json:"kind"`
+								}
+								if json.Unmarshal(ev.Payload, &payload) == nil {
+									kind := schema.FormatScalar(payload.Kind)
+									if _, tracked := counts[kind]; tracked {
+										counts[kind]++
+									}
 								}
 							}
 						}

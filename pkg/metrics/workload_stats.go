@@ -54,27 +54,7 @@ type StarvationSummary struct {
 	MaxUnadmittedWaitSec float64 `json:"maxUnadmittedWaitSec"`
 }
 
-func extractLegacyPriorityClassNames(snapshot map[string]any) map[NamespacedKey]string {
-	if snapshot == nil {
-		return nil
-	}
-	var out map[NamespacedKey]string
-	for _, rawWL := range schema.SliceOfMaps(snapshot["workloads"]) {
-		spec := schema.AsMap(rawWL["spec"])
-		if pcName := strings.TrimSpace(schema.AsString(spec["priorityClassName"])); pcName != "" {
-			if out == nil {
-				out = make(map[NamespacedKey]string)
-			}
-			out[NamespacedKey{
-				Namespace: defaultNamespace(schema.MetaNamespace(rawWL)),
-				Name:      schema.MetaName(rawWL),
-			}] = pcName
-		}
-	}
-	return out
-}
-
-func workloadPriorityClassName(wl *kueuev1beta2.Workload, legacyNames map[NamespacedKey]string) string {
+func workloadPriorityClassName(wl *kueuev1beta2.Workload, legacyNames map[[2]string]string) string {
 	if wl == nil {
 		return "<none>"
 	}
@@ -84,7 +64,7 @@ func workloadPriorityClassName(wl *kueuev1beta2.Workload, legacyNames map[Namesp
 		}
 	}
 	if legacyNames != nil {
-		key := NamespacedKey{Namespace: defaultNamespace(wl.Namespace), Name: wl.Name}
+		key := [2]string{defaultNamespace(wl.Namespace), wl.Name}
 		if name := strings.TrimSpace(legacyNames[key]); name != "" {
 			return name
 		}
@@ -102,7 +82,7 @@ func workloadPriorityClassName(wl *kueuev1beta2.Workload, legacyNames map[Namesp
 
 // ExtractPriorityClassValues extracts WorkloadPriorityClass numeric values from a typed
 // ClusterSnapshot, supplemented by any observed spec.priority values on decoded Workloads.
-func ExtractPriorityClassValues(snap *k8sclient.TypedClusterSnapshot, legacyNames map[NamespacedKey]string) map[string]int32 {
+func ExtractPriorityClassValues(snap *k8sclient.ClusterSnapshot) map[string]int32 {
 	if snap == nil {
 		return nil
 	}
@@ -117,7 +97,7 @@ func ExtractPriorityClassValues(snap *k8sclient.TypedClusterSnapshot, legacyName
 		if wl.Spec.Priority == nil {
 			continue
 		}
-		pcName := workloadPriorityClassName(wl, legacyNames)
+		pcName := workloadPriorityClassName(wl, snap.LegacyPriorityClassNames)
 		if pcName != "" && pcName != "<none>" {
 			if _, exists := out[pcName]; !exists {
 				out[pcName] = *wl.Spec.Priority
@@ -153,15 +133,14 @@ func workloadWasPreemptedOrRequeued(wl *kueuev1beta2.Workload) bool {
 // Kueue overwrites Admitted.LastTransitionTime on re-admission, which would contaminate wait
 // time with prior execution time.
 func ComputeExactWorkloadWaitTimes(
-	snap *k8sclient.TypedClusterSnapshot,
+	snap *k8sclient.ClusterSnapshot,
 	startEpoch, endEpoch float64,
-	legacyNames map[NamespacedKey]string,
 ) *ExactWorkloadWaitSummary {
 	if snap == nil || len(snap.Workloads) == 0 {
 		return nil
 	}
 	hasWindow := endEpoch > startEpoch && isFiniteFloat(startEpoch) && isFiniteFloat(endEpoch)
-	priorityValues := ExtractPriorityClassValues(snap, legacyNames)
+	priorityValues := ExtractPriorityClassValues(snap)
 
 	waitsByPrio := make(map[string][]float64)
 	var allWaits []float64
@@ -223,7 +202,7 @@ func ComputeExactWorkloadWaitTimes(
 			continue
 		}
 		waitSec := math.Max(0.0, tAdmit-tCreated)
-		pc := workloadPriorityClassName(wl, legacyNames)
+		pc := workloadPriorityClassName(wl, snap.LegacyPriorityClassNames)
 		waitsByPrio[pc] = append(waitsByPrio[pc], waitSec)
 		allWaits = append(allWaits, waitSec)
 	}
@@ -296,7 +275,7 @@ func FormatExactWaitTimeRows(summary *ExactWorkloadWaitSummary) [][]string {
 
 // ComputeStarvationSummary computes end-of-window workload starvation metrics
 // (UnadmittedCount and MaxUnadmittedWaitSec) from typed Workloads in ClusterSnapshot.
-func ComputeStarvationSummary(snap *k8sclient.TypedClusterSnapshot, startEpoch, endEpoch float64) *StarvationSummary {
+func ComputeStarvationSummary(snap *k8sclient.ClusterSnapshot, startEpoch, endEpoch float64) *StarvationSummary {
 	if snap == nil {
 		return nil
 	}

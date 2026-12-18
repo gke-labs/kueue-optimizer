@@ -23,12 +23,12 @@ import (
 )
 
 type matchedPodItem struct {
-	payload map[string]any
+	payload *schema.ScrapedPodPayload
 	reqs    map[string]float64
 }
 
 func matchT0PodsLegacyPrefix(
-	qualifying []schema.InitialPodEntry,
+	qualifying []schema.ScrapedPodEntry,
 	podParsedReqs []map[string]float64,
 	admittedAtStart []*ParsedWorkload,
 	activeT0Indices []int,
@@ -64,7 +64,7 @@ func matchT0PodsLegacyPrefix(
 }
 
 func matchT0PodsLegacyProfile(
-	qualifying []schema.InitialPodEntry,
+	qualifying []schema.ScrapedPodEntry,
 	podParsedReqs []map[string]float64,
 	admittedAtStart []*ParsedWorkload,
 	activeT0Indices []int,
@@ -138,7 +138,7 @@ func matchT0PodsLegacyProfile(
 }
 
 func matchT0PodsToWorkloads(
-	qualifying []schema.InitialPodEntry,
+	qualifying []schema.ScrapedPodEntry,
 	podParsedReqs []map[string]float64,
 	admittedAtStart []*ParsedWorkload,
 	activeT0Indices []int,
@@ -146,7 +146,7 @@ func matchT0PodsToWorkloads(
 ) map[int][]matchedPodItem {
 	hasEnrichedLinkage := false
 	for _, entry := range qualifying {
-		if schema.AsString(entry.Payload["workloadName"]) != "" || schema.AsString(entry.Payload["ownerName"]) != "" {
+		if entry.Payload != nil && (entry.Payload.WorkloadName != "" || entry.Payload.OwnerName != "") {
 			hasEnrichedLinkage = true
 			break
 		}
@@ -185,12 +185,12 @@ func matchT0PodsToWorkloads(
 
 	for pIdx, entry := range qualifying {
 		pl := entry.Payload
-		if parseAggregatedPodCount(pl) > 0 {
+		if pl == nil || parseAggregatedPodCount(pl) > 0 {
 			continue
 		}
-		pWL := schema.AsString(pl["workloadName"])
-		pOKind := schema.AsString(pl["ownerKind"])
-		pOwner := schema.AsString(pl["ownerName"])
+		pWL := pl.WorkloadName
+		pOKind := pl.OwnerKind
+		pOwner := pl.OwnerName
 		if pWL == "" && pOwner == "" {
 			continue
 		}
@@ -253,7 +253,7 @@ func allocateMatchedPodsToPodSets(psGroups []schema.PodSetShape, matchedPods []m
 		psName := grp.PodSetName
 		rankItem := func(it matchedPodItem) (int, int) {
 			r0, r1 := 1, 1
-			if schema.AsString(it.payload["podSetName"]) == psName {
+			if it.payload != nil && it.payload.PodSetName == psName {
 				r0 = 0
 			}
 			if accelGrp != "" && schema.CanonicalAccelProfile(it.reqs) == accelGrp {

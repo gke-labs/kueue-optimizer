@@ -33,10 +33,53 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+func writeEmptyK8sList(w http.ResponseWriter, path string) {
+	apiVersion, kind := "v1", "List"
+	switch {
+	case strings.HasSuffix(path, "/nodes"):
+		apiVersion, kind = "v1", "NodeList"
+	case strings.HasSuffix(path, "/namespaces"):
+		apiVersion, kind = "v1", "NamespaceList"
+	case strings.HasSuffix(path, "/secrets"):
+		apiVersion, kind = "v1", "SecretList"
+	case strings.HasSuffix(path, "/pods"):
+		apiVersion, kind = "v1", "PodList"
+	case strings.HasSuffix(path, "/workloads"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "WorkloadList"
+	case strings.HasSuffix(path, "/localqueues"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "LocalQueueList"
+	case strings.HasSuffix(path, "/clusterqueues"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "ClusterQueueList"
+	case strings.HasSuffix(path, "/admissionchecks"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "AdmissionCheckList"
+	case strings.HasSuffix(path, "/multikueueconfigs"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "MultiKueueConfigList"
+	case strings.HasSuffix(path, "/multikueueclusters"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "MultiKueueClusterList"
+	case strings.HasSuffix(path, "/resourceflavors"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "ResourceFlavorList"
+	case strings.HasSuffix(path, "/topologies"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "TopologyList"
+	case strings.HasSuffix(path, "/cohorts"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "CohortList"
+	case strings.HasSuffix(path, "/workloadpriorityclasses"):
+		apiVersion, kind = "kueue.x-k8s.io/v1beta2", "WorkloadPriorityClassList"
+	case strings.HasSuffix(path, "/runtimeclasses"):
+		apiVersion, kind = "node.k8s.io/v1", "RuntimeClassList"
+	case strings.HasSuffix(path, "/priorityclasses"):
+		apiVersion, kind = "scheduling.k8s.io/v1", "PriorityClassList"
+	case strings.HasSuffix(path, "/jobsets"):
+		apiVersion, kind = "jobset.x-k8s.io/v1alpha2", "JobSetList"
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": apiVersion, "kind": kind, "items": []any{}})
+}
 
 func TestAllocateFederationPortsAndTopologyNaming(t *testing.T) {
 	t.Setenv("LOCAL_PROMETHEUS_PORT", "")
@@ -207,26 +250,28 @@ func TestMultiKueueConnectivityStatusAnd5WaveCleanup(t *testing.T) {
 			for _, name := range []string{"worker-01", "worker-02"} {
 				if mkClusters[name] {
 					items = append(items, map[string]any{
-						"metadata": map[string]any{"name": name},
-						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
+						"apiVersion": "kueue.x-k8s.io/v1beta2",
+						"kind":       "MultiKueueCluster",
+						"metadata":   map[string]any{"name": name},
+						"status":     map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
 					})
 				}
 			}
 			mu.Unlock()
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "MultiKueueClusterList", "items": items})
 		case "/apis/kueue.x-k8s.io/v1beta2/admissionchecks/" + topo.AdmissionCheckName,
 			"/apis/kueue.x-k8s.io/v1beta2/clusterqueues/" + topo.ClusterQueueName,
 			"/apis/kueue.x-k8s.io/v1beta2/namespaces/" + topo.WorkloadNamespace + "/localqueues/" + topo.LocalQueueName:
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
 			})
-		case "/apis/kueue.x-k8s.io/v1beta2/namespaces/ai-lab/workloads", "/apis/kueue.x-k8s.io/v1beta2/workloads":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
-		case "/api/v1/namespaces/ai-lab/pods", "/api/v1/pods",
+		case "/apis/kueue.x-k8s.io/v1beta2/namespaces/ai-lab/workloads", "/apis/kueue.x-k8s.io/v1beta2/workloads",
 			"/apis/kueue.x-k8s.io/v1beta2/admissionchecks",
 			"/apis/kueue.x-k8s.io/v1beta2/multikueueconfigs",
+			"/apis/kueue.x-k8s.io/v1beta2/clusterqueues",
+			"/api/v1/namespaces/ai-lab/pods", "/api/v1/pods",
 			"/api/v1/namespaces/kueue-system/secrets":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			writeEmptyK8sList(w, r.URL.Path)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -255,26 +300,26 @@ func TestMultiKueueConnectivityStatusAnd5WaveCleanup(t *testing.T) {
 
 	// QueryMultiKueueStatus counts only confirmed status.clusterName, never nominatedClusterNames,
 	// and excludes failed finishes (including spaced failure tokens like "backoff limit").
-	preloadedMgrWLs := []map[string]any{
+	preloadedMgrWLs := []*kueuev1beta2.Workload{
 		{
-			"metadata": map[string]any{"name": "wl-ok", "namespace": "ai-lab"},
-			"status": map[string]any{
-				"clusterName": "worker-01",
-				"conditions":  []any{map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-ok", Namespace: "ai-lab"},
+			Status: kueuev1beta2.WorkloadStatus{
+				ClusterName: ptr.To("worker-01"),
+				Conditions:  []metav1.Condition{{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: "Succeeded"}},
 			},
 		},
 		{
-			"metadata": map[string]any{"name": "wl-failed", "namespace": "ai-lab"},
-			"status": map[string]any{
-				"clusterName": "worker-01",
-				"conditions":  []any{map[string]any{"type": "Finished", "status": "True", "reason": "JobFailed", "message": "Job reached backoff limit"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-failed", Namespace: "ai-lab"},
+			Status: kueuev1beta2.WorkloadStatus{
+				ClusterName: ptr.To("worker-01"),
+				Conditions:  []metav1.Condition{{Type: kueuev1beta2.WorkloadFinished, Status: metav1.ConditionTrue, Reason: "JobFailed", Message: "Job reached backoff limit"}},
 			},
 		},
 		{
-			"metadata": map[string]any{"name": "wl-nominated-only", "namespace": "ai-lab"},
-			"status": map[string]any{
-				"nominatedClusterNames": []any{"worker-02"},
-				"conditions":            []any{map[string]any{"type": "QuotaReserved", "status": "True"}},
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-nominated-only", Namespace: "ai-lab"},
+			Status: kueuev1beta2.WorkloadStatus{
+				NominatedClusterNames: []string{"worker-02"},
+				Conditions:            []metav1.Condition{{Type: kueuev1beta2.WorkloadQuotaReserved, Status: metav1.ConditionTrue}},
 			},
 		},
 	}
@@ -350,22 +395,22 @@ func TestCleanupChamberWaitsForTopologiesAndCohortsFinalizers(t *testing.T) {
 			return
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/topologies"):
 			if !topoDeleted {
-				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"tas-topo"}}]}`))
+				_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"TopologyList","items":[{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Topology","metadata":{"name":"tas-topo"}}]}`))
 				return
 			}
 			topoPostPolls++
 			if topoPostPolls < 2 {
-				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"tas-topo","deletionTimestamp":"2026-01-01T00:00:00Z"}}]}`))
+				_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"TopologyList","items":[{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Topology","metadata":{"name":"tas-topo","deletionTimestamp":"2026-01-01T00:00:00Z"}}]}`))
 				return
 			}
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/cohorts"):
 			if !cohortDeleted {
-				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"cohort-a"}}]}`))
+				_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"CohortList","items":[{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Cohort","metadata":{"name":"cohort-a"}}]}`))
 				return
 			}
 			cohortPostPolls++
 			if cohortPostPolls < 2 {
-				_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"cohort-a","deletionTimestamp":"2026-01-01T00:00:00Z"}}]}`))
+				_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"CohortList","items":[{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Cohort","metadata":{"name":"cohort-a","deletionTimestamp":"2026-01-01T00:00:00Z"}}]}`))
 				return
 			}
 		}
@@ -373,7 +418,7 @@ func TestCleanupChamberWaitsForTopologiesAndCohortsFinalizers(t *testing.T) {
 			_, _ = w.Write([]byte(`{}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"items":[]}`))
+		writeEmptyK8sList(w, r.URL.Path)
 	}))
 	defer srv.Close()
 
@@ -433,17 +478,17 @@ func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 	defer cc.Close()
 
 	// Non-positive timeout must return false immediately without issuing any RPC (or warning).
-	if ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, 0, "Pods", "ch"); ok {
+	if ok := WaitCollectionEmpty(context.Background(), cc, k8sclient.PodsV1GVR, "", nil, 0, "Pods", "ch"); ok {
 		t.Fatal("expected WaitCollectionEmpty(0) = false")
 	}
-	if ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, -10*time.Millisecond, "Pods", "ch"); ok {
+	if ok := WaitCollectionEmpty(context.Background(), cc, k8sclient.PodsV1GVR, "", nil, -10*time.Millisecond, "Pods", "ch"); ok {
 		t.Fatal("expected WaitCollectionEmpty(-10ms) = false")
 	}
 	if got := getCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 GET calls for non-positive timeouts, got %d", got)
 	}
 
-	// HTTP 404 from ListItems is treated as empty and returns true immediately.
+	// HTTP 404 from List is treated as empty and returns true immediately.
 	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
@@ -453,7 +498,7 @@ func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cc404.Close()
-	if ok := WaitCollectionEmpty(context.Background(), cc404, "/api/v1/namespaces/gone/pods", nil, time.Second, "", "ch"); !ok {
+	if ok := WaitCollectionEmpty(context.Background(), cc404, k8sclient.PodsV1GVR, "gone", nil, time.Second, "", "ch"); !ok {
 		t.Fatal("expected WaitCollectionEmpty on HTTP 404 = true")
 	}
 
@@ -487,7 +532,9 @@ func TestPass8ConfigureMultiKueueFederationCancelAndFastFailDiag(t *testing.T) {
 	allCRDs := make([]any, 0, len(schema.RequiredKWOKCRDs)+len(schema.MultiKueueCRDs))
 	for _, name := range append(slices.Clone(schema.RequiredKWOKCRDs), schema.MultiKueueCRDs...) {
 		allCRDs = append(allCRDs, map[string]any{
-			"metadata": map[string]any{"name": name},
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata":   map[string]any{"name": name},
 			"status": map[string]any{
 				"conditions": []any{map[string]any{"type": "Established", "status": "True"}},
 			},
@@ -504,9 +551,9 @@ func TestPass8ConfigureMultiKueueFederationCancelAndFastFailDiag(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("ok"))
 			case r.Method == http.MethodGet && r.URL.Path == "/apis/apiextensions.k8s.io/v1/customresourcedefinitions":
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": allCRDs})
+				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinitionList", "items": allCRDs})
 			case r.Method == http.MethodGet:
-				_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+				writeEmptyK8sList(w, r.URL.Path)
 			default:
 				body, _ := io.ReadAll(r.Body)
 				w.WriteHeader(http.StatusOK)

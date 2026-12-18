@@ -177,8 +177,10 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	if strings.TrimSpace(updatedCfg) == "" {
 		return fmt.Errorf("render kueue-manager-config without featureGate(s) [%s] produced empty config", strings.Join(dropped, ", "))
 	}
-	patchBytes, mErr := json.Marshal(map[string]any{
-		"data": map[string]any{
+	patchBytes, mErr := json.Marshal(struct {
+		Data map[string]string `json:"data"`
+	}{
+		Data: map[string]string{
 			"controller_manager_config.yaml": updatedCfg,
 		},
 	})

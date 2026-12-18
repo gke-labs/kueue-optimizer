@@ -19,6 +19,12 @@ import (
 	"io"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -35,8 +41,11 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 	aggSpecCount := 0
 	for _, p := range bundle.InitialPods {
 		infraUnderlying += p.EffectivePodCount()
-		anns := asMap(asMap(p.Manifest["metadata"])["annotations"])
-		if p.EffectivePodCount() > 1 || (anns != nil && anns["kueue-optimizer.gke.io/aggregated-pod-count"] != nil) {
+		hasAggAnn := false
+		if p.Manifest != nil {
+			_, hasAggAnn = p.Manifest.Annotations["kueue-optimizer.gke.io/aggregated-pod-count"]
+		}
+		if p.EffectivePodCount() > 1 || hasAggAnn {
 			aggSpecCount++
 		}
 	}
@@ -49,7 +58,9 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 	}
 	knownNodes := map[string]bool{}
 	for _, nd := range bundle.Nodes {
-		knownNodes[asString(asMap(nd["metadata"])["name"])] = true
+		if nd != nil {
+			knownNodes[nd.Name] = true
+		}
 	}
 	activeNodes := 0
 	for n := range iu.podsByNode {
@@ -166,19 +177,33 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 	}
 }
 
-func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, cohortDocs []map[string]any, ql queueLoadSummary) {
+func printOutlineQueuesSection(
+	w io.Writer,
+	cqDocs []*kueuev1beta2.ClusterQueue,
+	lqDocs []*kueuev1beta2.LocalQueue,
+	rfDocs []*kueuev1beta2.ResourceFlavor,
+	topoDocs []*kueuev1beta2.Topology,
+	cohortDocs []*kueuev1beta2.Cohort,
+	ql queueLoadSummary,
+) {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "  [4] KUEUE QUEUES — QUOTA, PREEMPTION, FAIR SHARING & RECLAIM SETTINGS (%d ClusterQueue(s), %d LocalQueue(s), %d ResourceFlavor(s))\n",
 		len(cqDocs), len(lqDocs), len(rfDocs))
 	if len(rfDocs) > 0 {
 		var parts []string
 		for _, rf := range rfDocs {
-			rfName := firstNonEmpty(asString(asMap(rf["metadata"])["name"]), "?")
-			rfLabels := asMap(asMap(rf["spec"])["nodeLabels"])
-			rfTopo := asString(asMap(rf["spec"])["topologyName"])
+			if rf == nil {
+				continue
+			}
+			rfName := firstNonEmpty(rf.Name, "?")
+			rfLabels := rf.Spec.NodeLabels
+			rfTopo := ""
+			if rf.Spec.TopologyName != nil {
+				rfTopo = string(*rf.Spec.TopologyName)
+			}
 			var lParts []string
 			for _, k := range sortedMapKeys(rfLabels) {
-				lParts = append(lParts, k+"="+asString(rfLabels[k]))
+				lParts = append(lParts, k+"="+rfLabels[k])
 			}
 			lblS := "any"
 			if len(lParts) > 0 {
@@ -194,7 +219,10 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 	if len(topoDocs) > 0 {
 		var parts []string
 		for _, t := range topoDocs {
-			tName := firstNonEmpty(schema.MetaName(t), "?")
+			if t == nil {
+				continue
+			}
+			tName := firstNonEmpty(t.Name, "?")
 			parts = append(parts, fmt.Sprintf("%s[levels=%s]", tName, strings.Join(extractTopologyLevels(t), "->")))
 		}
 		fmt.Fprintf(w, "      Topologies            : %s\n", strings.Join(parts, ", "))
@@ -202,13 +230,15 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 	if len(cohortDocs) > 0 {
 		var parts []string
 		for _, ch := range cohortDocs {
-			chName := firstNonEmpty(asString(asMap(ch["metadata"])["name"]), "?")
+			if ch == nil {
+				continue
+			}
+			chName := firstNonEmpty(ch.Name, "?")
 			var qParts []string
-			for _, rg := range asSlice(asMap(ch["spec"])["resourceGroups"]) {
-				for _, flv := range asSlice(asMap(rg)["flavors"]) {
-					for _, res := range asSlice(asMap(flv)["resources"]) {
-						rm := asMap(res)
-						qParts = append(qParts, fmt.Sprintf("%s=%s", asString(rm["name"]), asString(rm["nominalQuota"])))
+			for _, rg := range ch.Spec.ResourceGroups {
+				for _, flv := range rg.Flavors {
+					for _, res := range flv.Resources {
+						qParts = append(qParts, fmt.Sprintf("%s=%s", res.Name, res.NominalQuota.String()))
 					}
 				}
 			}
@@ -228,24 +258,31 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 			strings.Repeat("-", 15), strings.Repeat("-", 14), strings.Repeat("-", 14),
 			strings.Repeat("-", 14), strings.Repeat("-", 52), strings.Repeat("-", 20))
 		for _, cq := range cqDocs {
-			cqName := firstNonEmpty(asString(asMap(cq["metadata"])["name"]), "?")
-			spec := asMap(cq["spec"])
-			cohort := firstNonEmpty(asString(spec["cohortName"]), asString(spec["cohort"]), "-")
-			strategy := firstNonEmpty(asString(spec["queueingStrategy"]), "BestEffortFIFO")
-			if stopPol := firstNonEmpty(asString(spec["stopPolicy"]), "None"); stopPol != "None" {
-				strategy = fmt.Sprintf("%s(stop=%s)", strategy, stopPol)
+			if cq == nil {
+				continue
+			}
+			cqName := firstNonEmpty(cq.Name, "?")
+			cohort := firstNonEmpty(string(cq.Spec.CohortName), "-")
+			strategy := firstNonEmpty(string(cq.Spec.QueueingStrategy), "BestEffortFIFO")
+			if cq.Spec.StopPolicy != nil {
+				if stopPol := firstNonEmpty(string(*cq.Spec.StopPolicy), "None"); stopPol != "None" {
+					strategy = fmt.Sprintf("%s(stop=%s)", strategy, stopPol)
+				}
 			}
 			fsStr := "none"
-			if fsObj := asMap(spec["fairSharing"]); fsObj != nil && fsObj["weight"] != nil {
-				fsStr = fmt.Sprintf("weight=%s", asString(fsObj["weight"]))
+			if cq.Spec.FairSharing != nil && cq.Spec.FairSharing.Weight != nil {
+				fsStr = fmt.Sprintf("weight=%s", cq.Spec.FairSharing.Weight.String())
 			}
-			preempt := asMap(spec["preemption"])
-			withinCQ := firstNonEmpty(asString(preempt["withinClusterQueue"]), "Never")
-			reclaimCoh := firstNonEmpty(asString(preempt["reclaimWithinCohort"]), "Never")
-			borrowObj := asMap(preempt["borrowWithinCohort"])
-			borrowPol := firstNonEmpty(asString(borrowObj["policy"]), "Never")
-			if borrowObj != nil && borrowObj["maxPriorityThreshold"] != nil {
-				borrowPol += fmt.Sprintf("(maxPrio=%s)", asString(borrowObj["maxPriorityThreshold"]))
+			withinCQ, reclaimCoh, borrowPol := "Never", "Never", "Never"
+			if preempt := cq.Spec.Preemption; preempt != nil {
+				withinCQ = firstNonEmpty(string(preempt.WithinClusterQueue), "Never")
+				reclaimCoh = firstNonEmpty(string(preempt.ReclaimWithinCohort), "Never")
+				if borrowObj := preempt.BorrowWithinCohort; borrowObj != nil {
+					borrowPol = firstNonEmpty(string(borrowObj.Policy), "Never")
+					if borrowObj.MaxPriorityThreshold != nil {
+						borrowPol += fmt.Sprintf("(maxPrio=%d)", *borrowObj.MaxPriorityThreshold)
+					}
+				}
 			}
 			preemptStr := fmt.Sprintf("within=%s, reclaim=%s, borrow=%s", withinCQ, reclaimCoh, borrowPol)
 			mappedLQs := "-"
@@ -256,38 +293,34 @@ func printOutlineQueuesSection(w io.Writer, cqDocs, lqDocs, rfDocs, topoDocs, co
 				cqName, cohort, strategy, fsStr, preemptStr, mappedLQs)
 
 			fungStr := ""
-			if fung := asMap(spec["flavorFungibility"]); len(fung) > 0 {
+			if fung := cq.Spec.FlavorFungibility; fung != nil && (fung.WhenCanBorrow != "" || fung.WhenCanPreempt != "" || fung.Preference != nil) {
 				fungStr = fmt.Sprintf(" | flavorFungibility(borrow=%s, preempt=%s)",
-					firstNonEmpty(asString(fung["whenCanBorrow"]), "MayStopSearch"),
-					firstNonEmpty(asString(fung["whenCanPreempt"]), "TryNextFlavor"))
+					firstNonEmpty(string(fung.WhenCanBorrow), "MayStopSearch"),
+					firstNonEmpty(string(fung.WhenCanPreempt), "TryNextFlavor"))
 			}
-			for rgIdx, rgItem := range asSlice(spec["resourceGroups"]) {
-				rg := asMap(rgItem)
-				var cov []string
-				for _, x := range asSlice(rg["coveredResources"]) {
-					cov = append(cov, asString(x))
+			for rgIdx, rg := range cq.Spec.ResourceGroups {
+				cov := make([]string, len(rg.CoveredResources))
+				for i, x := range rg.CoveredResources {
+					cov[i] = string(x)
 				}
 				covered := strings.Join(cov, ",")
-				for _, flvItem := range asSlice(rg["flavors"]) {
-					flv := asMap(flvItem)
-					flvName := firstNonEmpty(asString(flv["name"]), "default")
+				for _, flv := range rg.Flavors {
+					flvName := firstNonEmpty(string(flv.Name), "default")
 					var qParts []string
-					for _, resItem := range asSlice(flv["resources"]) {
-						res := asMap(resItem)
-						rName := asString(res["name"])
-						nom := firstNonEmpty(asString(res["nominalQuota"]), "0")
+					for _, res := range flv.Resources {
+						nom := res.NominalQuota.String()
 						var extras []string
-						if res["borrowingLimit"] != nil {
-							extras = append(extras, fmt.Sprintf("borrowLimit=%s", asString(res["borrowingLimit"])))
+						if res.BorrowingLimit != nil {
+							extras = append(extras, fmt.Sprintf("borrowLimit=%s", res.BorrowingLimit.String()))
 						}
-						if res["lendingLimit"] != nil {
-							extras = append(extras, fmt.Sprintf("lendLimit=%s", asString(res["lendingLimit"])))
+						if res.LendingLimit != nil {
+							extras = append(extras, fmt.Sprintf("lendLimit=%s", res.LendingLimit.String()))
 						}
 						extraS := ""
 						if len(extras) > 0 {
 							extraS = " [" + strings.Join(extras, ", ") + "]"
 						}
-						qParts = append(qParts, fmt.Sprintf("%s: nominal=%s%s", rName, nom, extraS))
+						qParts = append(qParts, fmt.Sprintf("%s: nominal=%s%s", res.Name, nom, extraS))
 					}
 					suffix := ""
 					if rgIdx == 0 {
@@ -337,6 +370,48 @@ func printOutlineWorkflowsSection(w io.Writer, bundle *ScenarioBundle, ql queueL
 	fmt.Fprintln(w, "========================================================================================")
 }
 
+type dryRunAttachRule struct {
+	Name          string   `json:"name"`
+	ClusterQueues []string `json:"clusterQueues,omitempty"`
+	OnFlavors     []string `json:"onFlavors,omitempty"`
+}
+
+type dryRunExtensionDoc struct {
+	Name                  string             `json:"name"`
+	Source                string             `json:"source"`
+	CRDs                  []string           `json:"crds"`
+	AdmissionChecks       []string           `json:"admissionChecks"`
+	Deployments           []string           `json:"deployments"`
+	AttachToClusterQueues []dryRunAttachRule `json:"attachToClusterQueues"`
+	MetricsTargets        []string           `json:"metricsTargets"`
+	BootstrapManifests    int                `json:"bootstrapManifests,omitempty"`
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func runtimeObjsToPrettyYAML[T runtime.Object](objs []T, keepStatus bool) string {
+	if len(objs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		u, err := schema.ObjectToUnstructuredForSSA(obj, keepStatus)
+		if err != nil || u == nil {
+			continue
+		}
+		parts = append(parts, schema.ToCleanYAML(u.Object))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "\n---\n") + "\n"
+}
+
 // PrintDryRunOutput prints the full dry-run scenario outline and sample YAML manifests for a single-cluster run.
 func PrintDryRunOutput(
 	w io.Writer,
@@ -358,90 +433,89 @@ func PrintDryRunOutput(
 	}
 
 	if len(outlineOpts.Extensions) > 0 {
-		extDocs := make([]map[string]any, 0, len(outlineOpts.Extensions))
+		extDocs := make([]dryRunExtensionDoc, 0, len(outlineOpts.Extensions))
 		for _, ext := range outlineOpts.Extensions {
-			attachDocs := make([]any, 0, len(ext.AdmissionCheckPolicy.AttachRules))
+			attachDocs := make([]dryRunAttachRule, 0, len(ext.AdmissionCheckPolicy.AttachRules))
 			for _, r := range ext.AdmissionCheckPolicy.AttachRules {
-				entry := map[string]any{"name": r.Name}
-				if len(r.ClusterQueues) > 0 {
-					entry["clusterQueues"] = r.ClusterQueues
-				}
-				if len(r.OnFlavors) > 0 {
-					entry["onFlavors"] = r.OnFlavors
-				}
-				attachDocs = append(attachDocs, entry)
+				attachDocs = append(attachDocs, dryRunAttachRule{
+					Name:          r.Name,
+					ClusterQueues: r.ClusterQueues,
+					OnFlavors:     r.OnFlavors,
+				})
 			}
 			mTargets := make([]string, 0, len(ext.MetricsTargets))
 			for _, m := range ext.MetricsTargets {
 				mTargets = append(mTargets, fmt.Sprintf("%s:%d%s", m.Service, m.Port, m.Path))
 			}
-			doc := map[string]any{
-				"name":                  ext.Name,
-				"source":                ext.SourcePath,
-				"crds":                  ext.CRDNames,
-				"admissionChecks":       ext.AdmissionCheckNames,
-				"deployments":           ext.DeploymentNames,
-				"attachToClusterQueues": attachDocs,
-				"metricsTargets":        mTargets,
-			}
-			if len(ext.BootstrapManifestDocs) > 0 {
-				doc["bootstrapManifests"] = len(ext.BootstrapManifestDocs)
-			}
-			extDocs = append(extDocs, doc)
+			extDocs = append(extDocs, dryRunExtensionDoc{
+				Name:                  ext.Name,
+				Source:                ext.SourcePath,
+				CRDs:                  nonNilStrings(ext.CRDNames),
+				AdmissionChecks:       nonNilStrings(ext.AdmissionCheckNames),
+				Deployments:           nonNilStrings(ext.DeploymentNames),
+				AttachToClusterQueues: attachDocs,
+				MetricsTargets:        mTargets,
+				BootstrapManifests:    len(ext.BootstrapManifestDocs),
+			})
 		}
 		fmt.Fprintln(w, "# === Chamber Extensions ===")
-		fmt.Fprint(w, schema.DocsToPrettyYAML(extDocs))
+		fmt.Fprint(w, schema.ObjToPrettyYAML(extDocs))
 		fmt.Fprintln(w, "---")
 	}
 
 	if bundle.KueueConfiguration != nil {
 		fmt.Fprintln(w, "# === Kueue Controller Configuration (from scenario infra.json) ===")
-		fmt.Fprint(w, schema.DocsToPrettyYAML([]map[string]any{bundle.KueueConfiguration.RawDoc}))
+		fmt.Fprint(w, schema.ObjToPrettyYAML(bundle.KueueConfiguration.RawDoc))
 		fmt.Fprintln(w, "---")
 	}
 
 	sampleNodes := bundle.Nodes[:sliceEnd(len(bundle.Nodes))]
 	fmt.Fprintf(w, "# === KWOK Nodes (showing %d of %d) ===\n", len(sampleNodes), len(bundle.Nodes))
-	fmt.Fprint(w, schema.DocsToPrettyYAML(sampleNodes))
+	fmt.Fprint(w, runtimeObjsToPrettyYAML(sampleNodes, true))
 	fmt.Fprintln(w, "---\n# === Namespaces, ResourceFlavors, Topologies, ClusterQueues, LocalQueues ===")
-	fmt.Fprint(w, schema.DocsToPrettyYAML(bundle.PrereqAndQueueDocs))
+	fmt.Fprint(w, runtimeObjsToPrettyYAML(bundle.PrereqAndQueueDocs, false))
 
 	if len(bundle.InitialDeployments) > 0 {
 		sampleDeps := bundle.InitialDeployments[:sliceEnd(len(bundle.InitialDeployments))]
-		docs := make([]map[string]any, len(sampleDeps))
+		docs := make([]*appsv1.Deployment, len(sampleDeps))
 		for i, d := range sampleDeps {
 			docs[i] = d.Manifest
 		}
 		fmt.Fprintf(w, "---\n# === Initial Pre-Admitted Deployments at t0 (showing %d of %d) ===\n", len(sampleDeps), len(bundle.InitialDeployments))
-		fmt.Fprint(w, schema.DocsToPrettyYAML(docs))
+		fmt.Fprint(w, runtimeObjsToPrettyYAML(docs, false))
 	}
 	if len(bundle.InitialWorkloads) > 0 {
 		sampleIWLs := bundle.InitialWorkloads[:sliceEnd(len(bundle.InitialWorkloads))]
-		docs := make([]map[string]any, len(sampleIWLs))
+		docs := make([]*kueuev1beta2.Workload, len(sampleIWLs))
 		for i, iwl := range sampleIWLs {
-			m := copyStringAnyMap(iwl.WorkloadManifest)
-			m["status"] = iwl.WorkloadStatus
-			docs[i] = m
+			var wl *kueuev1beta2.Workload
+			if iwl.WorkloadManifest != nil {
+				wl = iwl.WorkloadManifest.DeepCopy()
+			} else {
+				wl = &kueuev1beta2.Workload{}
+			}
+			wl.Status = *iwl.WorkloadStatus.DeepCopy()
+			docs[i] = wl
 		}
 		fmt.Fprintf(w, "---\n# === Initial Pre-Admitted Kueue PodGroup Workloads at t0 (showing %d of %d) ===\n", len(sampleIWLs), len(bundle.InitialWorkloads))
-		fmt.Fprint(w, schema.DocsToPrettyYAML(docs))
+		fmt.Fprint(w, runtimeObjsToPrettyYAML(docs, true))
 	}
 	if len(bundle.InitialPods) > 0 {
 		samplePods := bundle.InitialPods[:sliceEnd(len(bundle.InitialPods))]
-		docs := make([]map[string]any, len(samplePods))
+		docs := make([]*corev1.Pod, len(samplePods))
 		for i, p := range samplePods {
 			docs[i] = p.Manifest
 		}
 		fmt.Fprintf(w, "---\n# === Initial Non-Kueue Running Pods at t0 (showing %d of %d) ===\n", len(samplePods), len(bundle.InitialPods))
-		fmt.Fprint(w, schema.DocsToPrettyYAML(docs))
+		fmt.Fprint(w, runtimeObjsToPrettyYAML(docs, false))
 	}
 	sampleWFs := bundle.ScheduledWorkflows[:sliceEnd(len(bundle.ScheduledWorkflows))]
-	wfDocs := make([]map[string]any, len(sampleWFs))
+	wfDocs := make([]*unstructured.Unstructured, len(sampleWFs))
 	for i, sw := range sampleWFs {
 		wfDocs[i] = sw.Manifest
 	}
 	fmt.Fprintf(w, "---\n# === Scheduled Workflows (showing %d of %d) ===\n", len(sampleWFs), len(bundle.ScheduledWorkflows))
-	fmt.Fprint(w, schema.DocsToPrettyYAML(wfDocs))
+	fmt.Fprint(w, runtimeObjsToPrettyYAML(wfDocs, true))
 }
 
 func announceAutoScrape(w io.Writer, scrapeInterval string, plannedSec *float64, isMultiKueue bool) {

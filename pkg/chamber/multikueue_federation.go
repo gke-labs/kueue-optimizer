@@ -24,6 +24,8 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -374,7 +376,7 @@ func EnsureSharedKueueBuildTag(ctx context.Context, federation *MultiKueueFedera
 
 // DeployFederationOptions configures DeployMultiKueueFederation.
 type DeployFederationOptions struct {
-	WorkerInitialNodes map[string][]map[string]any
+	WorkerInitialNodes map[string][]*corev1.Node
 	MaxWorkers         int
 }
 
@@ -435,10 +437,10 @@ func DeployMultiKueueFederation(ctx context.Context, federation *MultiKueueFeder
 
 	type deployTarget struct {
 		mgr             *ChamberManager
-		initialNodes    []map[string]any
+		initialNodes    []*corev1.Node
 		setInitialNodes bool
 	}
-	targets := []deployTarget{{mgr: federation.Manager, initialNodes: []map[string]any{}, setInitialNodes: true}}
+	targets := []deployTarget{{mgr: federation.Manager, initialNodes: []*corev1.Node{}, setInitialNodes: true}}
 	for _, ow := range federation.OrderedWorkers() {
 		nodes, hasNodes := opts.WorkerInitialNodes[ow.Spec.ClusterName]
 		targets = append(targets, deployTarget{mgr: ow.Manager, initialNodes: nodes, setInitialNodes: hasNodes})

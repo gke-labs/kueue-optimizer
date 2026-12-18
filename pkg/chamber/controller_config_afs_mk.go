@@ -324,11 +324,11 @@ func ResolveMultiKueueConfig(opts ResolveMultiKueueConfigOptions) (*MultiKueueCo
 
 	effOrigin := strings.TrimSpace(opts.Origin)
 	if effOrigin == "" && opts.ScenarioMultiKueue != nil {
-		effOrigin = strings.TrimSpace(schema.AnyToString(opts.ScenarioMultiKueue["origin"]))
+		effOrigin = strings.TrimSpace(schema.FormatScalar(opts.ScenarioMultiKueue["origin"]))
 	}
 	effDisp := strings.TrimSpace(opts.DispatcherName)
 	if effDisp == "" && opts.ScenarioMultiKueue != nil {
-		effDisp = strings.TrimSpace(schema.AnyToString(opts.ScenarioMultiKueue["dispatcherName"]))
+		effDisp = strings.TrimSpace(schema.FormatScalar(opts.ScenarioMultiKueue["dispatcherName"]))
 	}
 
 	var parsedExtFws []map[string]any

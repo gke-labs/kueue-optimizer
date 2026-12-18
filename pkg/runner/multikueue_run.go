@@ -23,7 +23,10 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -197,14 +200,14 @@ func planMultiKueueRun(opts TestrunnerOptions, errOut io.Writer) (*multiKueueRun
 	}, nil
 }
 
-func attachNodeTimelinesToEndSnapshots(endSnapshots map[string]map[string]any, nodeTimelines map[string][]map[string]any) {
+func attachNodeTimelinesToEndSnapshots(endSnapshots map[string]*k8sclient.ClusterSnapshot, nodeTimelines map[string][]k8sclient.NodeCapacityPoint) {
 	for key, snap := range endSnapshots {
 		tlKey := key
 		if key == schema.ManagerSnapshotKey {
 			tlKey = ManagementClusterKey
 		}
 		if snap != nil && len(nodeTimelines[tlKey]) > 0 {
-			snap["nodeCapacityTimeline"] = nodeTimelines[tlKey]
+			snap.NodeCapacityTimeline = nodeTimelines[tlKey]
 		}
 	}
 }
@@ -281,7 +284,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		}
 	}
 	if !opts.SkipChamberDeploy {
-		workerInitNodes := make(map[string][]map[string]any, len(mkBundle.WorkerOrder))
+		workerInitNodes := make(map[string][]*corev1.Node, len(mkBundle.WorkerOrder))
 		for _, w := range mkBundle.WorkerOrder {
 			workerInitNodes[w] = mkBundle.Workers[w].Bundle.Nodes
 		}
@@ -322,8 +325,8 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 	var scrapers []*ScraperProcessHandle
 	replayCompletedCleanly := false
 	var replayResult ReplayResult
-	var nodeTimelines map[string][]map[string]any
-	var endSnapshots map[string]map[string]any
+	var nodeTimelines map[string][]k8sclient.NodeCapacityPoint
+	var endSnapshots map[string]*k8sclient.ClusterSnapshot
 
 	runErr := func() error {
 		defer func() {

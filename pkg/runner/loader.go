@@ -24,6 +24,9 @@ import (
 	"slices"
 	"sort"
 
+	corev1 "k8s.io/api/core/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -129,8 +132,8 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	}
 	manageWithoutQueue := kueueCfg != nil && kueueCfg.ManageJobsWithoutQueueName != nil && *kueueCfg.ManageJobsWithoutQueueName
 
-	knownParents := schema.CollectKnownParentWorkflows(inputs.WorkflowEvents, overrideWLNS)
-	earliestAdmitByNS, err := schema.CollectNotAdmittedWorkflowAdmitEpochs(inputs.WorkflowEvents, knownParents, overrideWLNS, true)
+	knownParents := schema.CollectKnownParentWorkflowsFromEvents(inputs.WorkflowEvents, overrideWLNS)
+	earliestAdmitByNS, err := schema.CollectNotAdmittedWorkflowAdmitEpochsFromEvents(inputs.WorkflowEvents, knownParents, overrideWLNS, true)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +302,9 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 			return nil, err
 		}
 
-		schedulePostT0NonKueuePods(pi, schedWFsOut, initWLs, initDeps, initPods, buildOpts, suppressedNamesRun)
+		if err := schedulePostT0NonKueuePods(pi, schedWFsOut, initWLs, initDeps, initPods, buildOpts, suppressedNamesRun); err != nil {
+			return nil, err
+		}
 
 		sort.SliceStable(schedWFsOut, func(i, j int) bool {
 			ri := roundTo(schedWFsOut[i].RawOffsetFromT0Sec, 6)
@@ -451,8 +456,8 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		detectedStrategy = "StrictFIFO"
 	}
 	for _, cqDoc := range sortedMapValues(pi.CQs) {
-		if stVal := asString(asMap(cqDoc["spec"])["queueingStrategy"]); stVal != "" {
-			detectedStrategy = stVal
+		if cqDoc != nil && cqDoc.Spec.QueueingStrategy != "" {
+			detectedStrategy = string(cqDoc.Spec.QueueingStrategy)
 			break
 		}
 	}
@@ -468,18 +473,18 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 
 	nodesList := sortedMapValues(pi.Nodes)
 	if nodesList == nil {
-		nodesList = []map[string]any{}
+		nodesList = []*corev1.Node{}
 	}
 	nsList := sortedMapValues(pi.Namespaces)
 	if nsList == nil {
-		nsList = []map[string]any{}
+		nsList = []*corev1.Namespace{}
 	}
 
-	acCopy := make(map[string]map[string]any, len(pi.AdmissionChecksByName))
+	acCopy := make(map[string]*kueuev1beta2.AdmissionCheck, len(pi.AdmissionChecksByName))
 	maps.Copy(acCopy, pi.AdmissionChecksByName)
-	mkCfgCopy := make(map[string]map[string]any, len(pi.MultiKueueConfigsByName))
+	mkCfgCopy := make(map[string]*kueuev1beta2.MultiKueueConfig, len(pi.MultiKueueConfigsByName))
 	maps.Copy(mkCfgCopy, pi.MultiKueueConfigsByName)
-	mkClCopy := make(map[string]map[string]any, len(pi.MultiKueueClustersByName))
+	mkClCopy := make(map[string]*kueuev1beta2.MultiKueueCluster, len(pi.MultiKueueClustersByName))
 	maps.Copy(mkClCopy, pi.MultiKueueClustersByName)
 
 	return &ScenarioBundle{

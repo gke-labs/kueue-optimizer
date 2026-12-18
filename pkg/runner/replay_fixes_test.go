@@ -32,7 +32,11 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func newTestChamberWithServer(t *testing.T, handler http.Handler) *chamber.ChamberManager {
@@ -40,7 +44,10 @@ func newTestChamberWithServer(t *testing.T, handler http.Handler) *chamber.Chamb
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 
-	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{
+		Host:          srv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	}, nil)
 	if err != nil {
 		t.Fatalf("NewChamberClientFromConfig: %v", err)
 	}
@@ -90,12 +97,12 @@ func TestRunScenarioReplayGracefulInterruptOnCtxCancel(t *testing.T) {
 				ObjectKind:          "Job",
 				Name:                "job-blocked",
 				PodCount:            1,
-				Manifest: map[string]any{
+				Manifest: &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": "batch/v1",
 					"kind":       "Job",
 					"metadata":   map[string]any{"name": "job-blocked", "namespace": "default"},
 					"spec":       map[string]any{},
-				},
+				}},
 			},
 		},
 	}
@@ -136,12 +143,12 @@ func TestMultiKueueManagerPollTransientFailureRecovery(t *testing.T) {
 	shouldFail.Store(true)
 
 	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "/workloads") && shouldFail.Load() {
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte(`{"message":"transient apiserver error"}`))
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403,"message":"transient apiserver error"}`))
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"items":[]}`))
 	}))
 
@@ -208,7 +215,7 @@ func TestWorkerHealthConcurrentAndImmutableReport(t *testing.T) {
 			for j := 0; j < 25; j++ {
 				h.MarkPendingDown(w)
 				wasOff, prev, hadPrev := h.BeginOutage(w, float64(j))
-				h.SetSnapshot(w, map[string]any{"capturedAtEpoch": float64(j)})
+				h.SetSnapshot(w, &k8sclient.ClusterSnapshot{CapturedAtEpoch: float64(j)})
 				_ = h.OfflineSnapshot()
 				_ = h.DownSnapshot()
 				if j%3 == 0 {
@@ -305,13 +312,19 @@ func TestApplyScenarioQueuesAndWaitCtxCancel(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{
+		Host:          srv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	}, nil)
 	if err != nil {
 		t.Fatalf("NewChamberClientFromConfig: %v", err)
 	}
 	cc.SetWorkloadNamespace("default")
-	docs := []map[string]any{
-		{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-wait"}},
+	docs := []k8sruntime.Object{
+		&kueuev1beta2.ClusterQueue{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "ClusterQueue"},
+			ObjectMeta: metav1.ObjectMeta{Name: "cq-wait"},
+		},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()

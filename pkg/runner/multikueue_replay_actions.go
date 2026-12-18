@@ -21,8 +21,10 @@ import (
 	"strings"
 	"time"
 
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
 
 func (s *multiKueueReplaySession) resolveInitWLKey(key string, wlKey [2]string) [2]string {
@@ -83,10 +85,10 @@ func (s *multiKueueReplaySession) recordNodeCapacitySnapshot(key string, epoch f
 	s.stateMu.Unlock()
 }
 
-func (s *multiKueueReplaySession) nodeTimelineSnapshot(key string) []map[string]any {
+func (s *multiKueueReplaySession) nodeTimelineSnapshot(key string) []k8sclient.NodeCapacityPoint {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	return append([]map[string]any(nil), s.nodeTimelines[key]...)
+	return append([]k8sclient.NodeCapacityPoint(nil), s.nodeTimelines[key]...)
 }
 
 func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, clusterName string, down bool, wallElapsed float64) {
@@ -152,15 +154,18 @@ func (s *multiKueueReplaySession) launchWorkerOutageAsync(ctx context.Context, c
 
 func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key string, ie ScheduledInfraEvent, wallElapsed float64) (*ScheduledInfraEvent, error) {
 	if key == ManagementClusterKey && ie.ObjectKind == "MultiKueueCluster" && ie.EventType != "Deleted" {
-		anns := asMap(asMap(ie.Manifest["metadata"])["annotations"])
-		outage := strings.ToLower(strings.TrimSpace(asString(anns[ClusterOutageAnnotation])))
+		var anns map[string]string
+		if ie.Manifest != nil {
+			anns = ie.Manifest.GetAnnotations()
+		}
+		outage := strings.ToLower(strings.TrimSpace(anns[ClusterOutageAnnotation]))
 		switch outage {
 		case "true", "1", "yes", "false", "0", "no":
 			s.launchWorkerOutageAsync(ctx, ie.Name, outage == "true" || outage == "1" || outage == "yes", wallElapsed)
 			return nil, nil
 		}
 		if wb, ok := s.mkBundle.Workers[ie.Name]; ok && ie.Manifest != nil {
-			EnsureMultiKueueClusterKubeconfig(ie.Manifest, wb.SecretName(), true)
+			ensureUnstructuredMKCKubeconfig(ie.Manifest, wb.SecretName(), true)
 		}
 	}
 
@@ -317,7 +322,7 @@ func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string,
 					seenParent[pi] = true
 					pAPIVer := ""
 					if iwl, ok := s.initialWLByKey[key][sk]; ok && iwl.RawParentManifest != nil {
-						pAPIVer = asString(iwl.RawParentManifest["apiVersion"])
+						pAPIVer = iwl.RawParentManifest.GetAPIVersion()
 					}
 					parentTargets = append(parentTargets, parentDeleteTarget{
 						kind:   pi[0],
@@ -405,7 +410,10 @@ func (s *multiKueueReplaySession) createBatch(ctx context.Context, key string, b
 	if len(s.deferredOfflineDeletes[key]) > 0 {
 		pendingNames := make(map[string]bool, len(batch))
 		for _, x := range batch {
-			n := schema.MetaName(x.Manifest)
+			n := ""
+			if x.Manifest != nil {
+				n = x.Manifest.GetName()
+			}
 			if n == "" {
 				n = x.Name
 			}
@@ -451,7 +459,9 @@ func (s *multiKueueReplaySession) createBatch(ctx context.Context, key string, b
 		} else {
 			prog.Submitted = append(prog.Submitted, ok)
 			prog.SubmittedAt[ok] = nowSub
-			prog.OwnerAPIVersion[ok] = asString(x.Manifest["apiVersion"])
+			if x.Manifest != nil {
+				prog.OwnerAPIVersion[ok] = x.Manifest.GetAPIVersion()
+			}
 		}
 	}
 	s.totalPodsSubmitted += podSum
@@ -479,11 +489,11 @@ func (s *multiKueueReplaySession) printStatus(ctx context.Context, note string) 
 	offlineSet := s.offlineSnapshot()
 	downSet := s.downSnapshot()
 	downSlice := sortedMapKeys(downSet)
-	var preMgrWLs []map[string]any
-	var preWrkWLs map[string][]map[string]any
+	var preMgrWLs []*kueuev1beta2.Workload
+	var preWrkWLs map[string][]*kueuev1beta2.Workload
 	if !s.lastPollAt.IsZero() && time.Since(s.lastPollAt) < 2*time.Second {
 		preMgrWLs = s.lastPolledWorkloads[ManagementClusterKey]
-		preWrkWLs = make(map[string][]map[string]any)
+		preWrkWLs = make(map[string][]*kueuev1beta2.Workload)
 		for k, v := range s.lastPolledWorkloads {
 			if k != ManagementClusterKey && !downSet[k] {
 				preWrkWLs[k] = v

@@ -22,8 +22,70 @@ import (
 	"math"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+type nodeMetaMergePatch struct {
+	Labels      map[string]*string `json:"labels,omitempty"`
+	Annotations map[string]*string `json:"annotations,omitempty"`
+}
+
+type nodeSpecMergePatch struct {
+	Unschedulable bool           `json:"unschedulable"`
+	Taints        []corev1.Taint `json:"taints"`
+}
+
+type nodeMergePatch struct {
+	Metadata nodeMetaMergePatch `json:"metadata"`
+	Spec     nodeSpecMergePatch `json:"spec"`
+}
+
+func resourceListToMergePatch(in, live corev1.ResourceList) map[corev1.ResourceName]*resource.Quantity {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[corev1.ResourceName]*resource.Quantity, len(in)+len(live))
+	for rk, qty := range in {
+		qCopy := qty.DeepCopy()
+		out[rk] = &qCopy
+	}
+	for rk := range live {
+		if _, exists := out[rk]; !exists {
+			out[rk] = nil
+		}
+	}
+	return out
+}
+
+func nodeStatusResourcePatchFromNode(node *corev1.Node) *NodeStatusResourcePatch {
+	if node == nil {
+		return nil
+	}
+	alloc := resourceListToMergePatch(node.Status.Allocatable, nil)
+	capMap := resourceListToMergePatch(node.Status.Capacity, nil)
+	var nodeInfo *corev1.NodeSystemInfo
+	if node.Status.NodeInfo != (corev1.NodeSystemInfo{}) {
+		ni := node.Status.NodeInfo
+		nodeInfo = &ni
+	}
+	if len(alloc) == 0 && len(capMap) == 0 && nodeInfo == nil {
+		return nil
+	}
+	return &NodeStatusResourcePatch{
+		Allocatable: alloc,
+		Capacity:    capMap,
+		NodeInfo:    nodeInfo,
+	}
+}
 
 func logMissingNodeUpdateSkip(out io.Writer, ie ScheduledInfraEvent, wallElapsed float64) {
 	if out != nil {
@@ -64,12 +126,11 @@ func ExecuteScheduledInfraEvent(
 					return true, reason, nil
 				}
 			}
-			delPath, err := deleteRESTPath("", ie.ObjectKind, ie.Namespace, ie.Name)
-			if err != nil {
-				return false, "", err
+			if client == nil {
+				return false, "", fmt.Errorf("Delete %s '%s': chamber client is nil", ie.ObjectKind, targetLabel)
 			}
-			if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", delPath, nil, "", true, fmt.Sprintf("Delete %s '%s'", ie.ObjectKind, targetLabel)); err != nil {
-				return false, "", err
+			if err := client.DeleteObj(ctx, "", ie.ObjectKind, ie.Namespace, ie.Name, true); err != nil {
+				return false, "", fmt.Errorf("Delete %s '%s': %w", ie.ObjectKind, targetLabel, err)
 			}
 			if ie.ObjectKind == "LocalQueue" && deps.LQToCQ != nil {
 				delete(deps.LQToCQ, [2]string{ie.Namespace, ie.Name})
@@ -93,26 +154,30 @@ func ExecuteScheduledInfraEvent(
 			return false, "", nil
 		}
 		if ie.Manifest != nil {
-			if err := client.SSAApplyDoc(ctx, ie.Manifest, ""); err != nil {
+			if err := client.SSAApply(ctx, ie.Manifest, ""); err != nil {
 				return false, "", err
 			}
 			if ie.ObjectKind == "LocalQueue" && deps.LQToCQ != nil {
-				if cqRef := asString(asMap(ie.Manifest["spec"])["clusterQueue"]); cqRef != "" {
+				if cqRef, _, _ := unstructured.NestedString(ie.Manifest.Object, "spec", "clusterQueue"); cqRef != "" {
 					deps.LQToCQ[[2]string{ie.Namespace, ie.Name}] = cqRef
 				}
 			} else if ie.ObjectKind == "ClusterQueue" {
-				cRef, flvs := ExtractCQFlavorsAndCohort(ie.Manifest)
-				if deps.CQToCohort != nil {
-					deps.CQToCohort[ie.Name] = cRef
-				}
-				if deps.CQToFlavors != nil {
-					deps.CQToFlavors[ie.Name] = flvs
+				if cq, decErr := schema.FromUnstructured[kueuev1beta2.ClusterQueue](ie.Manifest); decErr == nil && cq != nil {
+					cRef, flvs := ExtractCQFlavorsAndCohort(cq)
+					if deps.CQToCohort != nil {
+						deps.CQToCohort[ie.Name] = cRef
+					}
+					if deps.CQToFlavors != nil {
+						deps.CQToFlavors[ie.Name] = flvs
+					}
 				}
 			} else if ie.ObjectKind == "Cohort" && deps.CohortParent != nil {
-				if parent := ExtractCohortParent(ie.Manifest); parent != "" {
-					deps.CohortParent[ie.Name] = parent
-				} else {
-					delete(deps.CohortParent, ie.Name)
+				if cohort, decErr := schema.FromUnstructured[kueuev1beta2.Cohort](ie.Manifest); decErr == nil && cohort != nil {
+					if parent := ExtractCohortParent(cohort); parent != "" {
+						deps.CohortParent[ie.Name] = parent
+					} else {
+						delete(deps.CohortParent, ie.Name)
+					}
 				}
 			}
 			if out != nil {
@@ -145,11 +210,11 @@ func ExecuteScheduledInfraEvent(
 		if err != nil {
 			return false, "", err
 		}
-		if _, _, err := CheckedAPIRequest(
-			ctx, client, "DELETE", fmt.Sprintf("/api/v1/nodes/%s", ie.Name),
-			nil, "", true, fmt.Sprintf("Delete Node '%s'", ie.Name),
-		); err != nil {
-			return false, "", err
+		delCtx, delCancel := withDefaultClientTimeout(ctx)
+		err = client.Clientset().CoreV1().Nodes().Delete(delCtx, ie.Name, metav1.DeleteOptions{})
+		delCancel()
+		if err != nil && !k8sclient.IsStatusNotFound(err) {
+			return false, "", fmt.Errorf("Delete Node '%s': %w", ie.Name, err)
 		}
 		if out != nil {
 			fmt.Fprintf(
@@ -162,41 +227,54 @@ func ExecuteScheduledInfraEvent(
 	}
 
 	if ie.EventType == "New" {
-		nodeDoc := ie.Manifest
-		if ie.IsNotReady && nodeDoc != nil {
-			nodeDoc = copyStringAnyMap(nodeDoc)
-			nSpec := copyStringAnyMap(asMap(nodeDoc["spec"]))
-			var nTaints []any
-			hasNotReady := false
-			for _, rawT := range asSlice(nSpec["taints"]) {
-				if t := asMap(rawT); t != nil {
-					tc := copyStringAnyMap(t)
-					if asString(tc["key"]) == "node.kubernetes.io/not-ready" {
+		var node *corev1.Node
+		if ie.Manifest != nil {
+			var decErr error
+			node, decErr = schema.FromUnstructured[corev1.Node](ie.Manifest)
+			if decErr != nil {
+				return false, "", fmt.Errorf("decode new Node %q: %w", ie.Name, decErr)
+			}
+		}
+		var applyObj runtime.Object
+		if node != nil {
+			nodeCopy := node.DeepCopy()
+			if nodeCopy.APIVersion == "" {
+				nodeCopy.APIVersion = corev1.SchemeGroupVersion.String()
+			}
+			if nodeCopy.Kind == "" {
+				nodeCopy.Kind = "Node"
+			}
+			if ie.IsNotReady {
+				hasNotReady := false
+				for _, t := range nodeCopy.Spec.Taints {
+					if t.Key == corev1.TaintNodeNotReady {
 						hasNotReady = true
+						break
 					}
-					nTaints = append(nTaints, tc)
+				}
+				if !hasNotReady {
+					nodeCopy.Spec.Taints = append(nodeCopy.Spec.Taints, corev1.Taint{
+						Key:    corev1.TaintNodeNotReady,
+						Effect: corev1.TaintEffectNoSchedule,
+					})
 				}
 			}
-			if !hasNotReady {
-				nTaints = append(nTaints, map[string]any{"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"})
-			}
-			nSpec["taints"] = nTaints
-			nodeDoc["spec"] = nSpec
+			applyObj = nodeCopy
 		}
-		if err := client.SSAApplyDoc(ctx, nodeDoc, ""); err != nil {
+		if err := client.SSAApply(ctx, applyObj, ""); err != nil {
 			return false, "", err
 		}
-		stBlk := asMap(ie.Manifest["status"])
+		extraStatus := nodeStatusResourcePatchFromNode(node)
 		if ie.IsNotReady {
 			rs := ie.ReadyStatus
 			if rs == "" {
-				rs = "False"
+				rs = string(corev1.ConditionFalse)
 			}
-			if _, err := PatchNodeReadyCondition(ctx, client, ie.Name, rs, "KubeletNotReady", "Node added in NotReady state", stBlk, false); err != nil {
+			if _, err := PatchNodeReadyCondition(ctx, client, ie.Name, rs, "KubeletNotReady", "Node added in NotReady state", extraStatus, false); err != nil {
 				return false, "", err
 			}
 		} else {
-			if _, err := PatchNodeReadyCondition(ctx, client, ie.Name, "True", "KubeletReady", "kubelet is posting ready status", stBlk, false); err != nil {
+			if _, err := PatchNodeReadyCondition(ctx, client, ie.Name, string(corev1.ConditionTrue), "KubeletReady", "kubelet is posting ready status", extraStatus, false); err != nil {
 				return false, "", err
 			}
 		}
@@ -215,82 +293,89 @@ func ExecuteScheduledInfraEvent(
 	}
 
 	// ie.EventType == "Update": GET live Node first so RFC 7396 merge-patches can null removed keys.
-	stGet, rawLive, err := CheckedAPIRequest(
-		ctx, client, "GET", fmt.Sprintf("/api/v1/nodes/%s", ie.Name),
-		nil, "", true, fmt.Sprintf("Get Node '%s'", ie.Name),
-	)
-	if err != nil {
-		return false, "", err
+	if client == nil || client.Clientset() == nil {
+		return false, "", fmt.Errorf("Get Node '%s': chamber client is nil", ie.Name)
 	}
-	if stGet == 404 {
+	getCtx, getCancel := withDefaultClientTimeout(ctx)
+	liveNode, err := client.Clientset().CoreV1().Nodes().Get(getCtx, ie.Name, metav1.GetOptions{})
+	getCancel()
+	if k8sclient.IsStatusNotFound(err) {
 		logMissingNodeUpdateSkip(out, ie, wallElapsed)
 		return false, "not_found", nil
 	}
-	var liveNode map[string]any
-	if len(rawLive) > 0 {
-		if uErr := json.Unmarshal(rawLive, &liveNode); uErr != nil {
-			return false, "", fmt.Errorf("decode live Node %q: %w", ie.Name, uErr)
+	if err != nil {
+		return false, "", fmt.Errorf("Get Node '%s': %w", ie.Name, err)
+	}
+	if liveNode == nil {
+		liveNode = &corev1.Node{}
+	}
+
+	inNode := &corev1.Node{}
+	if ie.Manifest != nil {
+		decoded, decErr := schema.FromUnstructured[corev1.Node](ie.Manifest)
+		if decErr != nil {
+			return false, "", fmt.Errorf("decode Node update %q: %w", ie.Name, decErr)
+		}
+		if decoded != nil {
+			inNode = decoded
 		}
 	}
-	liveMeta := asMap(liveNode["metadata"])
-	liveLabels := asMap(liveMeta["labels"])
-	liveAnns := asMap(liveMeta["annotations"])
-	liveStatus := asMap(liveNode["status"])
 
-	metaIn := asMap(ie.Manifest["metadata"])
-	labelsIn := asMap(metaIn["labels"])
-	annsIn := asMap(metaIn["annotations"])
-	specIn := copyStringAnyMap(asMap(ie.Manifest["spec"]))
-	stIn := asMap(ie.Manifest["status"])
-
-	var extraStatus map[string]any
-	if ie.HasExplicitCapacity && stIn != nil &&
-		(len(asMap(stIn["allocatable"])) > 0 || len(asMap(stIn["capacity"])) > 0 || len(asMap(stIn["nodeInfo"])) > 0) {
-		extraStatus = make(map[string]any)
-		for _, field := range []string{"allocatable", "capacity"} {
-			inMap := asMap(stIn[field])
-			if len(inMap) > 0 {
-				mergedRes := copyStringAnyMap(inMap)
-				liveMap := asMap(liveStatus[field])
-				for rk := range liveMap {
-					if _, exists := mergedRes[rk]; !exists {
-						mergedRes[rk] = nil
-					}
-				}
-				extraStatus[field] = mergedRes
+	var extraStatus *NodeStatusResourcePatch
+	if ie.HasExplicitCapacity {
+		allocPatch := resourceListToMergePatch(inNode.Status.Allocatable, liveNode.Status.Allocatable)
+		capPatch := resourceListToMergePatch(inNode.Status.Capacity, liveNode.Status.Capacity)
+		var nodeInfoPatch *corev1.NodeSystemInfo
+		if inNode.Status.NodeInfo != (corev1.NodeSystemInfo{}) {
+			ni := inNode.Status.NodeInfo
+			nodeInfoPatch = &ni
+		}
+		if len(allocPatch) > 0 || len(capPatch) > 0 || nodeInfoPatch != nil {
+			extraStatus = &NodeStatusResourcePatch{
+				Allocatable: allocPatch,
+				Capacity:    capPatch,
+				NodeInfo:    nodeInfoPatch,
 			}
 		}
-		if nodeInfo := asMap(stIn["nodeInfo"]); len(nodeInfo) > 0 {
-			extraStatus["nodeInfo"] = nodeInfo
-		}
 	}
 
-	var taintsList []map[string]any
-	for _, rawT := range asSlice(specIn["taints"]) {
-		if t := asMap(rawT); t != nil {
-			taintsList = append(taintsList, copyStringAnyMap(t))
+	taintsList := make([]corev1.Taint, len(inNode.Spec.Taints))
+	copy(taintsList, inNode.Spec.Taints)
+
+	var patchMeta nodeMetaMergePatch
+	hasLabelsMap := false
+	if ie.HasExplicitLabels && ie.Manifest != nil && ie.Manifest.Object != nil {
+		if rawLabels, found, _ := unstructured.NestedFieldNoCopy(ie.Manifest.Object, "metadata", "labels"); found && rawLabels != nil {
+			hasLabelsMap = true
 		}
 	}
-	patchMeta := make(map[string]any)
-	if ie.HasExplicitLabels && labelsIn != nil {
-		mergedLabels := copyStringAnyMap(labelsIn)
-		for lk := range liveLabels {
+	if hasLabelsMap {
+		mergedLabels := make(map[string]*string, len(inNode.Labels)+len(liveNode.Labels))
+		for lk, lv := range inNode.Labels {
+			v := lv
+			mergedLabels[lk] = &v
+		}
+		for lk := range liveNode.Labels {
 			if _, exists := mergedLabels[lk]; !exists {
 				mergedLabels[lk] = nil
 			}
 		}
 		if len(mergedLabels) > 0 {
-			patchMeta["labels"] = mergedLabels
+			patchMeta.Labels = mergedLabels
 		}
 	}
-	patchAnns := copyStringAnyMap(annsIn)
+	patchAnns := make(map[string]*string, len(inNode.Annotations)+1)
+	for ak, av := range inNode.Annotations {
+		v := av
+		patchAnns[ak] = &v
+	}
 	if !ie.HasExplicitCapacity {
 		for _, resAnn := range nodeResourceAnnotations {
 			delete(patchAnns, resAnn)
 		}
 	} else {
 		for _, resAnn := range nodeResourceAnnotations {
-			if _, inLive := liveAnns[resAnn]; inLive {
+			if _, inLive := liveNode.Annotations[resAnn]; inLive {
 				if _, inPatch := patchAnns[resAnn]; !inPatch {
 					patchAnns[resAnn] = nil
 				}
@@ -298,18 +383,20 @@ func ExecuteScheduledInfraEvent(
 		}
 	}
 
-	patchNode := func(patchDoc map[string]any) (bool, error) {
-		stPatch, _, patchErr := CheckedAPIRequest(
-			ctx, client, "PATCH", fmt.Sprintf("/api/v1/nodes/%s", ie.Name),
-			patchDoc, "application/merge-patch+json", true,
-			fmt.Sprintf("Patch Node '%s'", ie.Name),
-		)
-		if patchErr != nil {
-			return false, patchErr
+	patchNode := func(patchDoc nodeMergePatch) (bool, error) {
+		payload, mErr := json.Marshal(patchDoc)
+		if mErr != nil {
+			return false, fmt.Errorf("Patch Node '%s': %w", ie.Name, mErr)
 		}
-		if stPatch == 404 {
+		patchCtx, patchCancel := withDefaultClientTimeout(ctx)
+		_, patchErr := client.Clientset().CoreV1().Nodes().Patch(patchCtx, ie.Name, types.MergePatchType, payload, metav1.PatchOptions{})
+		patchCancel()
+		if k8sclient.IsStatusNotFound(patchErr) {
 			logMissingNodeUpdateSkip(out, ie, wallElapsed)
 			return true, nil
+		}
+		if patchErr != nil {
+			return false, fmt.Errorf("Patch Node '%s': %w", ie.Name, patchErr)
 		}
 		return false, nil
 	}
@@ -318,30 +405,32 @@ func ExecuteScheduledInfraEvent(
 		if ie.IsNotReady {
 			hasNotReady := false
 			for _, t := range taintsList {
-				if asString(t["key"]) == "node.kubernetes.io/not-ready" {
+				if t.Key == corev1.TaintNodeNotReady {
 					hasNotReady = true
 					break
 				}
 			}
 			if !hasNotReady {
-				taintsList = append(taintsList, map[string]any{"key": "node.kubernetes.io/not-ready", "effect": "NoSchedule"})
+				taintsList = append(taintsList, corev1.Taint{
+					Key:    corev1.TaintNodeNotReady,
+					Effect: corev1.TaintEffectNoSchedule,
+				})
 			}
 		}
-		patchAnns["kueue-optimizer.gke.io/node-failed"] = "true"
-		patchMeta["annotations"] = patchAnns
+		failedVal := "true"
+		patchAnns["kueue-optimizer.gke.io/node-failed"] = &failedVal
+		patchMeta.Annotations = patchAnns
 		unsched := ie.IsNotReady
-		if rawU, ok := specIn["unschedulable"]; ok {
-			unsched = asBool(rawU)
+		if ie.Manifest != nil && ie.Manifest.Object != nil {
+			if rawU, found, _ := unstructured.NestedBool(ie.Manifest.Object, "spec", "unschedulable"); found {
+				unsched = rawU
+			}
 		}
-		taintsAny := make([]any, len(taintsList))
-		for i, t := range taintsList {
-			taintsAny[i] = t
-		}
-		patchDoc := map[string]any{
-			"metadata": patchMeta,
-			"spec": map[string]any{
-				"unschedulable": unsched,
-				"taints":        taintsAny,
+		patchDoc := nodeMergePatch{
+			Metadata: patchMeta,
+			Spec: nodeSpecMergePatch{
+				Unschedulable: unsched,
+				Taints:        taintsList,
 			},
 		}
 		missing, err := patchNode(patchDoc)
@@ -354,7 +443,7 @@ func ExecuteScheduledInfraEvent(
 		if ie.IsNotReady {
 			rs := ie.ReadyStatus
 			if rs == "" {
-				rs = "False"
+				rs = string(corev1.ConditionFalse)
 			}
 			ok, err := PatchNodeReadyCondition(ctx, client, ie.Name, rs, "KubeletNotReady", "Simulated node failure during scenario replay", extraStatus, true)
 			if err != nil {
@@ -374,10 +463,10 @@ func ExecuteScheduledInfraEvent(
 				return false, "not_found", nil
 			}
 		}
-		var noExecFilter []map[string]any
+		var noExecFilter []corev1.Taint
 		if !ie.IsNotReady && ie.HasNoExecuteTaint {
 			for _, t := range taintsList {
-				if asString(t["effect"]) == "NoExecute" {
+				if t.Effect == corev1.TaintEffectNoExecute {
 					noExecFilter = append(noExecFilter, t)
 				}
 			}
@@ -409,17 +498,13 @@ func ExecuteScheduledInfraEvent(
 		}
 	} else {
 		patchAnns["kueue-optimizer.gke.io/node-failed"] = nil
-		patchMeta["annotations"] = patchAnns
-		unsched := asBool(specIn["unschedulable"])
-		taintsAny := make([]any, len(taintsList))
-		for i, t := range taintsList {
-			taintsAny[i] = t
-		}
-		patchDoc := map[string]any{
-			"metadata": patchMeta,
-			"spec": map[string]any{
-				"unschedulable": unsched,
-				"taints":        taintsAny,
+		patchMeta.Annotations = patchAnns
+		unsched := inNode.Spec.Unschedulable
+		patchDoc := nodeMergePatch{
+			Metadata: patchMeta,
+			Spec: nodeSpecMergePatch{
+				Unschedulable: unsched,
+				Taints:        taintsList,
 			},
 		}
 		missing, err := patchNode(patchDoc)
@@ -429,7 +514,7 @@ func ExecuteScheduledInfraEvent(
 		if missing {
 			return false, "not_found", nil
 		}
-		ok, err := PatchNodeReadyCondition(ctx, client, ie.Name, "True", "KubeletReady", "kubelet is posting ready status", extraStatus, true)
+		ok, err := PatchNodeReadyCondition(ctx, client, ie.Name, string(corev1.ConditionTrue), "KubeletReady", "kubelet is posting ready status", extraStatus, true)
 		if err != nil {
 			return false, "", err
 		}

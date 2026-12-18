@@ -21,6 +21,10 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -78,13 +82,37 @@ func sortPairList(pairs [][2]string) {
 	})
 }
 
-func sortedPlainPairs(m map[string]any) [][2]string {
+func sortedPlainPairs(m map[string]string) [][2]string {
 	pairs := make([][2]string, 0, len(m))
 	for k, v := range m {
-		pairs = append(pairs, [2]string{k, schema.AnyToString(v)})
+		pairs = append(pairs, [2]string{k, v})
 	}
 	sortPairList(pairs)
 	return pairs
+}
+
+func resourceListStrings(rl corev1.ResourceList) map[string]string {
+	if len(rl) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(rl))
+	for rk, qty := range rl {
+		out[string(rk)] = qty.String()
+	}
+	return out
+}
+
+func nodeResourceStrings(node *corev1.Node, raw *unstructured.Unstructured, field string) map[string]string {
+	if raw != nil {
+		return nestedScalarMap(raw, "status", field)
+	}
+	if node == nil {
+		return nil
+	}
+	if field == "allocatable" {
+		return resourceListStrings(node.Status.Allocatable)
+	}
+	return resourceListStrings(node.Status.Capacity)
 }
 
 func encodePairList(b *strings.Builder, pairs [][2]string) {
@@ -96,21 +124,28 @@ func encodePairList(b *strings.Builder, pairs [][2]string) {
 }
 
 // NodeGroupFingerprint computes a deterministic signature defining a distinct hardware/label node group.
-func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]bool) string {
-	meta := schema.AsMap(nodeObj["metadata"])
-	labels := schema.AsMap(meta["labels"])
-	spec := schema.AsMap(nodeObj["spec"])
-	status := schema.AsMap(nodeObj["status"])
-	capMap := schema.AsMap(status["capacity"])
-	allocMap := schema.AsMap(status["allocatable"])
+func NodeGroupFingerprint(nodeObj *corev1.Node, nonUniqueLabelKeys map[string]bool) string {
+	return nodeGroupFingerprintWithRaw(nodeObj, nil, nonUniqueLabelKeys)
+}
+
+func nodeGroupFingerprintWithRaw(nodeObj *corev1.Node, raw *unstructured.Unstructured, nonUniqueLabelKeys map[string]bool) string {
+	capMap := nodeResourceStrings(nodeObj, raw, "capacity")
+	allocMap := nodeResourceStrings(nodeObj, raw, "allocatable")
 	if len(allocMap) == 0 {
 		allocMap = capMap
+	}
+
+	var labels map[string]string
+	var taints []corev1.Taint
+	if nodeObj != nil {
+		labels = nodeObj.Labels
+		taints = nodeObj.Spec.Taints
 	}
 
 	groupLabels := make([][2]string, 0)
 	for k := range nonUniqueLabelKeys {
 		if v, ok := labels[k]; ok {
-			groupLabels = append(groupLabels, [2]string{k, normalizeGroupLabelValue(k, schema.AnyToString(v))})
+			groupLabels = append(groupLabels, [2]string{k, normalizeGroupLabelValue(k, v)})
 		}
 	}
 	sortPairList(groupLabels)
@@ -118,16 +153,8 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 	allocSig := sortedPlainPairs(allocMap)
 
 	var taintsSig [][3]string
-	for _, rawT := range schema.AsSlice(spec["taints"]) {
-		t := schema.AsMap(rawT)
-		if t == nil {
-			continue
-		}
-		taintsSig = append(taintsSig, [3]string{
-			schema.AnyToString(t["key"]),
-			schema.AnyToString(t["value"]),
-			schema.AnyToString(t["effect"]),
-		})
+	for _, t := range taints {
+		taintsSig = append(taintsSig, [3]string{t.Key, t.Value, string(t.Effect)})
 	}
 	slices.SortFunc(taintsSig, func(a, b [3]string) int {
 		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]), cmp.Compare(a[2], b[2]))
@@ -148,7 +175,7 @@ func NodeGroupFingerprint(nodeObj map[string]any, nonUniqueLabelKeys map[string]
 	return b.String()
 }
 
-func nodePoolLabel(labels map[string]any) string {
+func nodePoolLabel(labels map[string]string) string {
 	return firstNonEmpty(
 		labels["cloud.google.com/gke-nodepool"],
 		labels["kueue.x-k8s.io/resource-flavor"],
@@ -158,9 +185,15 @@ func nodePoolLabel(labels map[string]any) string {
 }
 
 // DescribeNodeGroup produces a concise human-readable title for a node group.
-func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map[string]any) string {
-	labels := schema.AsMap(schema.AsMap(sampleNode["metadata"])["labels"])
-	capMap := schema.AsMap(schema.AsMap(sampleNode["status"])["capacity"])
+func DescribeNodeGroup(sampleNode *corev1.Node, groupIdx int, groupNodes []*corev1.Node) string {
+	return describeNodeGroupWithCap(sampleNode, groupIdx, groupNodes, nodeResourceStrings(sampleNode, nil, "capacity"))
+}
+
+func describeNodeGroupWithCap(sampleNode *corev1.Node, groupIdx int, groupNodes []*corev1.Node, capMap map[string]string) string {
+	var labels map[string]string
+	if sampleNode != nil {
+		labels = sampleNode.Labels
+	}
 
 	machine := firstNonEmpty(
 		labels["node.kubernetes.io/instance-type"],
@@ -186,7 +219,10 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 	if pool != "" && !strings.Contains(machine, pool) {
 		distinctPools := make(map[string]bool)
 		for _, gn := range groupNodes {
-			if gp := nodePoolLabel(schema.AsMap(schema.AsMap(gn["metadata"])["labels"])); gp != "" {
+			if gn == nil {
+				continue
+			}
+			if gp := nodePoolLabel(gn.Labels); gp != "" {
 				distinctPools[gp] = true
 			}
 		}
@@ -220,10 +256,10 @@ func DescribeNodeGroup(sampleNode map[string]any, groupIdx int, groupNodes []map
 		slices.Sort(capKeys)
 		accelRes := make([]string, 0, len(capKeys))
 		for _, k := range capKeys {
-			accelRes = append(accelRes, fmt.Sprintf("%sx %s", schema.AnyToString(capMap[k]), k))
+			accelRes = append(accelRes, fmt.Sprintf("%sx %s", capMap[k], k))
 		}
-		cpuS := mapStringOr(capMap, "cpu", "?")
-		memS := mapStringOr(capMap, "memory", "?")
+		cpuS := stringOr(capMap["cpu"], "?")
+		memS := stringOr(capMap["memory"], "?")
 		if len(accelRes) > 0 {
 			parts = append(parts, fmt.Sprintf("%s (%s CPU, %s RAM)", strings.Join(accelRes, ", "), cpuS, memS))
 		} else {
@@ -244,7 +280,11 @@ type RGTotals struct {
 }
 
 // ExtractRGTotals summarizes resourceGroups nominalQuota, borrowing/lending limits, and flavors.
-func ExtractRGTotals(objSpec map[string]any) RGTotals {
+func ExtractRGTotals(resourceGroups []kueuev1beta2.ResourceGroup) RGTotals {
+	return extractRGTotalsWithRaw(resourceGroups, nil)
+}
+
+func extractRGTotalsWithRaw(resourceGroups []kueuev1beta2.ResourceGroup, rawRGs []rawResourceGroup) RGTotals {
 	res := RGTotals{
 		NomTotals:    make(map[string]float64),
 		BorrowLimits: make(map[string]string),
@@ -259,47 +299,49 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 	resFlavorCount := make(map[string]int)
 	seenFlavors := make(map[string]bool)
 	seenNom := make(map[string]bool)
-	for _, rawRG := range schema.AsSlice(objSpec["resourceGroups"]) {
-		rg := schema.AsMap(rawRG)
-		if rg == nil {
-			continue
-		}
-		for _, rawFlv := range schema.AsSlice(rg["flavors"]) {
-			flv := schema.AsMap(rawFlv)
-			if flv == nil {
-				continue
-			}
-			fName := schema.AsString(flv["name"])
+	hasRaw := rawRGs != nil
+	for rgIdx, rg := range resourceGroups {
+		for flvIdx, flv := range rg.Flavors {
+			fName := string(flv.Name)
 			if fName != "" && !seenFlavors[fName] {
 				seenFlavors[fName] = true
 				res.FlavorsUsed = append(res.FlavorsUsed, fName)
 			}
-			for _, rawRE := range schema.AsSlice(flv["resources"]) {
-				re := schema.AsMap(rawRE)
-				if re == nil {
-					continue
-				}
-				rName := schema.AsString(re["name"])
+			for reIdx, re := range flv.Resources {
+				rName := string(re.Name)
 				if rName == "" {
 					continue
 				}
 				resFlavorCount[rName]++
-				if nomVal, exists := re["nominalQuota"]; exists && nomVal != nil {
+				var rawRQ *rawResourceQuota
+				if hasRaw && rgIdx < len(rawRGs) && flvIdx < len(rawRGs[rgIdx].Flavors) && reIdx < len(rawRGs[rgIdx].Flavors[flvIdx].Resources) {
+					rawRQ = &rawRGs[rgIdx].Flavors[flvIdx].Resources[reIdx]
+				}
+				hasNominal := rawRQ == nil || rawRQ.NominalQuota != nil
+				if hasNominal {
 					if !seenNom[rName] {
 						seenNom[rName] = true
 						res.NomOrder = append(res.NomOrder, rName)
 					}
-					res.NomTotals[rName] += schema.ParseK8sQuantity(nomVal, rName)
+					res.NomTotals[rName] += schema.QuantityToStandardFloat(re.NominalQuota, rName)
 				}
-				if bl := re["borrowingLimit"]; bl != nil {
-					if s := schema.AnyToString(bl); s != "" {
-						borrowEntries[rName] = append(borrowEntries[rName], flavorLimit{flavor: fName, limit: s})
-					}
+				var blText string
+				if rawRQ != nil {
+					blText = rawRQ.BorrowingLimit.value()
+				} else if re.BorrowingLimit != nil {
+					blText = re.BorrowingLimit.String()
 				}
-				if ll := re["lendingLimit"]; ll != nil {
-					if s := schema.AnyToString(ll); s != "" {
-						lendEntries[rName] = append(lendEntries[rName], flavorLimit{flavor: fName, limit: s})
-					}
+				if blText != "" {
+					borrowEntries[rName] = append(borrowEntries[rName], flavorLimit{flavor: fName, limit: blText})
+				}
+				var llText string
+				if rawRQ != nil {
+					llText = rawRQ.LendingLimit.value()
+				} else if re.LendingLimit != nil {
+					llText = re.LendingLimit.String()
+				}
+				if llText != "" {
+					lendEntries[rName] = append(lendEntries[rName], flavorLimit{flavor: fName, limit: llText})
 				}
 			}
 		}
@@ -327,19 +369,19 @@ func ExtractRGTotals(objSpec map[string]any) RGTotals {
 }
 
 type classifiedNodes struct {
-	allNodes           []map[string]any
+	allNodes           []*corev1.Node
 	totalNodeCount     int
 	labelValSets       map[string]map[string]bool
 	nonUniqueLabelKeys map[string]bool
-	nodeGroups         [][]map[string]any
+	nodeGroups         [][]*corev1.Node
 	clusterCap         map[string]float64
 	clusterAlloc       map[string]float64
 	accelResources     []string
 	orderedResKeys     []string
 }
 
-func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *classifiedNodes {
-	allNodes := make([]map[string]any, 0, len(nodeOrder))
+func classifyNodes(nodesByName map[string]*corev1.Node, nodeOrder []string, rawNodes map[*corev1.Node]*unstructured.Unstructured) *classifiedNodes {
+	allNodes := make([]*corev1.Node, 0, len(nodeOrder))
 	for _, name := range nodeOrder {
 		if nObj, ok := nodesByName[name]; ok {
 			allNodes = append(allNodes, nObj)
@@ -349,12 +391,11 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 
 	labelValSets := make(map[string]map[string]bool)
 	for _, nObj := range allNodes {
-		labels := schema.AsMap(schema.AsMap(nObj["metadata"])["labels"])
-		for lk, lv := range labels {
+		for lk, lv := range nObj.Labels {
 			if labelValSets[lk] == nil {
 				labelValSets[lk] = make(map[string]bool)
 			}
-			labelValSets[lk][schema.AnyToString(lv)] = true
+			labelValSets[lk][lv] = true
 		}
 	}
 
@@ -370,42 +411,41 @@ func classifyNodes(nodesByName map[string]map[string]any, nodeOrder []string) *c
 	}
 
 	var fpOrder []string
-	groupedMap := make(map[string][]map[string]any)
+	groupedMap := make(map[string][]*corev1.Node)
 	for _, nObj := range allNodes {
-		fp := NodeGroupFingerprint(nObj, nonUniqueLabelKeys)
+		fp := nodeGroupFingerprintWithRaw(nObj, rawNodes[nObj], nonUniqueLabelKeys)
 		if _, exists := groupedMap[fp]; !exists {
 			fpOrder = append(fpOrder, fp)
 		}
 		groupedMap[fp] = append(groupedMap[fp], nObj)
 	}
 
-	nodeGroups := make([][]map[string]any, 0, len(fpOrder))
+	nodeGroups := make([][]*corev1.Node, 0, len(fpOrder))
 	for _, fp := range fpOrder {
 		nodeGroups = append(nodeGroups, groupedMap[fp])
 	}
-	slices.SortStableFunc(nodeGroups, func(a, b []map[string]any) int {
+	slices.SortStableFunc(nodeGroups, func(a, b []*corev1.Node) int {
 		if c := cmp.Compare(len(b), len(a)); c != 0 {
 			return c
 		}
-		na := schema.MetaName(a[0])
-		nb := schema.MetaName(b[0])
-		return cmp.Compare(na, nb)
+		return cmp.Compare(a[0].Name, b[0].Name)
 	})
 
 	clusterCap := make(map[string]float64)
 	clusterAlloc := make(map[string]float64)
 	for _, nObj := range allNodes {
-		st := schema.AsMap(nObj["status"])
-		capMap := schema.AsMap(st["capacity"])
-		allocMap := schema.AsMap(st["allocatable"])
-		if len(allocMap) == 0 {
-			allocMap = capMap
+		capList := nObj.Status.Capacity
+		allocList := nObj.Status.Allocatable
+		if len(allocList) == 0 {
+			allocList = capList
 		}
-		for rk, rv := range capMap {
-			clusterCap[rk] += schema.ParseK8sQuantity(rv, rk)
+		for rk, qty := range capList {
+			name := string(rk)
+			clusterCap[name] += schema.QuantityToStandardFloat(qty, name)
 		}
-		for rk, rv := range allocMap {
-			clusterAlloc[rk] += schema.ParseK8sQuantity(rv, rk)
+		for rk, qty := range allocList {
+			name := string(rk)
+			clusterAlloc[name] += schema.QuantityToStandardFloat(qty, name)
 		}
 	}
 

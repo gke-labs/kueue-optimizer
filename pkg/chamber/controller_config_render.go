@@ -52,8 +52,8 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 	if doc == nil {
 		return nil, fmt.Errorf("%s: expected object map for Kueue Configuration", sourceDesc)
 	}
-	apiVer := schema.AnyToString(doc["apiVersion"])
-	kind := schema.AnyToString(doc["kind"])
+	apiVer := schema.FormatScalar(doc["apiVersion"])
+	kind := schema.FormatScalar(doc["kind"])
 	if kind != "Configuration" || (apiVer != "config.kueue.x-k8s.io/v1beta2" && apiVer != "config.kueue.x-k8s.io/v1beta1") {
 		return nil, fmt.Errorf(
 			"%s: expected apiVersion 'config.kueue.x-k8s.io/v1beta2' (or v1beta1) and kind 'Configuration', got (%q, %q)",
@@ -92,7 +92,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 				} else {
 					rawStrs := make([]string, 0, len(stratSlice))
 					for _, item := range stratSlice {
-						rawStrs = append(rawStrs, schema.AnyToString(item))
+						rawStrs = append(rawStrs, schema.FormatScalar(item))
 					}
 					parsed, err := ParseFairSharingStrategies(rawStrs, sourceDesc+" fairSharing.preemptionStrategies")
 					if err != nil {
@@ -194,7 +194,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 		var reqTS string
 		var rawBB, rawBM any
 		if reqStrat != nil {
-			reqTS = schema.AnyToString(reqStrat["timestamp"])
+			reqTS = schema.FormatScalar(reqStrat["timestamp"])
 			rawBB = reqStrat["backoffBaseSeconds"]
 			rawBM = reqStrat["backoffMaxSeconds"]
 		}

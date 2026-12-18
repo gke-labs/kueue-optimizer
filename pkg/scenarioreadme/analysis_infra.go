@@ -15,83 +15,181 @@
 package scenarioreadme
 
 import (
+	"bytes"
+	"encoding/json"
 	"slices"
+
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func mergeNodeUpdate(existing, update map[string]any) map[string]any {
-	merged := schema.DeepCopyMap(existing)
-	if merged == nil {
-		merged = make(map[string]any)
+func decodeTypedOrEmpty[T any](u *unstructured.Unstructured) *T {
+	obj, err := schema.FromUnstructured[T](u)
+	if err == nil && obj != nil {
+		return obj
 	}
-	for k, v := range update {
+	return new(T)
+}
+
+func decodeNode(u *unstructured.Unstructured) *corev1.Node {
+	if n, err := schema.FromUnstructured[corev1.Node](u); err == nil && n != nil {
+		return n
+	}
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        u.GetName(),
+			Labels:      nestedScalarMap(u, "metadata", "labels"),
+			Annotations: nestedScalarMap(u, "metadata", "annotations"),
+		},
+	}
+}
+
+func decodeNamespace(u *unstructured.Unstructured) *corev1.Namespace {
+	if ns, err := schema.FromUnstructured[corev1.Namespace](u); err == nil && ns != nil {
+		return ns
+	}
+	return &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   u.GetName(),
+			Labels: nestedScalarMap(u, "metadata", "labels"),
+		},
+	}
+}
+
+type rawFairSharing struct {
+	Weight *rawScalar `json:"weight"`
+}
+
+type rawCohortEnvelope struct {
+	Spec struct {
+		Parent         *rawScalar         `json:"parent"`
+		FairSharing    *rawFairSharing    `json:"fairSharing"`
+		ResourceGroups []rawResourceGroup `json:"resourceGroups"`
+	} `json:"spec"`
+}
+
+type rawClusterQueueEnvelope struct {
+	Spec struct {
+		Cohort      *rawScalar      `json:"cohort"`
+		FairSharing *rawFairSharing `json:"fairSharing"`
+		Preemption  *struct {
+			BorrowWithinCohort json.RawMessage `json:"borrowWithinCohort"`
+		} `json:"preemption"`
+		ResourceGroups []rawResourceGroup `json:"resourceGroups"`
+	} `json:"spec"`
+}
+
+func decodeCohort(u *unstructured.Unstructured) (*kueuev1beta2.Cohort, cohortRawMeta) {
+	var meta cohortRawMeta
+	if env, err := decodeViaJSON[rawCohortEnvelope](u); err == nil && env != nil {
+		meta.legacyParent = env.Spec.Parent.value()
+		if env.Spec.FairSharing != nil {
+			meta.rawWeight = env.Spec.FairSharing.Weight.value()
+		}
+		meta.resourceGroups = env.Spec.ResourceGroups
+	}
+	ch := decodeTypedOrEmpty[kueuev1beta2.Cohort](u)
+	if ch.Spec.ParentName == "" && meta.legacyParent != "" {
+		ch.Spec.ParentName = kueuev1beta2.CohortReference(meta.legacyParent)
+	}
+	return ch, meta
+}
+
+func decodeClusterQueue(u *unstructured.Unstructured) (*kueuev1beta2.ClusterQueue, cqRawMeta) {
+	var meta cqRawMeta
+	target := u
+	if env, err := decodeViaJSON[rawClusterQueueEnvelope](u); err == nil && env != nil {
+		meta.legacyCohort = env.Spec.Cohort.value()
+		if env.Spec.FairSharing != nil {
+			meta.rawWeight = env.Spec.FairSharing.Weight.value()
+		}
+		meta.resourceGroups = env.Spec.ResourceGroups
+		if env.Spec.Preemption != nil {
+			if bwc := bytes.TrimSpace(env.Spec.Preemption.BorrowWithinCohort); len(bwc) > 0 && bwc[0] != '{' && !bytes.Equal(bwc, []byte("null")) {
+				var sc rawScalar
+				if json.Unmarshal(bwc, &sc) == nil {
+					meta.legacyBWC = string(sc)
+				}
+				cp := &unstructured.Unstructured{Object: schema.DeepCopyMap(u.Object)}
+				unstructured.RemoveNestedField(cp.Object, "spec", "preemption", "borrowWithinCohort")
+				target = cp
+			}
+		}
+	}
+	cq := decodeTypedOrEmpty[kueuev1beta2.ClusterQueue](target)
+	if cq.Spec.CohortName == "" && meta.legacyCohort != "" {
+		cq.Spec.CohortName = kueuev1beta2.CohortReference(meta.legacyCohort)
+	}
+	return cq, meta
+}
+
+func mergeNodeUpdate(existing, update *unstructured.Unstructured) *unstructured.Unstructured {
+	if existing == nil || existing.Object == nil {
+		if update == nil {
+			return &unstructured.Unstructured{}
+		}
+		return &unstructured.Unstructured{Object: schema.DeepCopyMap(update.Object)}
+	}
+	merged := schema.DeepCopyMap(existing.Object)
+	if update == nil || update.Object == nil {
+		return &unstructured.Unstructured{Object: merged}
+	}
+	for k, v := range update.Object {
 		if k != "metadata" && k != "spec" && k != "status" && v != nil {
 			merged[k] = schema.DeepCopy(v)
 		}
 	}
 
-	oldMeta := schema.AsMap(existing["metadata"])
-	newMeta := schema.AsMap(update["metadata"])
+	oldMeta, _, _ := unstructured.NestedMap(existing.Object, "metadata")
+	newMeta, _, _ := unstructured.NestedMap(update.Object, "metadata")
 	if len(oldMeta) > 0 || len(newMeta) > 0 {
-		mergedMeta := schema.DeepCopyMap(oldMeta)
-		if mergedMeta == nil {
-			mergedMeta = make(map[string]any)
-		}
+		mergedMeta := schema.EnsureMap(merged, "metadata")
 		for k, v := range newMeta {
 			if k == "labels" || k == "annotations" {
-				if mv := schema.AsMap(v); len(mv) > 0 {
-					mergedSub := schema.DeepCopyMap(schema.AsMap(oldMeta[k]))
-					if mergedSub == nil {
-						mergedSub = make(map[string]any, len(mv))
-					}
+				if mv, ok, _ := unstructured.NestedMap(newMeta, k); ok && len(mv) > 0 {
+					mergedSub := schema.EnsureMap(mergedMeta, k)
 					for sk, sv := range mv {
 						mergedSub[sk] = schema.DeepCopy(sv)
 					}
-					mergedMeta[k] = mergedSub
 				}
 			} else if v != nil {
 				mergedMeta[k] = schema.DeepCopy(v)
 			}
 		}
-		merged["metadata"] = mergedMeta
 	}
 
-	oldSpec := schema.AsMap(existing["spec"])
-	newSpec := schema.AsMap(update["spec"])
+	oldSpec, _, _ := unstructured.NestedMap(existing.Object, "spec")
+	newSpec, _, _ := unstructured.NestedMap(update.Object, "spec")
 	if len(oldSpec) > 0 || len(newSpec) > 0 {
-		mergedSpec := schema.DeepCopyMap(oldSpec)
-		if mergedSpec == nil {
-			mergedSpec = make(map[string]any)
-		}
+		mergedSpec := schema.EnsureMap(merged, "spec")
 		for k, v := range newSpec {
 			if v != nil {
 				mergedSpec[k] = schema.DeepCopy(v)
 			}
 		}
-		merged["spec"] = mergedSpec
 	}
 
-	oldStatus := schema.AsMap(existing["status"])
-	newStatus := schema.AsMap(update["status"])
+	oldStatus, _, _ := unstructured.NestedMap(existing.Object, "status")
+	newStatus, _, _ := unstructured.NestedMap(update.Object, "status")
 	if len(oldStatus) > 0 || len(newStatus) > 0 {
-		mergedStatus := schema.DeepCopyMap(oldStatus)
-		if mergedStatus == nil {
-			mergedStatus = make(map[string]any)
-		}
+		mergedStatus := schema.EnsureMap(merged, "status")
 		for k, v := range newStatus {
 			if k == "capacity" || k == "allocatable" {
-				if stv := schema.AsMap(v); len(stv) > 0 {
+				if stv, ok, _ := unstructured.NestedMap(newStatus, k); ok && len(stv) > 0 {
 					mergedStatus[k] = schema.DeepCopyMap(stv)
 				}
 			} else if v != nil {
 				mergedStatus[k] = schema.DeepCopy(v)
 			}
 		}
-		merged["status"] = mergedStatus
 	}
 
-	return merged
+	return &unstructured.Unstructured{Object: merged}
 }
 
 func applyInfraMapEvent[K comparable, V any](
@@ -99,8 +197,10 @@ func applyInfraMapEvent[K comparable, V any](
 	key K,
 	hasKey bool,
 	evType string,
-	val V,
 	inInitialWindow bool,
+	decode func() V,
+	onSet func(),
+	onDelete func(),
 ) {
 	if !hasKey {
 		return
@@ -108,90 +208,93 @@ func applyInfraMapEvent[K comparable, V any](
 	if inInitialWindow {
 		if evType == "Deleted" {
 			delete(targetMap, key)
+			if onDelete != nil {
+				onDelete()
+			}
 		} else if evType == "New" || evType == "Update" || evType == "" {
-			targetMap[key] = val
+			targetMap[key] = decode()
+			if onSet != nil {
+				onSet()
+			}
 		}
 	} else if evType == "New" || evType == "Update" || evType == "" {
 		if _, exists := targetMap[key]; !exists {
-			targetMap[key] = val
+			targetMap[key] = decode()
+			if onSet != nil {
+				onSet()
+			}
 		}
 	}
 }
 
 type parsedInfra struct {
-	nodesByName        map[string]map[string]any
+	nodesByName        map[string]*corev1.Node
+	rawNodes           map[*corev1.Node]*unstructured.Unstructured
 	nodeOrder          []string
 	postT0NodeEvents   []PostT0NodeEvent
-	topologiesByName   map[string]map[string]any
-	flavorsByName      map[string]map[string]any
-	wpcByName          map[string]map[string]any
-	k8sPCByName        map[string]map[string]any
-	cohortsByName      map[string]map[string]any
-	cqsByName          map[string]map[string]any
-	lqsByKey           map[schema.NamespaceNameKey]map[string]any
-	namespacesByName   map[string]map[string]any
-	kueueConfiguration map[string]any
-	podNewEvents       map[schema.NamespaceNameKey]schema.InitialPodEvent
+	topologiesByName   map[string]*kueuev1beta2.Topology
+	rawTopologies      map[string]*unstructured.Unstructured
+	flavorsByName      map[string]*kueuev1beta2.ResourceFlavor
+	wpcByName          map[string]*kueuev1beta2.WorkloadPriorityClass
+	k8sPCByName        map[string]*schedulingv1.PriorityClass
+	cohortsByName      map[string]*kueuev1beta2.Cohort
+	rawCohorts         map[string]cohortRawMeta
+	cqsByName          map[string]*kueuev1beta2.ClusterQueue
+	rawCQs             map[string]cqRawMeta
+	lqsByKey           map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue
+	namespacesByName   map[string]*corev1.Namespace
+	kueueConfiguration *unstructured.Unstructured
+	podNewEvents       map[schema.NamespaceNameKey]schema.ScrapedPodEvent
 	podDeleteEpochs    map[schema.NamespaceNameKey]float64
-	podIncarnations    []schema.InitialPodEntry
+	podIncarnations    []schema.ScrapedPodEntry
 }
 
 type podIncMut struct {
 	ns        string
 	name      string
 	evEp      float64
-	payload   map[string]any
+	payload   *schema.ScrapedPodPayload
 	deleteEp  *float64
 	schedTime *float64
 }
 
 func parseInfraEvents(
-	events []map[string]any,
+	events []schema.InfraEvent,
 	t0Epoch *float64,
 	initialWindowSec float64,
 ) *parsedInfra {
 	out := &parsedInfra{
-		nodesByName:      make(map[string]map[string]any),
-		topologiesByName: make(map[string]map[string]any),
-		flavorsByName:    make(map[string]map[string]any),
-		wpcByName:        make(map[string]map[string]any),
-		k8sPCByName:      make(map[string]map[string]any),
-		cohortsByName:    make(map[string]map[string]any),
-		cqsByName:        make(map[string]map[string]any),
-		lqsByKey:         make(map[schema.NamespaceNameKey]map[string]any),
-		namespacesByName: make(map[string]map[string]any),
-		podNewEvents:     make(map[schema.NamespaceNameKey]schema.InitialPodEvent),
+		nodesByName:      make(map[string]*corev1.Node),
+		rawNodes:         make(map[*corev1.Node]*unstructured.Unstructured),
+		topologiesByName: make(map[string]*kueuev1beta2.Topology),
+		rawTopologies:    make(map[string]*unstructured.Unstructured),
+		flavorsByName:    make(map[string]*kueuev1beta2.ResourceFlavor),
+		wpcByName:        make(map[string]*kueuev1beta2.WorkloadPriorityClass),
+		k8sPCByName:      make(map[string]*schedulingv1.PriorityClass),
+		cohortsByName:    make(map[string]*kueuev1beta2.Cohort),
+		rawCohorts:       make(map[string]cohortRawMeta),
+		cqsByName:        make(map[string]*kueuev1beta2.ClusterQueue),
+		rawCQs:           make(map[string]cqRawMeta),
+		lqsByKey:         make(map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue),
+		namespacesByName: make(map[string]*corev1.Namespace),
+		podNewEvents:     make(map[schema.NamespaceNameKey]schema.ScrapedPodEvent),
 		podDeleteEpochs:  make(map[schema.NamespaceNameKey]float64),
-	}
-
-	namedKindMaps := map[string]map[string]map[string]any{
-		"Topology":              out.topologiesByName,
-		"ResourceFlavor":        out.flavorsByName,
-		"WorkloadPriorityClass": out.wpcByName,
-		"PriorityClass":         out.k8sPCByName,
-		"Cohort":                out.cohortsByName,
-		"ClusterQueue":          out.cqsByName,
-		"Namespace":             out.namespacesByName,
 	}
 
 	var podIncsMut []*podIncMut
 	activePodIncByKey := make(map[schema.NamespaceNameKey]*podIncMut)
 
 	for _, ev := range events {
-		if ev == nil {
-			continue
-		}
-		ep := parseEpoch(ev["timestamp"])
+		ep := parseEpoch(ev.Timestamp)
 		inInitialWindow := t0Epoch == nil || ep == nil || *ep <= (*t0Epoch+initialWindowSec+1e-6)
-		evType := schema.AsString(ev["eventType"])
-		pl := schema.AsMap(ev["payload"])
-		if pl == nil {
+		evType := ev.EventType
+		pl := ev.Payload
+		if pl == nil || pl.Object == nil {
 			continue
 		}
 
-		kind := firstNonEmpty(pl["kind"], pl["objectKind"])
-		meta := schema.AsMap(pl["metadata"])
-		name := firstNonEmpty(meta["name"], pl["name"])
+		kind := firstNonEmpty(pl.GetKind(), nestedString(pl, "objectKind"))
+		name := firstNonEmpty(pl.GetName(), nestedString(pl, "name"))
 
 		switch kind {
 		case "Node":
@@ -199,10 +302,7 @@ func parseInfraEvents(
 				continue
 			}
 			if !inInitialWindow {
-				et := evType
-				if et == "" {
-					et = "Update"
-				}
+				et := stringOr(evType, "Update")
 				out.postT0NodeEvents = append(out.postT0NodeEvents, PostT0NodeEvent{
 					EventType: et,
 					Name:      name,
@@ -211,34 +311,92 @@ func parseInfraEvents(
 				continue
 			}
 			if evType == "Deleted" {
-				if _, exists := out.nodesByName[name]; exists {
+				if old, exists := out.nodesByName[name]; exists {
 					delete(out.nodesByName, name)
+					delete(out.rawNodes, old)
 					if idx := slices.Index(out.nodeOrder, name); idx >= 0 {
 						out.nodeOrder = slices.Delete(out.nodeOrder, idx, idx+1)
 					}
 				}
 			} else if evType == "Update" {
 				if existing, exists := out.nodesByName[name]; exists {
-					out.nodesByName[name] = mergeNodeUpdate(existing, pl)
+					mergedRaw := mergeNodeUpdate(out.rawNodes[existing], pl)
+					delete(out.rawNodes, existing)
+					node := decodeNode(mergedRaw)
+					out.nodesByName[name] = node
+					out.rawNodes[node] = mergedRaw
 				} else {
-					out.nodesByName[name] = pl
+					node := decodeNode(pl)
+					out.nodesByName[name] = node
+					out.rawNodes[node] = pl
 					out.nodeOrder = append(out.nodeOrder, name)
 				}
 			} else if evType == "New" || evType == "" {
-				_, exists := out.nodesByName[name]
-				out.nodesByName[name] = pl
-				if !exists {
+				if old, exists := out.nodesByName[name]; exists {
+					delete(out.rawNodes, old)
+				} else {
 					out.nodeOrder = append(out.nodeOrder, name)
 				}
+				node := decodeNode(pl)
+				out.nodesByName[name] = node
+				out.rawNodes[node] = pl
 			}
-		case "Topology", "ResourceFlavor", "WorkloadPriorityClass", "PriorityClass", "Cohort", "ClusterQueue", "Namespace":
-			applyInfraMapEvent(namedKindMaps[kind], name, name != "", evType, pl, inInitialWindow)
+		case "Topology":
+			applyInfraMapEvent(out.topologiesByName, name, name != "", evType, inInitialWindow,
+				func() *kueuev1beta2.Topology { return decodeTypedOrEmpty[kueuev1beta2.Topology](pl) },
+				func() { out.rawTopologies[name] = pl },
+				func() { delete(out.rawTopologies, name) },
+			)
+		case "ResourceFlavor":
+			applyInfraMapEvent(out.flavorsByName, name, name != "", evType, inInitialWindow,
+				func() *kueuev1beta2.ResourceFlavor { return decodeTypedOrEmpty[kueuev1beta2.ResourceFlavor](pl) },
+				nil, nil,
+			)
+		case "WorkloadPriorityClass":
+			applyInfraMapEvent(out.wpcByName, name, name != "", evType, inInitialWindow,
+				func() *kueuev1beta2.WorkloadPriorityClass {
+					return decodeTypedOrEmpty[kueuev1beta2.WorkloadPriorityClass](pl)
+				},
+				nil, nil,
+			)
+		case "PriorityClass":
+			applyInfraMapEvent(out.k8sPCByName, name, name != "", evType, inInitialWindow,
+				func() *schedulingv1.PriorityClass { return decodeTypedOrEmpty[schedulingv1.PriorityClass](pl) },
+				nil, nil,
+			)
+		case "Cohort":
+			var meta cohortRawMeta
+			applyInfraMapEvent(out.cohortsByName, name, name != "", evType, inInitialWindow,
+				func() *kueuev1beta2.Cohort {
+					var ch *kueuev1beta2.Cohort
+					ch, meta = decodeCohort(pl)
+					return ch
+				},
+				func() { out.rawCohorts[name] = meta },
+				func() { delete(out.rawCohorts, name) },
+			)
+		case "ClusterQueue":
+			var meta cqRawMeta
+			applyInfraMapEvent(out.cqsByName, name, name != "", evType, inInitialWindow,
+				func() *kueuev1beta2.ClusterQueue {
+					var cq *kueuev1beta2.ClusterQueue
+					cq, meta = decodeClusterQueue(pl)
+					return cq
+				},
+				func() { out.rawCQs[name] = meta },
+				func() { delete(out.rawCQs, name) },
+			)
+		case "Namespace":
+			applyInfraMapEvent(out.namespacesByName, name, name != "", evType, inInitialWindow,
+				func() *corev1.Namespace { return decodeNamespace(pl) },
+				nil, nil,
+			)
 		case "LocalQueue":
-			ns := firstNonEmpty(meta["namespace"], pl["namespace"])
-			if ns == "" {
-				ns = "default"
-			}
-			applyInfraMapEvent(out.lqsByKey, schema.NamespaceNameKey{Namespace: ns, Name: name}, name != "", evType, pl, inInitialWindow)
+			ns := firstNonEmpty(pl.GetNamespace(), nestedString(pl, "namespace"), "default")
+			applyInfraMapEvent(out.lqsByKey, schema.NamespaceNameKey{Namespace: ns, Name: name}, name != "", evType, inInitialWindow,
+				func() *kueuev1beta2.LocalQueue { return decodeTypedOrEmpty[kueuev1beta2.LocalQueue](pl) },
+				nil, nil,
+			)
 		case "Configuration":
 			if inInitialWindow {
 				if evType == "Deleted" {
@@ -250,22 +408,32 @@ func parseInfraEvents(
 				out.kueueConfiguration = pl
 			}
 		case "Pod":
-			if name == "" {
+			pod, ok := ev.ScrapedPod()
+			if !ok {
+				pod, _ = schema.FromUnstructured[schema.ScrapedPodPayload](pl)
+			}
+			if pod == nil {
 				continue
 			}
-			ns := firstNonEmpty(meta["namespace"], pl["namespace"])
-			if ns == "" {
-				ns = "default"
+			metaName, metaNS := "", ""
+			if pod.Metadata != nil {
+				metaName = pod.Metadata.Name
+				metaNS = pod.Metadata.Namespace
 			}
-			pKey := schema.NamespaceNameKey{Namespace: ns, Name: name}
+			podName := firstNonEmpty(metaName, name, pod.Name)
+			if podName == "" {
+				continue
+			}
+			ns := firstNonEmpty(metaNS, pl.GetNamespace(), pod.Namespace, "default")
+			pKey := schema.NamespaceNameKey{Namespace: ns, Name: podName}
 			if evType == "New" {
-				schedTS := parseEpoch(pl["schedulingTime"])
+				schedTS := parseEpoch(pod.SchedulingTime)
 				evEpVal := 0.0
 				if ep != nil {
 					evEpVal = *ep
 				}
 				if _, exists := out.podNewEvents[pKey]; !exists {
-					out.podNewEvents[pKey] = schema.InitialPodEvent{Epoch: evEpVal, Payload: pl}
+					out.podNewEvents[pKey] = schema.ScrapedPodEvent{Epoch: evEpVal, Payload: pod}
 				}
 				curInc := activePodIncByKey[pKey]
 				if curInc != nil && curInc.schedTime != nil && schedTS != nil && *schedTS > *curInc.schedTime+0.5 {
@@ -276,16 +444,16 @@ func parseInfraEvents(
 				if curInc == nil {
 					newInc := &podIncMut{
 						ns:        ns,
-						name:      name,
+						name:      podName,
 						evEp:      evEpVal,
-						payload:   pl,
+						payload:   pod,
 						schedTime: schedTS,
 					}
 					podIncsMut = append(podIncsMut, newInc)
 					activePodIncByKey[pKey] = newInc
 				}
 			} else if evType == "Deleted" {
-				delEp := parseEpoch(pl["deletionTime"])
+				delEp := parseEpoch(pod.DeletionTime)
 				if delEp == nil || *delEp == 0 {
 					delEp = ep
 				}
@@ -303,9 +471,9 @@ func parseInfraEvents(
 		}
 	}
 
-	out.podIncarnations = make([]schema.InitialPodEntry, 0, len(podIncsMut))
+	out.podIncarnations = make([]schema.ScrapedPodEntry, 0, len(podIncsMut))
 	for _, inc := range podIncsMut {
-		out.podIncarnations = append(out.podIncarnations, schema.InitialPodEntry{
+		out.podIncarnations = append(out.podIncarnations, schema.ScrapedPodEntry{
 			Namespace:   inc.ns,
 			PodName:     inc.name,
 			EvEpoch:     inc.evEp,

@@ -22,6 +22,9 @@ import (
 	"strings"
 	"unicode"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -46,11 +49,11 @@ func joinCodeList(items []string, emptyFallback string) string {
 	return strings.Join(quoted, ", ")
 }
 
-func formatCodeKVMap[V any](m map[string]V) string {
+func formatCodeKVMap(m map[string]string) string {
 	keys := slices.Sorted(maps.Keys(m))
 	parts := make([]string, len(keys))
 	for i, k := range keys {
-		parts[i] = fmt.Sprintf("`%s=%s`", k, schema.AnyToString(m[k]))
+		parts[i] = fmt.Sprintf("`%s=%s`", k, m[k])
 	}
 	return strings.Join(parts, ", ")
 }
@@ -74,30 +77,17 @@ func formatDeploymentUpdateCounts(events []DeploymentUpdateEvent) string {
 	return formatSortedCodeCounts(counts)
 }
 
-func formatNamespaceSelector(selector map[string]any) string {
+func formatNamespaceSelector(selector *metav1.LabelSelector) string {
 	var parts []string
-	if matchLabels := schema.AsMap(selector["matchLabels"]); matchLabels != nil {
-		for _, k := range slices.Sorted(maps.Keys(matchLabels)) {
-			parts = append(parts, fmt.Sprintf("%s=%s", k, schema.AnyToString(matchLabels[k])))
+	if selector != nil {
+		for _, k := range slices.Sorted(maps.Keys(selector.MatchLabels)) {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, selector.MatchLabels[k]))
 		}
-	}
-	if matchExprs := schema.AsSlice(selector["matchExpressions"]); matchExprs != nil {
-		for _, rawExpr := range matchExprs {
-			expr := schema.AsMap(rawExpr)
-			if expr == nil {
-				continue
-			}
-			key := schema.AsString(expr["key"])
-			op := schema.AsString(expr["operator"])
-			rawVals := schema.AsSlice(expr["values"])
-			vals := make([]string, 0, len(rawVals))
-			for _, rv := range rawVals {
-				vals = append(vals, schema.AnyToString(rv))
-			}
-			if len(vals) > 0 {
-				parts = append(parts, fmt.Sprintf("%s %s [%s]", key, op, strings.Join(vals, ", ")))
+		for _, expr := range selector.MatchExpressions {
+			if len(expr.Values) > 0 {
+				parts = append(parts, fmt.Sprintf("%s %s [%s]", expr.Key, expr.Operator, strings.Join(expr.Values, ", ")))
 			} else {
-				parts = append(parts, fmt.Sprintf("%s %s", key, op))
+				parts = append(parts, fmt.Sprintf("%s %s", expr.Key, expr.Operator))
 			}
 		}
 	}
@@ -236,22 +226,17 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	md = append(md, kueueObjRow+" |")
 
 	if a.KueueConfiguration != nil {
-		fsBlk := schema.AsMap(a.KueueConfiguration["fairSharing"])
+		fsBlk, hasFS, _ := unstructured.NestedMap(a.KueueConfiguration.Object, "fairSharing")
 		var fsSummary string
-		fsDisabled := fsBlk == nil
+		fsDisabled := !hasFS
 		if !fsDisabled {
-			if en, ok := schema.AsBool(fsBlk["enable"]); ok && !en {
+			if en, ok, _ := unstructured.NestedBool(fsBlk, "enable"); ok && !en {
 				fsDisabled = true
 			}
 		}
 		if !fsDisabled {
-			rawStrats := schema.AsSlice(fsBlk["preemptionStrategies"])
-			var strats []string
-			if len(rawStrats) > 0 {
-				for _, x := range rawStrats {
-					strats = append(strats, schema.AnyToString(x))
-				}
-			} else {
+			strats := nestedScalarSlice(a.KueueConfiguration, "fairSharing", "preemptionStrategies")
+			if len(strats) == 0 {
 				strats = schema.DefaultFairSharingPreemptionStrategies
 			}
 			fsSummary = fmt.Sprintf("enabled (`[%s]`)", strings.Join(strats, ", "))
@@ -259,11 +244,11 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 			fsSummary = "**disabled globally** (`Classical Preemption`)"
 		}
 
-		afsBlk := schema.AsMap(a.KueueConfiguration["admissionFairSharing"])
+		_, hasAFS, _ := unstructured.NestedMap(a.KueueConfiguration.Object, "admissionFairSharing")
 		afsSummary := "disabled"
-		if afsBlk != nil {
-			hl := mapStringOr(afsBlk, "usageHalfLifeTime", "0s")
-			si := mapStringOr(afsBlk, "usageSamplingInterval", "5m")
+		if hasAFS {
+			hl := stringOr(nestedScalar(a.KueueConfiguration, "admissionFairSharing", "usageHalfLifeTime"), "0s")
+			si := stringOr(nestedScalar(a.KueueConfiguration, "admissionFairSharing", "usageSamplingInterval"), "5m")
 			afsSummary = fmt.Sprintf("enabled (`usageHalfLifeTime=%s`, `usageSamplingInterval=%s`)", hl, si)
 		}
 
@@ -271,17 +256,15 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 			fmt.Sprintf("`fairSharing`: %s", fsSummary),
 			fmt.Sprintf("`admissionFairSharing`: %s", afsSummary),
 		}
-		if mjwqRaw, ok := a.KueueConfiguration["manageJobsWithoutQueueName"]; ok && mjwqRaw != nil {
+		if mjwqRaw, ok, _ := unstructured.NestedFieldNoCopy(a.KueueConfiguration.Object, "manageJobsWithoutQueueName"); ok && mjwqRaw != nil {
 			mjwq := "false"
-			if b, ok := schema.AsBool(mjwqRaw); ok && b {
+			if isManageJobsWithoutQueueName(a.KueueConfiguration) {
 				mjwq = "true"
 			}
 			cfgParts = append(cfgParts, fmt.Sprintf("`manageJobsWithoutQueueName`: `%s`", mjwq))
 		}
-		if rawSel, exists := a.KueueConfiguration["managedJobsNamespaceSelector"]; exists {
-			if sel := schema.AsMap(rawSel); sel != nil {
-				cfgParts = append(cfgParts, fmt.Sprintf("`managedJobsNamespaceSelector`: %s", formatNamespaceSelector(sel)))
-			}
+		if sel, ok := extractManagedJobsNamespaceSelector(a.KueueConfiguration); ok {
+			cfgParts = append(cfgParts, fmt.Sprintf("`managedJobsNamespaceSelector`: %s", formatNamespaceSelector(sel)))
 		}
 		md = append(md, fmt.Sprintf("| **Kueue Controller `Configuration`** | %s |", strings.Join(cfgParts, " · ")))
 	}
@@ -472,7 +455,11 @@ func RenderScenarioReadme(analysis *ScenarioAnalysis, opts RenderOptions) string
 	plan10m := analysis.BuildTargetWindowPlan(600.0, "10m")
 	cqRGCache := make(map[string]RGTotals, len(analysis.CQsByName))
 	for cqName, cqObj := range analysis.CQsByName {
-		cqRGCache[cqName] = ExtractRGTotals(schema.AsMap(cqObj["spec"]))
+		if cqObj != nil {
+			cqRGCache[cqName] = extractRGTotalsWithRaw(cqObj.Spec.ResourceGroups, analysis.rawCQs[cqName].resourceGroups)
+		} else {
+			cqRGCache[cqName] = ExtractRGTotals(nil)
+		}
 	}
 
 	md := []string{

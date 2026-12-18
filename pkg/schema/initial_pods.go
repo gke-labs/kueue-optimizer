@@ -17,36 +17,41 @@ package schema
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-// CollectKnownParentWorkflows collects (namespace, kind, name) keys of all parent JobSet and RayJob
-// objects present in workflowEvents.
-func CollectKnownParentWorkflows(workflowEvents []map[string]any, overrideWorkloadNamespace string) map[OwnerKindNameKey]bool {
+// CollectKnownParentWorkflowsFromEvents collects (namespace, kind, name) keys of all parent
+// JobSet and RayJob objects present in typed workflowEvents.
+func CollectKnownParentWorkflowsFromEvents(workflowEvents []WorkflowEvent, overrideWorkloadNamespace string) map[OwnerKindNameKey]bool {
 	knownParents := make(map[OwnerKindNameKey]bool)
 	for _, ev := range workflowEvents {
-		pl := AsMap(ev["payload"])
-		obj := AsMap(pl["object"])
-		meta := AsMap(obj["metadata"])
-		kind := asString(pl["objectKind"])
-		if kind == "" {
-			kind = asString(obj["kind"])
-		}
-		name := asString(pl["name"])
-		if name == "" {
-			name = asString(meta["name"])
-		}
-		ns := overrideWorkloadNamespace
-		if ns == "" {
-			ns = asString(pl["namespace"])
-			if ns == "" {
-				ns = asString(meta["namespace"])
+		pl := ev.Payload
+		kind := pl.ObjectKind
+		name := pl.Name
+		ns := pl.Namespace
+		if pl.Object != nil {
+			if kind == "" {
+				kind = pl.Object.GetKind()
+			}
+			if name == "" {
+				name = pl.Object.GetName()
 			}
 			if ns == "" {
-				ns = "default"
+				ns = pl.Object.GetNamespace()
 			}
+		}
+		if overrideWorkloadNamespace != "" {
+			ns = overrideWorkloadNamespace
+		} else if ns == "" {
+			ns = "default"
 		}
 		if (kind == "JobSet" || kind == "RayJob") && name != "" {
 			knownParents[OwnerKindNameKey{Namespace: ns, Kind: kind, Name: name}] = true
@@ -55,45 +60,40 @@ func CollectKnownParentWorkflows(workflowEvents []map[string]any, overrideWorklo
 	return knownParents
 }
 
-// IsChildWorkflowOwnedByTrackedParent reports whether obj is a child workflow managed by a tracked
-// parent JobSet or RayJob, along with any associated parent JobSet name.
-func IsChildWorkflowOwnedByTrackedParent(
-	obj map[string]any,
+// IsChildWorkflowOwnedByTrackedParentObj reports whether obj is a child workflow managed by a
+// tracked parent JobSet or RayJob, along with any associated parent JobSet name.
+func IsChildWorkflowOwnedByTrackedParentObj(
+	obj metav1.Object,
 	objectKind, namespace string,
 	knownParents map[OwnerKindNameKey]bool,
 ) (bool, string) {
-	meta := AsMap(obj["metadata"])
-	labels := AsMap(meta["labels"])
-	annotations := AsMap(meta["annotations"])
-
-	jsName := asString(labels["jobset.sigs.k8s.io/jobset-name"])
+	if isNilInterface(obj) {
+		return false, ""
+	}
+	jsName := obj.GetLabels()["jobset.sigs.k8s.io/jobset-name"]
 	if jsName == "" {
-		jsName = asString(annotations["jobset.sigs.k8s.io/jobset-name"])
+		jsName = obj.GetAnnotations()["jobset.sigs.k8s.io/jobset-name"]
 	}
 	if objectKind == "Job" && jsName != "" {
 		if knownParents[OwnerKindNameKey{Namespace: namespace, Kind: "JobSet", Name: jsName}] {
 			return true, jsName
 		}
 	}
-
-	for _, ref := range SliceOfMaps(meta["ownerReferences"]) {
-		refKind := asString(ref["kind"])
-		refName := asString(ref["name"])
-		if refKind != "" && refName != "" && knownParents[OwnerKindNameKey{Namespace: namespace, Kind: refKind, Name: refName}] {
-			if refKind == "JobSet" {
-				return true, refName
+	for _, ref := range obj.GetOwnerReferences() {
+		if ref.Kind != "" && ref.Name != "" && knownParents[OwnerKindNameKey{Namespace: namespace, Kind: ref.Kind, Name: ref.Name}] {
+			if ref.Kind == "JobSet" {
+				return true, ref.Name
 			}
 			return true, ""
 		}
 	}
-
 	return false, jsName
 }
 
-// CollectNotAdmittedWorkflowAdmitEpochs returns the earliest admission epoch per namespace for
-// top-level workflows first observed as NotAdmitted.
-func CollectNotAdmittedWorkflowAdmitEpochs(
-	workflowEvents []map[string]any,
+// CollectNotAdmittedWorkflowAdmitEpochsFromEvents returns the earliest admission epoch per
+// namespace for top-level workflows first observed as NotAdmitted in typed workflowEvents.
+func CollectNotAdmittedWorkflowAdmitEpochsFromEvents(
+	workflowEvents []WorkflowEvent,
 	knownParents map[OwnerKindNameKey]bool,
 	overrideWorkloadNamespace string,
 	strictTimestamps bool,
@@ -102,33 +102,30 @@ func CollectNotAdmittedWorkflowAdmitEpochs(
 	earliestAdmitByNS := make(map[string]float64)
 
 	for _, ev := range workflowEvents {
-		if asString(ev["eventType"]) == "Deleted" {
+		if ev.EventType == "Deleted" {
 			continue
 		}
-		evEp, hasEvEp, err := ParseRFC3339Epoch(asString(ev["timestamp"]), strictTimestamps)
+		evEp, hasEvEp, err := ParseRFC3339Epoch(ev.Timestamp, strictTimestamps)
 		if err != nil {
 			return nil, err
 		}
-		wlState := asString(ev["workloadState"])
-		pl := AsMap(ev["payload"])
-		rawObj := AsMap(pl["object"])
-		if rawObj == nil {
+		pl := ev.Payload
+		if pl.Object == nil || pl.Object.Object == nil {
 			continue
 		}
-		meta := AsMap(rawObj["metadata"])
-		kind := asString(pl["objectKind"])
+		kind := pl.ObjectKind
 		if kind == "" {
-			kind = asString(rawObj["kind"])
+			kind = pl.Object.GetKind()
 		}
-		name := asString(pl["name"])
+		name := pl.Name
 		if name == "" {
-			name = asString(meta["name"])
+			name = pl.Object.GetName()
 		}
 		ns := overrideWorkloadNamespace
 		if ns == "" {
-			ns = asString(pl["namespace"])
+			ns = pl.Namespace
 			if ns == "" {
-				ns = asString(meta["namespace"])
+				ns = pl.Object.GetNamespace()
 			}
 			if ns == "" {
 				ns = "default"
@@ -137,12 +134,12 @@ func CollectNotAdmittedWorkflowAdmitEpochs(
 		if kind == "" || name == "" {
 			continue
 		}
-		if isChild, _ := IsChildWorkflowOwnedByTrackedParent(rawObj, kind, ns, knownParents); isChild {
+		if isChild, _ := IsChildWorkflowOwnedByTrackedParentObj(pl.Object, kind, ns, knownParents); isChild {
 			continue
 		}
+		wlState := ev.WorkloadState
 		if wlState == "" {
-			spec := AsMap(rawObj["spec"])
-			if suspend, ok := spec["suspend"].(bool); ok && suspend {
+			if suspend, ok, _ := unstructured.NestedBool(pl.Object.Object, "spec", "suspend"); ok && suspend {
 				wlState = "NotAdmitted"
 			} else {
 				wlState = "Admitted"
@@ -151,11 +148,9 @@ func CollectNotAdmittedWorkflowAdmitEpochs(
 		key := OwnerKindNameKey{Namespace: ns, Kind: kind, Name: name}
 		if first, seen := firstSeenState[key]; !seen {
 			firstSeenState[key] = wlState
-		} else if first == "NotAdmitted" && (wlState == "Admitted" || wlState == "AdmissionInProgress") {
-			if hasEvEp {
-				if prev, ok := earliestAdmitByNS[ns]; !ok || evEp < prev {
-					earliestAdmitByNS[ns] = evEp
-				}
+		} else if first == "NotAdmitted" && (wlState == "Admitted" || wlState == "AdmissionInProgress") && hasEvEp {
+			if prev, ok := earliestAdmitByNS[key.Namespace]; !ok || evEp < prev {
+				earliestAdmitByNS[key.Namespace] = evEp
 			}
 		}
 	}
@@ -163,23 +158,23 @@ func CollectNotAdmittedWorkflowAdmitEpochs(
 	return earliestAdmitByNS, nil
 }
 
-// InitialPodEvent pairs a Pod New event timestamp with its decoded payload.
-type InitialPodEvent struct {
+// ScrapedPodEvent pairs a Pod New event timestamp with its typed ScrapedPodPayload.
+type ScrapedPodEvent struct {
 	Epoch   float64
-	Payload map[string]any
+	Payload *ScrapedPodPayload
 }
 
-// InitialPodEntry represents a single Pod incarnation evaluated by FilterInitialRunningPods.
-type InitialPodEntry struct {
+// ScrapedPodEntry represents a single typed Pod incarnation evaluated by FilterInitialScrapedPods.
+type ScrapedPodEntry struct {
 	Namespace   string
 	PodName     string
 	EvEpoch     float64
-	Payload     map[string]any
+	Payload     *ScrapedPodPayload
 	DeleteEpoch *float64
 }
 
-// FilterInitialRunningPodsOptions configures FilterInitialRunningPods.
-type FilterInitialRunningPodsOptions struct {
+// FilterInitialScrapedPodsOptions configures FilterInitialScrapedPods.
+type FilterInitialScrapedPodsOptions struct {
 	T0Epoch                       float64
 	EffectiveStartEpoch           float64
 	InitialWindowSec              *float64
@@ -189,18 +184,40 @@ type FilterInitialRunningPodsOptions struct {
 	ExcludedOwnerNamesAnyWorkload []NamespaceNameKey
 	EarliestAdmitByNS             map[string]float64
 	StrictTimestamps              bool
-	PodIncarnations               []InitialPodEntry
+	PodIncarnations               []ScrapedPodEntry
 }
 
-// FilterInitialRunningPods selects pods from infra.json that were genuinely running at the start
+// FilterInitialScrapedPods selects pods from infra.json that were genuinely running at the start
 // of the test, handling plain names, HMAC-SHA256 hashed names, enriched owner/workload linkage,
 // 1-second metav1.Time floor truncation, and multi-incarnation pod lists.
 // Returns (qualifyingPods, expiredBeforeEffectiveStartCount, err).
-func FilterInitialRunningPods(
-	podNewEvents map[NamespaceNameKey]InitialPodEvent,
+func FilterInitialScrapedPods(
+	podNewEvents map[NamespaceNameKey]ScrapedPodEvent,
 	podDeleteEpochs map[NamespaceNameKey]float64,
-	opts FilterInitialRunningPodsOptions,
-) ([]InitialPodEntry, int, error) {
+	opts FilterInitialScrapedPodsOptions,
+) ([]ScrapedPodEntry, int, error) {
+	fromIncarnations := opts.PodIncarnations != nil
+	var podEntries []ScrapedPodEntry
+	if fromIncarnations {
+		podEntries = slices.Clone(opts.PodIncarnations)
+	} else {
+		podEntries = make([]ScrapedPodEntry, 0, len(podNewEvents))
+		for key, ev := range podNewEvents {
+			var delPtr *float64
+			if delEp, ok := podDeleteEpochs[key]; ok {
+				v := delEp
+				delPtr = &v
+			}
+			podEntries = append(podEntries, ScrapedPodEntry{
+				Namespace:   key.Namespace,
+				PodName:     key.Name,
+				EvEpoch:     ev.Epoch,
+				Payload:     ev.Payload,
+				DeleteEpoch: delPtr,
+			})
+		}
+	}
+
 	initialWindowSec := 1.0
 	if opts.InitialWindowSec != nil {
 		initialWindowSec = *opts.InitialWindowSec
@@ -209,10 +226,7 @@ func FilterInitialRunningPods(
 	notAdmittedExact := make(map[NamespaceNameKey]bool, len(opts.NotAdmittedWorkflowNames))
 	prefixesByNS := make(map[string][]string)
 	for _, key := range opts.NotAdmittedWorkflowNames {
-		if key.Name == "" {
-			continue
-		}
-		if notAdmittedExact[key] {
+		if key.Name == "" || notAdmittedExact[key] {
 			continue
 		}
 		notAdmittedExact[key] = true
@@ -236,62 +250,42 @@ func FilterInitialRunningPods(
 	excludedOwner := toKeySet(opts.ExcludedOwnerNames)
 	excludedOwnerAnyWL := toKeySet(opts.ExcludedOwnerNamesAnyWorkload)
 
-	var podEntries []InitialPodEntry
-	if opts.PodIncarnations != nil {
-		podEntries = make([]InitialPodEntry, len(opts.PodIncarnations))
-		copy(podEntries, opts.PodIncarnations)
-		sort.Slice(podEntries, func(i, j int) bool {
-			if podEntries[i].Namespace != podEntries[j].Namespace {
-				return podEntries[i].Namespace < podEntries[j].Namespace
-			}
-			if podEntries[i].PodName != podEntries[j].PodName {
-				return podEntries[i].PodName < podEntries[j].PodName
-			}
-			return podEntries[i].EvEpoch < podEntries[j].EvEpoch
-		})
-	} else {
-		podEntries = make([]InitialPodEntry, 0, len(podNewEvents))
-		for key, ev := range podNewEvents {
-			var delPtr *float64
-			if delEp, ok := podDeleteEpochs[key]; ok {
-				v := delEp
-				delPtr = &v
-			}
-			podEntries = append(podEntries, InitialPodEntry{
-				Namespace:   key.Namespace,
-				PodName:     key.Name,
-				EvEpoch:     ev.Epoch,
-				Payload:     ev.Payload,
-				DeleteEpoch: delPtr,
-			})
+	sort.Slice(podEntries, func(i, j int) bool {
+		if podEntries[i].Namespace != podEntries[j].Namespace {
+			return podEntries[i].Namespace < podEntries[j].Namespace
 		}
-		sort.Slice(podEntries, func(i, j int) bool {
-			if podEntries[i].Namespace != podEntries[j].Namespace {
-				return podEntries[i].Namespace < podEntries[j].Namespace
-			}
+		if podEntries[i].PodName != podEntries[j].PodName {
 			return podEntries[i].PodName < podEntries[j].PodName
-		})
-	}
+		}
+		if fromIncarnations {
+			return podEntries[i].EvEpoch < podEntries[j].EvEpoch
+		}
+		return false
+	})
 
 	hasEnrichedLinkage := false
 	for _, entry := range podEntries {
-		if asString(entry.Payload["workloadName"]) != "" || asString(entry.Payload["ownerName"]) != "" {
+		if entry.Payload != nil && (entry.Payload.WorkloadName != "" || entry.Payload.OwnerName != "") {
 			hasEnrichedLinkage = true
 			break
 		}
 	}
 
-	qualifying := []InitialPodEntry{}
+	qualifying := make([]ScrapedPodEntry, 0)
 	expiredCount := 0
 	windowEnd := math.Max(opts.T0Epoch+initialWindowSec, opts.EffectiveStartEpoch)
 
 	for _, entry := range podEntries {
 		pNS := entry.Namespace
 		pName := entry.PodName
-		pl := entry.Payload
 		podKey := NamespaceNameKey{Namespace: pNS, Name: pName}
-		pOwner := asString(pl["ownerName"])
-		pWL := asString(pl["workloadName"])
+		var pOwner, pWL, schedulingTime, firstNoticeTime string
+		if entry.Payload != nil {
+			pOwner = entry.Payload.OwnerName
+			pWL = entry.Payload.WorkloadName
+			schedulingTime = entry.Payload.SchedulingTime
+			firstNoticeTime = entry.Payload.FirstNoticeTime
+		}
 
 		if pWL == "" && pOwner == "" {
 			if notAdmittedExact[podKey] || excludedOwnerAnyWL[podKey] || excludedWL[podKey] || excludedOwner[podKey] {
@@ -322,11 +316,11 @@ func FilterInitialRunningPods(
 			continue
 		}
 
-		schedEp, hasSched, err := ParseRFC3339Epoch(asString(pl["schedulingTime"]), opts.StrictTimestamps)
+		schedEp, hasSched, err := ParseRFC3339Epoch(schedulingTime, opts.StrictTimestamps)
 		if err != nil {
 			return nil, 0, err
 		}
-		firstNoticeEp, hasFirstNotice, err := ParseRFC3339Epoch(asString(pl["firstNoticeTime"]), opts.StrictTimestamps)
+		firstNoticeEp, hasFirstNotice, err := ParseRFC3339Epoch(firstNoticeTime, opts.StrictTimestamps)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -370,13 +364,13 @@ func encodeDomainKey(vals []string) string {
 	return b.String()
 }
 
-// BuildTopologyAssignment constructs a Kueue v1beta2 TopologyAssignment map from pod placements
+// BuildTopologyAssignment constructs a Kueue v1beta2 TopologyAssignment from pod placements
 // and Topology levels, respecting Kueue's tasCache hostname shortcut and universal/individual compression.
 func BuildTopologyAssignment(
 	placements []string,
 	topologyLevels []string,
-	nodesByName map[string]map[string]any,
-) map[string]any {
+	nodesByName map[string]*corev1.Node,
+) *kueuev1beta2.TopologyAssignment {
 	validPlacements := make([]string, 0, len(placements))
 	for _, p := range placements {
 		if p != "" {
@@ -400,25 +394,21 @@ func BuildTopologyAssignment(
 
 	domainIdx := make(map[string]int)
 	var domains [][]string
-	var counts []int64
+	var counts []int32
 	for _, nodeName := range validPlacements {
-		nd := nodesByName[nodeName]
-		labels := MetaLabels(nd)
+		var labels map[string]string
+		if nd := nodesByName[nodeName]; nd != nil {
+			labels = nd.Labels
+		}
 		vals := make([]string, 0, len(effLevels))
 		for _, lk := range effLevels {
-			if lk == "kubernetes.io/hostname" {
-				v := asString(labels[lk])
-				if v == "" {
-					v = nodeName
-				}
-				vals = append(vals, v)
-			} else {
-				v := asString(labels[lk])
-				if v == "" {
-					return nil
-				}
-				vals = append(vals, v)
+			v := labels[lk]
+			if lk == "kubernetes.io/hostname" && v == "" {
+				v = nodeName
+			} else if v == "" {
+				return nil
 			}
+			vals = append(vals, v)
 		}
 		key := encodeDomainKey(vals)
 		if idx, exists := domainIdx[key]; exists {
@@ -433,11 +423,11 @@ func BuildTopologyAssignment(
 		return nil
 	}
 
-	valuesPerLevel := make([]any, 0, len(effLevels))
+	valuesPerLevel := make([]kueuev1beta2.TopologyAssignmentSliceLevelValues, 0, len(effLevels))
 	for li := range effLevels {
 		first := domains[0][li]
 		allSame := true
-		roots := make([]any, len(domains))
+		roots := make([]string, len(domains))
 		for di, d := range domains {
 			roots[di] = d[li]
 			if d[li] != first {
@@ -445,10 +435,12 @@ func BuildTopologyAssignment(
 			}
 		}
 		if allSame {
-			valuesPerLevel = append(valuesPerLevel, map[string]any{"universal": first})
+			valuesPerLevel = append(valuesPerLevel, kueuev1beta2.TopologyAssignmentSliceLevelValues{
+				Universal: ptr.To(first),
+			})
 		} else {
-			valuesPerLevel = append(valuesPerLevel, map[string]any{
-				"individual": map[string]any{"roots": roots},
+			valuesPerLevel = append(valuesPerLevel, kueuev1beta2.TopologyAssignmentSliceLevelValues{
+				Individual: &kueuev1beta2.TopologyAssignmentSliceLevelIndividualValues{Roots: roots},
 			})
 		}
 	}
@@ -460,28 +452,20 @@ func BuildTopologyAssignment(
 			break
 		}
 	}
-	var podCounts map[string]any
+	var podCounts kueuev1beta2.TopologyAssignmentSlicePodCounts
 	if allCountsSame {
-		podCounts = map[string]any{"universal": counts[0]}
+		podCounts.Universal = ptr.To(counts[0])
 	} else {
-		indiv := make([]any, len(counts))
-		for i, c := range counts {
-			indiv[i] = c
-		}
-		podCounts = map[string]any{"individual": indiv}
+		podCounts.Individual = counts
 	}
 
-	levelsAny := make([]any, len(effLevels))
-	for i, lv := range effLevels {
-		levelsAny[i] = lv
-	}
-	return map[string]any{
-		"levels": levelsAny,
-		"slices": []any{
-			map[string]any{
-				"domainCount":    int64(len(domains)),
-				"valuesPerLevel": valuesPerLevel,
-				"podCounts":      podCounts,
+	return &kueuev1beta2.TopologyAssignment{
+		Levels: effLevels,
+		Slices: []kueuev1beta2.TopologyAssignmentSlice{
+			{
+				DomainCount:    int32(len(domains)),
+				ValuesPerLevel: valuesPerLevel,
+				PodCounts:      podCounts,
 			},
 		},
 	}
@@ -495,21 +479,6 @@ func IsNonAccelResource(resourceKey string) bool {
 		resourceKey == "pods" ||
 		resourceKey == "ephemeral-storage" ||
 		strings.HasPrefix(resourceKey, "hugepages-")
-}
-
-// ParseResourceQuantityMap parses a raw Kubernetes resource mapping (e.g. Node allocatable/capacity
-// or pod resourceRequest) into base numeric units via ParseK8sQuantity, retaining positive entries.
-func ParseResourceQuantityMap(raw map[string]any) map[string]float64 {
-	if len(raw) == 0 {
-		return map[string]float64{}
-	}
-	out := make(map[string]float64, len(raw))
-	for rk, rv := range raw {
-		if q := ParseK8sQuantity(rv, rk); q > 0.0 {
-			out[rk] = q
-		}
-	}
-	return out
 }
 
 func formatCanonicalProfile(req map[string]float64, skip func(string) bool) string {
@@ -584,14 +553,9 @@ func ExtractWorkflowTrueDurationAndMultiplier(obj map[string]any) (trueDurSec *f
 	); ok {
 		trueDurSec = &td
 	}
-	if rawMult, ok := ann["kueue-optimizer.gke.io/missing-duration-multiplier"]; ok && rawMult != nil {
-		if f, ok := AsFloat64(rawMult); ok && f > 1.0 {
+	if rawMult, ok := ann["kueue-optimizer.gke.io/missing-duration-multiplier"]; ok {
+		if f, ok := ParseFloat64(rawMult); ok && f > 1.0 {
 			missingMult = &f
-		} else if s, ok := rawMult.(string); ok {
-			if mv, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil &&
-				!math.IsNaN(mv) && !math.IsInf(mv, 0) && mv > 1.0 {
-				missingMult = &mv
-			}
 		}
 	}
 	return trueDurSec, missingMult

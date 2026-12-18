@@ -30,6 +30,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/discovery"
@@ -225,11 +226,13 @@ func (h *HostClient) PatchDeployment(ctx context.Context, ns, name string, patch
 
 // ScaleDeployment updates spec.replicas on a host Deployment via JSON merge patch.
 func (h *HostClient) ScaleDeployment(ctx context.Context, ns, name string, replicas int32) (*appsv1.Deployment, error) {
-	payload, err := json.Marshal(map[string]any{
-		"spec": map[string]any{
-			"replicas": replicas,
-		},
-	})
+	var patch struct {
+		Spec struct {
+			Replicas int32 `json:"replicas"`
+		} `json:"spec"`
+	}
+	patch.Spec.Replicas = replicas
+	payload, err := json.Marshal(patch)
 	if err != nil {
 		return nil, fmt.Errorf("marshal scale patch for %s/%s: %w", ns, name, err)
 	}
@@ -239,17 +242,19 @@ func (h *HostClient) ScaleDeployment(ctx context.Context, ns, name string, repli
 // RestartDeployment triggers a rolling restart on a host Deployment by stamping
 // spec.template.metadata.annotations["kubectl.kubernetes.io/restartedAt"].
 func (h *HostClient) RestartDeployment(ctx context.Context, ns, name string) (*appsv1.Deployment, error) {
-	payload, err := json.Marshal(map[string]any{
-		"spec": map[string]any{
-			"template": map[string]any{
-				"metadata": map[string]any{
-					"annotations": map[string]any{
-						restartedAtAnnotationName: time.Now().UTC().Format(time.RFC3339),
-					},
-				},
-			},
-		},
-	})
+	var patch struct {
+		Spec struct {
+			Template struct {
+				Metadata struct {
+					Annotations map[string]string `json:"annotations"`
+				} `json:"metadata"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	patch.Spec.Template.Metadata.Annotations = map[string]string{
+		restartedAtAnnotationName: time.Now().UTC().Format(time.RFC3339),
+	}
+	payload, err := json.Marshal(patch)
 	if err != nil {
 		return nil, fmt.Errorf("marshal restart patch for %s/%s: %w", ns, name, err)
 	}
@@ -380,7 +385,7 @@ func (h *HostClient) ExecInDeployment(ctx context.Context, ns, depName, containe
 // SSAApplyDocs applies Kubernetes manifest documents via Server-Side Apply using
 // dynamic.Interface (Force=true), applying Namespace documents first and consulting
 // API discovery for kinds not in the static GroupKind table.
-func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fieldManager string) error {
+func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []*unstructured.Unstructured, fieldManager string) error {
 	if h.dynamic == nil {
 		return errors.New("dynamic client must not be nil")
 	}
@@ -397,16 +402,16 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 	}
 
 	for _, doc := range ordered {
-		apiVersion := schema.AsString(doc["apiVersion"])
-		kind := schema.AsString(doc["kind"])
-		name := strings.TrimSpace(schema.MetaName(doc))
-		ns := strings.TrimSpace(schema.MetaNamespace(doc))
+		apiVersion := doc.GetAPIVersion()
+		kind := doc.GetKind()
+		name := strings.TrimSpace(doc.GetName())
+		ns := strings.TrimSpace(doc.GetNamespace())
 		if kind == "" || name == "" {
 			return fmt.Errorf("manifest document must define kind and metadata.name (got kind=%q name=%q)", kind, name)
 		}
 
 		gvr, namespaced, _ := h.gvrResolver.Resolve(ctx, apiVersion, kind)
-		payload, err := json.Marshal(doc)
+		payload, err := doc.MarshalJSON()
 		if err != nil {
 			return fmt.Errorf("marshal %s %s: %w", kind, name, err)
 		}
@@ -422,7 +427,7 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []map[string]any, fi
 			_, patchErr = h.dynamic.Resource(gvr).Patch(ctx, name, types.ApplyPatchType, payload, patchOpts)
 		}
 		if patchErr != nil {
-			safeObj := RedactObjForLogging(doc, "", kind == "Secret")
+			safeObj := RedactObjForLogging(doc.Object, "", kind == "Secret")
 			hdr := DescribeK8sObjHeader(safeObj)
 			yamlStr := formatRedactedObjAsYAML(safeObj)
 			return annotateGKEAuthError(fmt.Errorf(
@@ -474,18 +479,16 @@ func RenderKustomize(ctx context.Context, dir string) (string, error) {
 	return stdout.String(), nil
 }
 
-func flattenListDocs(docs []map[string]any) []map[string]any {
-	out := make([]map[string]any, 0, len(docs))
+func flattenListDocs(docs []*unstructured.Unstructured) []*unstructured.Unstructured {
+	out := make([]*unstructured.Unstructured, 0, len(docs))
 	for _, d := range docs {
-		if d == nil {
+		if d == nil || d.Object == nil {
 			continue
 		}
-		if schema.AsString(d["kind"]) == "List" {
-			if items := schema.AsSlice(d["items"]); items != nil {
-				for _, it := range items {
-					if m, ok := it.(map[string]any); ok {
-						out = append(out, m)
-					}
+		if d.GetKind() == "List" {
+			if items := schema.SliceOfMaps(d.Object["items"]); items != nil {
+				for _, m := range items {
+					out = append(out, &unstructured.Unstructured{Object: m})
 				}
 				continue
 			}

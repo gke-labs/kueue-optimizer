@@ -80,17 +80,17 @@ func PreloadScenarioInputs(scenarioDir, infraPath, workflowsPath, executionTimeP
 	if err != nil {
 		return nil, err
 	}
-	infraEvents, err := schema.LoadJSONLEvents(infFile, false)
+	infraEvents, err := schema.LoadInfraEvents(infFile, false)
 	if err != nil {
 		return nil, err
 	}
-	workflowEvents, err := schema.LoadJSONLEvents(wfFile, false)
+	workflowEvents, err := schema.LoadWorkflowEvents(wfFile, false)
 	if err != nil {
 		return nil, err
 	}
 	infraEventEpochs := make([]float64, len(infraEvents))
 	for i, ev := range infraEvents {
-		ep, err := requireEventEpoch(ev, infFile, i)
+		ep, err := requireEventEpoch(ev.Timestamp, infFile, i)
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +98,7 @@ func PreloadScenarioInputs(scenarioDir, infraPath, workflowsPath, executionTimeP
 	}
 	workflowEventEpochs := make([]float64, len(workflowEvents))
 	for i, ev := range workflowEvents {
-		ep, err := requireEventEpoch(ev, wfFile, i)
+		ep, err := requireEventEpoch(ev.Timestamp, wfFile, i)
 		if err != nil {
 			return nil, err
 		}
@@ -242,7 +242,10 @@ func expandPostT0FastLWSDeletions(schedWFs []ScheduledWorkflow, schedDels []Sche
 					cp.Seq = nextDelSeq
 					nextDelSeq++
 				}
-				repApplied := asString(asMap(repSW.Manifest["metadata"])["name"])
+				var repApplied string
+				if repSW.Manifest != nil {
+					repApplied = repSW.Manifest.GetName()
+				}
 				if repApplied == "" {
 					repApplied = repSW.Name
 				}
@@ -262,7 +265,7 @@ func cloneScheduledWorkflows(in []ScheduledWorkflow) []ScheduledWorkflow {
 	out := make([]ScheduledWorkflow, len(in))
 	for i, w := range in {
 		if w.Manifest != nil {
-			w.Manifest = schema.DeepCopyMap(w.Manifest)
+			w.Manifest = copyUnstructured(w.Manifest)
 		}
 		out[i] = w
 	}

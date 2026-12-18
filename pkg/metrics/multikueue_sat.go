@@ -101,15 +101,14 @@ func workerSnapshotStaleness(
 		return false, nil
 	}
 	payload := bundle.Workers[wName]
-	var rawSnap map[string]any
+	var snap *k8sclient.ClusterSnapshot
 	if payload != nil {
-		rawSnap = payload.Snapshot
+		snap = payload.Snapshot
 	}
 	var capturedAt *float64
-	if rawSnap != nil {
-		if f, ok := parseFloatAny(rawSnap["capturedAtEpoch"]); ok {
-			capturedAt = &f
-		}
+	if snap != nil && snap.CapturedAtEpoch > 0 && isFiniteFloat(snap.CapturedAtEpoch) {
+		f := snap.CapturedAtEpoch
+		capturedAt = &f
 	}
 
 	capturedPreOrInOutage := false
@@ -125,16 +124,9 @@ func workerSnapshotStaleness(
 		}
 	}
 
-	snapFlag := false
-	if rawSnap != nil {
-		if b, ok := schema.AsBool(rawSnap["snapshotIsStale"]); ok && b {
-			snapFlag = true
-		}
-	}
 	payloadStale := payload != nil && payload.SnapshotIsStale
 	isStale := bundle.OfflineWorkers[wName] ||
 		payloadStale ||
-		snapFlag ||
 		capturedPreOrInOutage ||
 		(capturedAt != nil && isFiniteFloat(bundle.EndEpoch) && *capturedAt < bundle.EndEpoch-2.0)
 
@@ -186,7 +178,7 @@ func workerSnapshotMissingCapacityTyped(
 	bundle *MultiKueueMetricsBundle,
 	wName string,
 	payload *ChamberMetricsPayload,
-	typedSnap *k8sclient.TypedClusterSnapshot,
+	typedSnap *k8sclient.ClusterSnapshot,
 ) (bool, string) {
 	if payload == nil || payload.Snapshot == nil || typedSnap == nil {
 		ns := ""
@@ -212,23 +204,23 @@ func workerSnapshotMissingCapacityTyped(
 func reconcileMultiKueueTypedSnapshots(
 	bundle *MultiKueueMetricsBundle,
 ) (
-	map[string]*k8sclient.TypedClusterSnapshot,
+	map[string]*k8sclient.ClusterSnapshot,
 	map[string]WorkerSaturationProvenance,
 	[]kueuev1beta2.Workload,
 	map[string]bool,
 	[]string,
 ) {
 	if bundle == nil {
-		return map[string]*k8sclient.TypedClusterSnapshot{},
+		return map[string]*k8sclient.ClusterSnapshot{},
 			map[string]WorkerSaturationProvenance{},
 			nil,
 			map[string]bool{},
 			[]string{}
 	}
 
-	var mgrTypedSnap *k8sclient.TypedClusterSnapshot
-	if bundle.Manager != nil && bundle.Manager.Snapshot != nil {
-		mgrTypedSnap = k8sclient.DecodeTypedClusterSnapshot(bundle.Manager.Snapshot)
+	var mgrTypedSnap *k8sclient.ClusterSnapshot
+	if bundle.Manager != nil {
+		mgrTypedSnap = bundle.Manager.Snapshot
 	}
 
 	mgrByWorker := make(map[string][]*kueuev1beta2.Workload, len(bundle.Workers))
@@ -276,10 +268,10 @@ func reconcileMultiKueueTypedSnapshots(
 	outageIntervalsByWorker := collectWorkerOutageIntervals(bundle)
 	workerNames := schema.SortedKeys(bundle.Workers)
 
-	rawWorkerTyped := make(map[string]*k8sclient.TypedClusterSnapshot, len(workerNames))
+	rawWorkerTyped := make(map[string]*k8sclient.ClusterSnapshot, len(workerNames))
 	for _, wName := range workerNames {
 		if payload := bundle.Workers[wName]; payload != nil && payload.Snapshot != nil {
-			rawWorkerTyped[wName] = k8sclient.DecodeTypedClusterSnapshot(payload.Snapshot)
+			rawWorkerTyped[wName] = payload.Snapshot
 		}
 	}
 
@@ -316,7 +308,7 @@ func reconcileMultiKueueTypedSnapshots(
 		}
 	}
 
-	workerSnaps := make(map[string]*k8sclient.TypedClusterSnapshot, len(workerNames))
+	workerSnaps := make(map[string]*k8sclient.ClusterSnapshot, len(workerNames))
 	provenance := make(map[string]WorkerSaturationProvenance, len(workerNames))
 	missingCapByWorker := make(map[string]bool, len(workerNames))
 
@@ -332,14 +324,16 @@ func reconcileMultiKueueTypedSnapshots(
 		var nodes []corev1.Node
 		var rawLiveWls []kueuev1beta2.Workload
 		var rawPods []corev1.Pod
-		var nodeTimeline []map[string]any
+		var nodeTimeline []k8sclient.NodeCapacityPoint
 		var priorityClasses map[string]int32
+		var legacyPriorityClassNames map[[2]string]string
 		if wTyped != nil {
 			nodes = wTyped.Nodes
 			rawLiveWls = wTyped.Workloads
 			rawPods = wTyped.Pods
 			nodeTimeline = wTyped.NodeCapacityTimeline
 			priorityClasses = wTyped.PriorityClasses
+			legacyPriorityClassNames = wTyped.LegacyPriorityClassNames
 		}
 
 		isWorkerStale, capturedAt := workerSnapshotStaleness(bundle, wName, outageIntervalsByWorker)
@@ -421,13 +415,14 @@ func reconcileMultiKueueTypedSnapshots(
 		} else if !isWorkerStale {
 			capAt = bundle.EndEpoch
 		}
-		workerSnaps[wName] = &k8sclient.TypedClusterSnapshot{
-			CapturedAtEpoch:      capAt,
-			Nodes:                nodes,
-			Pods:                 pods,
-			Workloads:            reconciledWls,
-			PriorityClasses:      priorityClasses,
-			NodeCapacityTimeline: nodeTimeline,
+		workerSnaps[wName] = &k8sclient.ClusterSnapshot{
+			CapturedAtEpoch:          capAt,
+			Nodes:                    nodes,
+			Pods:                     pods,
+			Workloads:                reconciledWls,
+			PriorityClasses:          priorityClasses,
+			NodeCapacityTimeline:     nodeTimeline,
+			LegacyPriorityClassNames: legacyPriorityClassNames,
 		}
 	}
 
@@ -455,7 +450,7 @@ func AggregateFleetSaturation(bundle *MultiKueueMetricsBundle) FleetSaturationRe
 
 	for _, wName := range workerNames {
 		wSnap := workerSnaps[wName]
-		comp := computeTypedSaturationComponents(wSnap, bundle.StartEpoch, bundle.EndEpoch)
+		comp := ComputeSaturationComponents(wSnap, bundle.StartEpoch, bundle.EndEpoch)
 		var wRows [][]string
 		var wSub string
 		if comp != nil {

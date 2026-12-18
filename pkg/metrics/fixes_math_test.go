@@ -29,6 +29,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
@@ -178,26 +179,26 @@ func TestHistogramUpperBoundAndExactWorkloadWaitTimes(t *testing.T) {
 	}
 
 	// 3. Exact Workload wait times from typed ClusterSnapshot workloads sorted by WorkloadPriorityClass.Value.
-	makePrioWL := func(name, pc string, createdEp, admitEp float64) map[string]any {
-		wl := makeWorkload(name, "ai-lab",
-			[]any{makePodSet("main", 1, "1", nil, nil)},
-			[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(admitEp)}},
-			map[string]any{"creationTimestamp": iso(createdEp)},
-			nil,
+	makePrioWL := func(name, pc string, createdEp, admitEp float64) kueuev1beta2.Workload {
+		return makeWorkload(name, "ai-lab",
+			[]kueuev1beta2.PodSet{makePodSet("main", 1, "1", nil, nil)},
+			[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, admitEp, "", "")},
+			func(w *kueuev1beta2.Workload) {
+				w.CreationTimestamp = epochTime(createdEp)
+				w.Spec.PriorityClassRef = &kueuev1beta2.PriorityClassRef{
+					Group: "kueue.x-k8s.io",
+					Kind:  "WorkloadPriorityClass",
+					Name:  pc,
+				}
+			},
 		)
-		wl["spec"].(map[string]any)["priorityClassRef"] = map[string]any{
-			"group": "kueue.x-k8s.io",
-			"kind":  "WorkloadPriorityClass",
-			"name":  pc,
-		}
-		return wl
 	}
-	snap := map[string]any{
-		"priorityClasses": map[string]any{
+	snap := &k8sclient.ClusterSnapshot{
+		PriorityClasses: map[string]int32{
 			"zebra-top":    1000,
 			"critical-low": 10,
 		},
-		"workloads": []any{
+		Workloads: []kueuev1beta2.Workload{
 			makePrioWL("wl-z1", "zebra-top", 100, 102),    // wait = 2s
 			makePrioWL("wl-z2", "zebra-top", 100, 106),    // wait = 6s
 			makePrioWL("wl-c1", "critical-low", 100, 110), // wait = 10s
@@ -206,7 +207,7 @@ func TestHistogramUpperBoundAndExactWorkloadWaitTimes(t *testing.T) {
 			makePrioWL("wl-post", "zebra-top", 210, 220),  // post-window -> excluded
 		},
 	}
-	exact := ComputeExactWorkloadWaitTimesFromSnapshot(snap, 100, 200)
+	exact := ComputeExactWorkloadWaitTimes(snap, 100, 200)
 	if exact == nil || len(exact.ByPriority) != 2 || exact.Overall == nil {
 		t.Fatalf("unexpected exact wait summary: %+v", exact)
 	}
@@ -227,6 +228,28 @@ func TestHistogramUpperBoundAndExactWorkloadWaitTimes(t *testing.T) {
 	rows := FormatExactWaitTimeRows(exact)
 	if len(rows) != 3 || rows[2][0] != "ALL (Across All Priorities)" || rows[2][5] != "30.00s" || rows[2][6] != "4" {
 		t.Errorf("FormatExactWaitTimeRows mismatch: %+v", rows)
+	}
+
+	// 4. Legacy v1beta1 spec.priorityClassName round-trips via k8sclient.UnmarshalClusterSnapshot into LegacyPriorityClassNames.
+	legacySnap, err := k8sclient.UnmarshalClusterSnapshot([]byte(`{
+		"nodes": [],
+		"workloads": [
+			{
+				"metadata": {"name": "wl-legacy", "creationTimestamp": "1970-01-01T00:01:40Z"},
+				"spec": {"priorityClassName": "legacy-top", "priority": 250},
+				"status": {"conditions": [{"type": "Admitted", "status": "True", "lastTransitionTime": "1970-01-01T00:01:44Z"}]}
+			}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot legacy workload: %v", err)
+	}
+	if vals := ExtractPriorityClassValues(legacySnap); vals["legacy-top"] != 250 {
+		t.Errorf("ExtractPriorityClassValues legacy priority = %+v, want legacy-top=250", vals)
+	}
+	legacyExact := ComputeExactWorkloadWaitTimes(legacySnap, 100, 200)
+	if legacyExact == nil || len(legacyExact.ByPriority) != 1 || legacyExact.ByPriority[0].PriorityClass != "legacy-top" || legacyExact.ByPriority[0].AvgSec != 4.0 {
+		t.Errorf("ComputeExactWorkloadWaitTimes legacy priority mismatch: %+v", legacyExact)
 	}
 }
 
@@ -756,69 +779,79 @@ func TestTypedSnapshotLimitDefaultingAndStarvationAndSingleChamberJSONOut(t *tes
 	// - WorkloadPriorityClasses overriding name heuristic (zebra-p1=500 > critical-p2=10)
 	// - 1 admitted workload (wait=5s), 2 unadmitted workloads (waits 90s and 40s), 1 deactivated workload (ignored)
 	wlAdmitted := makeWorkload("wl-adm", "ai-lab",
-		[]any{
-			map[string]any{
-				"name":  "main",
-				"count": 1,
-				"template": map[string]any{
-					"metadata": map[string]any{"annotations": map[string]any{AnnPodExecTime: "50"}},
-					"spec": map[string]any{
-						"containers": []any{
-							map[string]any{
-								"name": "c",
+		[]kueuev1beta2.PodSet{
+			{
+				Name:  "main",
+				Count: 1,
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{AnnPodExecTime: "50"}},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Name: "c",
 								// Limits-only: ExtractTypedPodResources defaults requests from limits!
-								"resources": map[string]any{"limits": map[string]any{"cpu": "2", "memory": "4Gi"}},
+								Resources: corev1.ResourceRequirements{
+									Limits: corev1.ResourceList{
+										corev1.ResourceCPU:    resource.MustParse("2"),
+										corev1.ResourceMemory: resource.MustParse("4Gi"),
+									},
+								},
 							},
 						},
 					},
 				},
 			},
 		},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(105)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(155)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 105, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 155, "Succeeded", ""),
 		},
-		map[string]any{"creationTimestamp": iso(100)},
-		nil,
+		func(w *kueuev1beta2.Workload) {
+			w.CreationTimestamp = epochTime(100)
+			w.Spec.PriorityClassRef = &kueuev1beta2.PriorityClassRef{Name: "zebra-p1"}
+		},
 	)
-	wlAdmitted["spec"].(map[string]any)["priorityClassRef"] = map[string]any{"name": "zebra-p1"}
 
 	wlStarvedLong := makeWorkload("wl-starve-long", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
 		nil,
-		map[string]any{"creationTimestamp": iso(110)},
-		nil,
+		func(w *kueuev1beta2.Workload) { w.CreationTimestamp = epochTime(110) },
 	)
 	wlStarvedShort := makeWorkload("wl-starve-short", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "False"}},
-		map[string]any{"creationTimestamp": iso(160)},
-		nil,
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionFalse, 0, "", "")},
+		func(w *kueuev1beta2.Workload) { w.CreationTimestamp = epochTime(160) },
 	)
+	inactiveFlag := false
 	wlDeactivated := makeWorkload("wl-deactivated", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
 		nil,
-		map[string]any{"creationTimestamp": iso(100)},
-		nil,
+		func(w *kueuev1beta2.Workload) {
+			w.CreationTimestamp = epochTime(100)
+			w.Spec.Active = &inactiveFlag
+		},
 	)
-	wlDeactivated["spec"].(map[string]any)["active"] = false
 
-	snap := map[string]any{
-		"nodes": []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-		"priorityClasses": map[string]any{
+	snap := &k8sclient.ClusterSnapshot{
+		Nodes: []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+		PriorityClasses: map[string]int32{
 			"zebra-p1":    500,
 			"critical-p2": 10,
 		},
-		"workloads": []any{wlAdmitted, wlStarvedLong, wlStarvedShort, wlDeactivated},
-		"pods":      []any{},
+		Workloads: []kueuev1beta2.Workload{wlAdmitted, wlStarvedLong, wlStarvedShort, wlDeactivated},
+		Pods:      []corev1.Pod{},
 	}
 
-	// Verify typed decoding + limit->request defaulting.
-	typedSnap := k8sclient.DecodeTypedClusterSnapshot(snap)
-	if typedSnap == nil || len(typedSnap.Nodes) != 1 || len(typedSnap.Workloads) != 4 || typedSnap.PriorityClasses["zebra-p1"] != 500 {
-		t.Fatalf("DecodeTypedClusterSnapshot unexpected result: %+v", typedSnap)
+	// Verify JSON round-trip via k8sclient.UnmarshalClusterSnapshot + limit->request defaulting.
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal ClusterSnapshot: %v", err)
 	}
-	comp := computeTypedSaturationComponents(typedSnap, 100, 200)
+	typedSnap, err := k8sclient.UnmarshalClusterSnapshot(snapBytes)
+	if err != nil || typedSnap == nil || len(typedSnap.Nodes) != 1 || len(typedSnap.Workloads) != 4 || typedSnap.PriorityClasses["zebra-p1"] != 500 {
+		t.Fatalf("UnmarshalClusterSnapshot unexpected result: %+v err=%v", typedSnap, err)
+	}
+	comp := ComputeSaturationComponents(typedSnap, 100, 200)
 	// 2 cores * 50s = 100 core-s out of 4*100=400 -> 25% CPU; 4Gi * 50s = 200 GiB-s.
 	if comp == nil || math.Abs(comp.Acc.EffResSecCompleted["cpu"]-100.0) > 1e-6 || math.Abs(comp.Acc.EffResSecCompleted["memory"]-200.0) > 1e-6 {
 		t.Fatalf("typed limit->request defaulting saturation mismatch: %+v", comp)
@@ -985,7 +1018,7 @@ func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing
 	// Preempted/re-admitted workloads must be excluded from Section 5.2b first-admission wait times
 	// so prior execution time does not contaminate admission wait time.
 	pastExec := int32(10)
-	waitSnap := &k8sclient.TypedClusterSnapshot{
+	waitSnap := &k8sclient.ClusterSnapshot{
 		Workloads: []kueuev1beta2.Workload{
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "wl-clean", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(100, 0).UTC())},
@@ -1007,7 +1040,7 @@ func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing
 			},
 		},
 	}
-	wSum := ComputeExactWorkloadWaitTimes(waitSnap, 100, 200, nil)
+	wSum := ComputeExactWorkloadWaitTimes(waitSnap, 100, 200)
 	if wSum == nil || wSum.Overall == nil || wSum.Overall.Count != 1 || wSum.Overall.MaxSec != 2.0 || wSum.ExcludedPreemptedCount != 1 {
 		t.Fatalf("preempted/re-admitted workload contaminated Section 5.2b wait times: %+v", wSum)
 	}
@@ -1035,31 +1068,14 @@ func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing
 func TestPass3MetricsFixes(t *testing.T) {
 	// 1. GarbageCollected serving workload (Admitted=True, Finished=True, reason=GarbageCollected, 0 pods)
 	// must NOT receive completed saturation credit.
-	gcWL := map[string]any{
-		"metadata": map[string]any{"name": "wl-gc", "namespace": "ns"},
-		"spec": map[string]any{
-			"podSets": []any{
-				map[string]any{
-					"name":  "main",
-					"count": 1,
-					"template": map[string]any{
-						"spec": map[string]any{
-							"containers": []any{
-								map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "4"}}},
-							},
-						},
-					},
-				},
-			},
+	gcWL := makeWorkload("wl-gc", "ns",
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", nil, nil)},
+		[]metav1.Condition{
+			{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))},
+			{Type: "Finished", Status: metav1.ConditionTrue, Reason: "GarbageCollected", Message: "Serving Deployment replica workload disappeared prior to completion", LastTransitionTime: metav1.NewTime(time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC))},
 		},
-		"status": map[string]any{
-			"conditions": []any{
-				map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"},
-				map[string]any{"type": "Finished", "status": "True", "reason": "GarbageCollected", "message": "Serving Deployment replica workload disappeared prior to completion", "lastTransitionTime": "2026-01-01T00:01:00Z"},
-			},
-		},
-	}
-	res := ClassifyWorkloadForSaturation(gcWL, nil, float64(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix()), float64(time.Date(2026, 1, 1, 0, 2, 0, 0, time.UTC).Unix()))
+	)
+	res := ClassifyWorkloadForSaturation(&gcWL, nil, float64(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC).Unix()), float64(time.Date(2026, 1, 1, 0, 2, 0, 0, time.UTC).Unix()))
 	if res.Outcome == "completed" || res.EffResSec["cpu"] > 0 {
 		t.Fatalf("GarbageCollected serving workload must not be classified as completed with credit: %+v", res)
 	}
@@ -1108,7 +1124,7 @@ func TestPass3MetricsFixes(t *testing.T) {
 	// 4. Section 5.2b exclusions: deactivated workloads must not inflate ExcludedNotAdmittedCount,
 	// and currently-evicted/pending-readmission workloads must count under ExcludedPreemptedCount.
 	inactive := false
-	exclSnap := &k8sclient.TypedClusterSnapshot{
+	exclSnap := &k8sclient.ClusterSnapshot{
 		Workloads: []kueuev1beta2.Workload{
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "wl-deactivated", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
@@ -1128,7 +1144,7 @@ func TestPass3MetricsFixes(t *testing.T) {
 			},
 		},
 	}
-	exclSum := ComputeExactWorkloadWaitTimes(exclSnap, 100, 200, nil)
+	exclSum := ComputeExactWorkloadWaitTimes(exclSnap, 100, 200)
 	if exclSum == nil || exclSum.ExcludedPreemptedCount != 1 || exclSum.ExcludedNotAdmittedCount != 1 {
 		t.Fatalf("Section 5.2b exclusion counts mismatch: %+v (want preempted=1, notAdmitted=1)", exclSum)
 	}
@@ -1199,7 +1215,7 @@ func TestPass4MetricsFixes(t *testing.T) {
 	//   (b) Preempted workload that subsequently Finished=True (e.g., timed out before re-admission)
 	//       with Admitted=False MUST count in ExcludedPreemptedCount.
 	inactive := false
-	wSnap := &k8sclient.TypedClusterSnapshot{
+	wSnap := &k8sclient.ClusterSnapshot{
 		Workloads: []kueuev1beta2.Workload{
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "wl-deactivated-latched-admitted", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(105, 0).UTC())},
@@ -1223,7 +1239,7 @@ func TestPass4MetricsFixes(t *testing.T) {
 			},
 		},
 	}
-	wSum := ComputeExactWorkloadWaitTimes(wSnap, 100, 200, nil)
+	wSum := ComputeExactWorkloadWaitTimes(wSnap, 100, 200)
 	if wSum == nil || wSum.ExcludedPreemptedCount != 1 || wSum.ExcludedNotAdmittedCount != 0 {
 		t.Fatalf("Section 5.2b latched-admitted deactivated / preempted-then-finished mismatch: %+v (want preempted=1, notAdmitted=0)", wSum)
 	}
@@ -1304,8 +1320,8 @@ func TestPass5MetricsFixes(t *testing.T) {
 	unadmittedAtBoundary := kueuev1beta2.Workload{
 		ObjectMeta: metav1.ObjectMeta{Name: "wl-at-end-boundary", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(200, 0).UTC())},
 	}
-	snap := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, preemptReAdmitAfterEnd, unadmittedAtBoundary}}
-	ws := ComputeExactWorkloadWaitTimes(snap, 100, 200, nil)
+	snap := &k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, preemptReAdmitAfterEnd, unadmittedAtBoundary}}
+	ws := ComputeExactWorkloadWaitTimes(snap, 100, 200)
 	if ws == nil || ws.ExcludedPreemptedCount != 1 || ws.ExcludedNotAdmittedCount != 1 {
 		t.Errorf("wait stats cross-section mismatch: %+v (want preempted=1, notAdmitted=1)", ws)
 	}
@@ -1316,7 +1332,7 @@ func TestPass5MetricsFixes(t *testing.T) {
 	if starv == nil || starv.UnadmittedCount != 1 || starv.MaxUnadmittedWaitSec != 0.0 {
 		t.Errorf("starvation boundary mismatch at endEpoch=200: %+v (want UnadmittedCount=1 MaxUnadmittedWaitSec=0)", starv)
 	}
-	starvBoundaryOnly := ComputeStarvationSummary(&k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, unadmittedAtBoundary}}, 100, 200)
+	starvBoundaryOnly := ComputeStarvationSummary(&k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{deactWL, unadmittedAtBoundary}}, 100, 200)
 	if starvBoundaryOnly == nil || starvBoundaryOnly.UnadmittedCount != 1 {
 		t.Errorf("starvation boundary mismatch at tCreated==endEpoch: %+v (want UnadmittedCount=1)", starvBoundaryOnly)
 	}
@@ -1362,8 +1378,8 @@ func TestPass6MetricsFixes(t *testing.T) {
 		t.Errorf("workload admitted after endEpoch classified as %q, want pending (not admitted_pending_pods)", cls.Outcome)
 	}
 
-	snap := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{postWindowWL, admittedAfterEnd}}
-	ws := ComputeExactWorkloadWaitTimes(snap, 100, 200, nil)
+	snap := &k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{postWindowWL, admittedAfterEnd}}
+	ws := ComputeExactWorkloadWaitTimes(snap, 100, 200)
 	if ws == nil || ws.ExcludedNotAdmittedCount != 1 || ws.ExcludedPreemptedCount != 0 {
 		t.Errorf("WaitStats for workload admitted after endEpoch = %+v, want ExcludedNotAdmittedCount=1", ws)
 	}
@@ -1408,25 +1424,25 @@ func TestPass6MetricsFixes(t *testing.T) {
 
 func TestPass7MetricsFixes(t *testing.T) {
 	// 1. (#12) Cross-section parity at endEpoch and for workloads admitted-and-finished after endEpoch.
-	mkWL := func(name string, created, admit, finish float64, conds ...any) map[string]any {
-		allConds := []any{}
+	mkWL := func(name string, created, admit, finish float64, conds ...metav1.Condition) *kueuev1beta2.Workload {
+		var allConds []metav1.Condition
 		if admit >= 0 {
-			allConds = append(allConds, map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(admit)})
+			allConds = append(allConds, makeCond("Admitted", metav1.ConditionTrue, admit, "", ""))
 		}
 		if finish >= 0 {
-			allConds = append(allConds, map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(finish)})
+			allConds = append(allConds, makeCond("Finished", metav1.ConditionTrue, finish, "Succeeded", ""))
 		}
 		allConds = append(allConds, conds...)
-		return makeWorkload(name, "ns",
-			[]any{makePodSet("main", 1, "4", nil, nil)},
+		wl := makeWorkload(name, "ns",
+			[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", nil, nil)},
 			allConds,
-			map[string]any{"creationTimestamp": iso(created)},
-			nil,
+			func(w *kueuev1beta2.Workload) { w.CreationTimestamp = epochTime(created) },
 		)
+		return &wl
 	}
-	succPodAfter := []map[string]any{{
-		"metadata": map[string]any{"name": "p-succ", "namespace": "ns"},
-		"status":   map[string]any{"phase": "Succeeded", "startTime": iso(205)},
+	succPodAfter := []*corev1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-succ", Namespace: "ns"},
+		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded, StartTime: epochTimePtr(205)},
 	}}
 	if cls := ClassifyWorkloadForSaturation(mkWL("wl-af-tol", 120, 201, 202), nil, 100, 200); cls.Outcome != "pending" {
 		t.Errorf("admitted+finished after endEpoch (within evalEndWithTol): got %q, want pending", cls.Outcome)
@@ -1435,7 +1451,7 @@ func TestPass7MetricsFixes(t *testing.T) {
 		t.Errorf("admitted+finished after endEpoch (past evalEndWithTol): got %q, want pending", cls.Outcome)
 	}
 	if cls := ClassifyWorkloadForSaturation(
-		mkWL("wl-af-preempt", 120, 201, 205, map[string]any{"type": "Evicted", "status": "False", "reason": "Preempted", "lastTransitionTime": iso(201)}),
+		mkWL("wl-af-preempt", 120, 201, 205, makeCond("Evicted", metav1.ConditionFalse, 201, "Preempted", "")),
 		nil, 100, 200,
 	); cls.Outcome != "excluded_interrupted" {
 		t.Errorf("preempted then re-admitted+finished after endEpoch: got %q, want excluded_interrupted", cls.Outcome)
@@ -1446,9 +1462,9 @@ func TestPass7MetricsFixes(t *testing.T) {
 	if dEff, dFull := RunningEffectiveDuration(200, 100, 200, nil); dEff != 0 || dFull != 0 || math.IsNaN(dEff) || math.IsNaN(dFull) {
 		t.Errorf("RunningEffectiveDuration at endEpoch: got (%v, %v), want (0, 0)", dEff, dFull)
 	}
-	runPodAtEnd := []map[string]any{{
-		"metadata": map[string]any{"name": "p-run", "namespace": "ns"},
-		"status":   map[string]any{"phase": "Running", "startTime": iso(200)},
+	runPodAtEnd := []*corev1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-run", Namespace: "ns"},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, StartTime: epochTimePtr(200)},
 	}}
 	wlAtEnd := mkWL("wl-at-end", 120, 200, -1)
 	if cls := ClassifyWorkloadForSaturation(wlAtEnd, nil, 100, 200); cls.Outcome != "active_at_end" || cls.EffResSec["cpu"] != 0 || math.IsNaN(cls.EffResSec["cpu"]) {
@@ -1463,11 +1479,11 @@ func TestPass7MetricsFixes(t *testing.T) {
 	if cls := ClassifyWorkloadForSaturation(mkWL("wl-at-end-fin-tol", 120, 200, 201), nil, 100, 200); cls.Outcome != "completed" || cls.EffResSec["cpu"] != 0 || math.IsNaN(cls.EffResSec["cpu"]) {
 		t.Errorf("admitted at endEpoch, finished within evalEndWithTol: got %+v, want completed with cpu=0", cls)
 	}
-	snap12 := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{
-		*decodeTypedWorkload(wlAtEnd),
-		*decodeTypedWorkload(mkWL("wl-af-late-2", 120, 205, 210)),
+	snap12 := &k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{
+		*wlAtEnd,
+		*mkWL("wl-af-late-2", 120, 205, 210),
 	}}
-	ws12 := ComputeExactWorkloadWaitTimes(snap12, 100, 200, nil)
+	ws12 := ComputeExactWorkloadWaitTimes(snap12, 100, 200)
 	if ws12 == nil || ws12.Overall == nil || ws12.Overall.Count != 1 || ws12.Overall.MaxSec != 80 || ws12.ExcludedNotAdmittedCount != 1 {
 		t.Errorf("WaitStats parity at/after endEpoch: got %+v", ws12)
 	}
@@ -1478,7 +1494,7 @@ func TestPass7MetricsFixes(t *testing.T) {
 
 	// 2. (#13) ComputeStarvationSummary excludes post-end re-admitted preempted workloads and post-end evictions.
 	pastExec := int32(60)
-	starvSnap := &k8sclient.TypedClusterSnapshot{Workloads: []kueuev1beta2.Workload{
+	starvSnap := &k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "wl-preempt-readmit", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(110, 0).UTC())},
 			Status: kueuev1beta2.WorkloadStatus{
@@ -1645,20 +1661,27 @@ func TestPass7MetricsFixes(t *testing.T) {
 
 	// 7. (Slop #8) Multi-slice PSA supplement must not overcount "pods" when psaPodCount > totalPodsCur.
 	wlMultiPSA := makeWorkload("wl-multi-psa-pods", "ns",
-		[]any{
+		[]kueuev1beta2.PodSet{
 			makePodSet("ps-a", 1, "2", nil, nil),
 			makePodSet("ps-b", 1, "2", nil, nil),
 		},
-		nil, nil,
-		map[string]any{
-			"admission": map[string]any{
-				"podSetAssignments": []any{
-					map[string]any{"name": "combined", "count": 4, "resourceUsage": map[string]any{"cpu": "8", "pods": "4"}},
+		nil,
+		func(w *kueuev1beta2.Workload) {
+			w.Status.Admission = &kueuev1beta2.Admission{
+				PodSetAssignments: []kueuev1beta2.PodSetAssignment{
+					{
+						Name:  "combined",
+						Count: int32Ptr(4),
+						ResourceUsage: corev1.ResourceList{
+							corev1.ResourceCPU:  resource.MustParse("8"),
+							corev1.ResourcePods: resource.MustParse("4"),
+						},
+					},
 				},
-			},
+			}
 		},
 	)
-	sl := ExtractWorkloadPodSetSlices(wlMultiPSA, nil)
+	sl := ExtractWorkloadPodSetSlices(&wlMultiPSA, nil)
 	if len(sl) != 2 || sl[0].PodCount != 3 || sl[1].PodCount != 1 || sl[0].Resources["pods"] != 3 || sl[1].Resources["pods"] != 1 {
 		t.Errorf("multi-slice PSA pods overcount: got %+v, want pods 3 and 1 (total 4)", sl)
 	}

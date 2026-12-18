@@ -25,6 +25,9 @@ import (
 	"sort"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -55,34 +58,58 @@ func IsMultiKueueScenarioDir(scenarioDir string) bool {
 	return false
 }
 
-// EnsureMultiKueueClusterKubeconfig ensures a MultiKueueCluster doc specifies spec.clusterSource.kubeConfig pointing to secretName.
+// EnsureMultiKueueClusterKubeconfig ensures a MultiKueueCluster specifies spec.clusterSource.kubeConfig pointing to secretName.
 // Always strips spec.clusterSource.clusterProfileRef to satisfy Kueue's ExactlyOneOf CEL rule.
-func EnsureMultiKueueClusterKubeconfig(doc map[string]any, secretName string, forceSecretName bool) map[string]any {
-	if doc == nil || asString(doc["kind"]) != "MultiKueueCluster" || secretName == "" {
+func EnsureMultiKueueClusterKubeconfig(doc *kueuev1beta2.MultiKueueCluster, secretName string, forceSecretName bool) *kueuev1beta2.MultiKueueCluster {
+	if doc == nil || secretName == "" {
 		return doc
 	}
-	spec := ensureMap(doc, "spec")
-	cs := ensureMap(spec, "clusterSource")
-	delete(cs, "clusterProfileRef")
-	kc := asMap(cs["kubeConfig"])
-	if forceSecretName || kc == nil || asString(kc["locationType"]) != "Secret" || strings.TrimSpace(asString(kc["location"])) == "" {
-		cs["kubeConfig"] = map[string]any{
-			"locationType": "Secret",
-			"location":     secretName,
+	if doc.Kind != "" && doc.Kind != "MultiKueueCluster" {
+		return doc
+	}
+	doc.Spec.ClusterSource.ClusterProfileRef = nil
+	kc := doc.Spec.ClusterSource.KubeConfig
+	if forceSecretName || kc == nil || kc.LocationType != kueuev1beta2.SecretLocationType || strings.TrimSpace(kc.Location) == "" {
+		doc.Spec.ClusterSource.KubeConfig = &kueuev1beta2.KubeConfig{
+			LocationType: kueuev1beta2.SecretLocationType,
+			Location:     secretName,
 		}
 	}
 	return doc
 }
 
+func ensureUnstructuredMKCKubeconfig(u *unstructured.Unstructured, secretName string, forceSecretName bool) {
+	if u == nil || u.Object == nil || u.GetKind() != "MultiKueueCluster" || secretName == "" {
+		return
+	}
+	if _, ok, _ := unstructured.NestedMap(u.Object, "spec"); !ok {
+		delete(u.Object, "spec")
+	}
+	if _, ok, _ := unstructured.NestedMap(u.Object, "spec", "clusterSource"); !ok {
+		unstructured.RemoveNestedField(u.Object, "spec", "clusterSource")
+	}
+	unstructured.RemoveNestedField(u.Object, "spec", "clusterSource", "clusterProfileRef")
+	_, hasKC, _ := unstructured.NestedMap(u.Object, "spec", "clusterSource", "kubeConfig")
+	locType, _, _ := unstructured.NestedString(u.Object, "spec", "clusterSource", "kubeConfig", "locationType")
+	loc, _, _ := unstructured.NestedString(u.Object, "spec", "clusterSource", "kubeConfig", "location")
+	if forceSecretName || !hasKC || locType != string(kueuev1beta2.SecretLocationType) || strings.TrimSpace(loc) == "" {
+		mkEnsureNestedSubmap(u.Object, "spec", "clusterSource")
+		_ = unstructured.SetNestedStringMap(u.Object, map[string]string{
+			"locationType": string(kueuev1beta2.SecretLocationType),
+			"location":     secretName,
+		}, "spec", "clusterSource", "kubeConfig")
+	}
+}
+
 // iterMultiKueueClusterInfraEvents streams only MultiKueueCluster events from infra.json without loading the whole file.
-func iterMultiKueueClusterInfraEvents(infraPath string) ([]map[string]any, error) {
+func iterMultiKueueClusterInfraEvents(infraPath string) ([]schema.InfraEvent, error) {
 	f, err := os.Open(infraPath)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 
-	var events []map[string]any
+	var events []schema.InfraEvent
 	reader := bufio.NewReaderSize(f, 256*1024)
 	checkedFirst := false
 	for {
@@ -92,12 +119,12 @@ func iterMultiKueueClusterInfraEvents(infraPath string) ([]map[string]any, error
 			if !checkedFirst {
 				checkedFirst = true
 				if strings.HasPrefix(trimmed, "[") {
-					allEvs, err := schema.LoadJSONLEvents(infraPath, false)
+					allEvs, err := schema.LoadInfraEvents(infraPath, false)
 					if err != nil {
 						return nil, err
 					}
 					for _, ev := range allEvs {
-						if pl := asMap(ev["payload"]); pl != nil && asString(pl["kind"]) == "MultiKueueCluster" {
+						if ev.Payload != nil && ev.Payload.GetKind() == "MultiKueueCluster" {
 							events = append(events, ev)
 						}
 					}
@@ -109,8 +136,11 @@ func iterMultiKueueClusterInfraEvents(infraPath string) ([]map[string]any, error
 				if err := json.Unmarshal([]byte(trimmed), &raw); err != nil {
 					return nil, err
 				}
-				if ev, ok := raw.(map[string]any); ok && ev != nil {
-					events = append(events, ev)
+				if m, ok := raw.(map[string]any); ok && m != nil {
+					ev := schema.DecodeInfraEvent(m)
+					if ev.Payload != nil && ev.Payload.GetKind() == "MultiKueueCluster" {
+						events = append(events, ev)
+					}
 				}
 			}
 		}
@@ -130,7 +160,7 @@ type discoveredWorkerDir struct {
 	SecretName  string
 }
 
-func discoverClusterDirs(scenarioDir string, mgrInfraEvents []map[string]any) (string, []discoveredWorkerDir, error) {
+func discoverClusterDirs(scenarioDir string, mgrInfraEvents []schema.InfraEvent) (string, []discoveredWorkerDir, error) {
 	resolved, err := resolveCleanPath(scenarioDir)
 	if err != nil {
 		return "", nil, err
@@ -181,14 +211,10 @@ func discoverClusterDirs(scenarioDir string, mgrInfraEvents []map[string]any) (s
 	var orderedNames []string
 	seenNames := make(map[string]bool)
 	for _, ev := range events {
-		if asString(ev["eventType"]) == "Deleted" {
+		if ev.EventType == "Deleted" || ev.Payload == nil || ev.Payload.GetKind() != "MultiKueueCluster" {
 			continue
 		}
-		pl := asMap(ev["payload"])
-		if pl == nil || asString(pl["kind"]) != "MultiKueueCluster" {
-			continue
-		}
-		rawName := strings.TrimSpace(asString(asMap(pl["metadata"])["name"]))
+		rawName := strings.TrimSpace(ev.Payload.GetName())
 		if rawName == "" {
 			continue
 		}
@@ -200,10 +226,11 @@ func discoverClusterDirs(scenarioDir string, mgrInfraEvents []map[string]any) (s
 			seenNames[cName] = true
 			orderedNames = append(orderedNames, cName)
 		}
-		kcBlk := asMap(asMap(asMap(pl["spec"])["clusterSource"])["kubeConfig"])
-		locType := strings.TrimSpace(asString(kcBlk["locationType"]))
-		loc := strings.TrimSpace(asString(kcBlk["location"]))
-		if loc != "" && (locType == "" || locType == "Secret") {
+		rawLocType, _, _ := unstructured.NestedString(ev.Payload.Object, "spec", "clusterSource", "kubeConfig", "locationType")
+		rawLoc, _, _ := unstructured.NestedString(ev.Payload.Object, "spec", "clusterSource", "kubeConfig", "location")
+		locType := strings.TrimSpace(rawLocType)
+		loc := strings.TrimSpace(rawLoc)
+		if loc != "" && (locType == "" || locType == string(kueuev1beta2.SecretLocationType)) {
 			validSec, sErr := schema.ValidateDNSSubdomain(loc, fmt.Sprintf("MultiKueueCluster '%s' kubeConfig.location", cName))
 			if sErr != nil {
 				return "", nil, sErr
@@ -257,7 +284,7 @@ type PlanMultiKueueChambersOptions struct {
 	BasePort           int
 	BasePrometheusPort *int
 	BaseRegistryPort   *int
-	MgrInfraEvents     []map[string]any
+	MgrInfraEvents     []schema.InfraEvent
 }
 
 // PlanMultiKueueChambers derives chamber namespaces and localhost ports for management (first) and all workers.
@@ -496,10 +523,18 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 		}
 	}
 	for _, doc := range mgrBundle.PrereqAndQueueDocs {
-		if asString(doc["kind"]) == "MultiKueueCluster" {
-			mkcName := asString(asMap(doc["metadata"])["name"])
-			if sec, ok := secretByWorker[mkcName]; ok {
-				EnsureMultiKueueClusterKubeconfig(doc, sec, true)
+		switch d := doc.(type) {
+		case *kueuev1beta2.MultiKueueCluster:
+			if d != nil {
+				if sec, ok := secretByWorker[d.Name]; ok {
+					EnsureMultiKueueClusterKubeconfig(d, sec, true)
+				}
+			}
+		case *unstructured.Unstructured:
+			if d != nil && d.GetKind() == "MultiKueueCluster" {
+				if sec, ok := secretByWorker[d.GetName()]; ok {
+					ensureUnstructuredMKCKubeconfig(d, sec, true)
+				}
 			}
 		}
 	}
@@ -507,7 +542,7 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 		ie := &mgrBundle.ScheduledInfraEvents[i]
 		if ie.ObjectKind == "MultiKueueCluster" && ie.Manifest != nil {
 			if sec, ok := secretByWorker[ie.Name]; ok {
-				EnsureMultiKueueClusterKubeconfig(ie.Manifest, sec, true)
+				ensureUnstructuredMKCKubeconfig(ie.Manifest, sec, true)
 			}
 		}
 	}
@@ -519,7 +554,7 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 
 	mgrOrigin := schema.DefaultMultiKueueOrigin
 	if mgrBundle.KueueConfiguration != nil && mgrBundle.KueueConfiguration.MultiKueueRaw != nil {
-		if o := strings.TrimSpace(asString(mgrBundle.KueueConfiguration.MultiKueueRaw["origin"])); o != "" {
+		if o := strings.TrimSpace(schema.AsString(mgrBundle.KueueConfiguration.MultiKueueRaw["origin"])); o != "" {
 			mgrOrigin = o
 		}
 	}
@@ -576,11 +611,10 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 	primaryLQ := ""
 	fallbackLQ := ""
 	for _, doc := range docsOfKind(mgrBundle, "LocalQueue") {
-		ns := schema.MetaNamespace(doc)
+		name, ns := mkRuntimeObjNameNamespace(doc)
 		if ns == "" {
 			ns = "default"
 		}
-		name := schema.MetaName(doc)
 		if fallbackLQ == "" {
 			fallbackLQ = name
 		}
@@ -598,7 +632,7 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 
 	primaryRF := ""
 	for _, doc := range docsOfKind(mgrBundle, "ResourceFlavor") {
-		if name := schema.MetaName(doc); name != "" {
+		if name, _ := mkRuntimeObjNameNamespace(doc); name != "" {
 			primaryRF = name
 			break
 		}
@@ -609,7 +643,7 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 
 	var mkACCands []string
 	for name, doc := range mgrBundle.AdmissionChecks {
-		if asString(asMap(doc["spec"])["controllerName"]) == MultiKueueControllerName {
+		if doc != nil && doc.Spec.ControllerName == MultiKueueControllerName {
 			mkACCands = append(mkACCands, name)
 		}
 	}

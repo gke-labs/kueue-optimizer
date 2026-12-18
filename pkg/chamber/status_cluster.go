@@ -17,17 +17,28 @@ package chamber
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+)
+
+const (
+	statusDefaultFastFailTimeout = 3 * time.Second
+	statusDefaultRequestTimeout  = 30 * time.Second
+	statusMaxTimeoutRetries      = 6
 )
 
 // ClusterStatusSnapshot summarizes live JobSets, Kueue Workloads, ClusterQueues, and KWOK Pods.
@@ -49,7 +60,7 @@ type ClusterStatusSnapshot struct {
 	PresentWorkloadKeys    map[[2]string]bool
 	FinishedWorkloadKeys   map[[2]string]bool
 	EvictedWorkloadKeys    map[[2]string]bool
-	RawWorkloads           []map[string]any
+	RawWorkloads           []*kueuev1beta2.Workload
 
 	PodsRunning   int
 	PodsPending   int
@@ -92,40 +103,117 @@ type clusterStatusQuerySpec struct {
 	IncludePods            bool
 	PreserveCQIfEmpty      bool
 	ScopeSingleNSWorkloads bool
-	PreloadedWorkloads     []map[string]any
+	PreloadedWorkloads     []*kueuev1beta2.Workload
 	WatchCache             *k8sclient.ClusterWatchCache
 	FastFail               bool
 	RequestTimeout         time.Duration
 }
 
-func listItemsChecked(
-	ctx context.Context,
-	cc *k8sclient.ChamberClient,
-	path string,
-	reqOpts k8sclient.RequestOptions,
-) ([]map[string]any, bool, bool, error) {
-	stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, path, nil, "", reqOpts)
-	if err != nil {
-		return nil, false, true, err
-	}
-	if stCode != http.StatusOK || len(raw) == 0 {
-		unreachable := stCode >= http.StatusInternalServerError || stCode == 0
-		return nil, false, unreachable, fmt.Errorf("GET %s returned HTTP %d", path, stCode)
-	}
-	var parsed struct {
-		Items []map[string]any `json:"items"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, false, false, fmt.Errorf("decode %s list: %w", path, err)
-	}
-	return parsed.Items, true, false, nil
-}
-
-func defaultObjNamespace(obj map[string]any) string {
-	if ns := schema.MetaNamespace(obj); ns != "" {
+func defaultNamespace(ns string) string {
+	if ns != "" {
 		return ns
 	}
 	return schema.DefaultNamespace
+}
+
+func findLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Condition {
+	if condType == "" {
+		return nil
+	}
+	for i := len(conds) - 1; i >= 0; i-- {
+		if conds[i].Type == condType {
+			return &conds[i]
+		}
+	}
+	return nil
+}
+
+func isUnreachableListErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *k8sclient.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode >= http.StatusInternalServerError || apiErr.StatusCode == 0
+	}
+	var apiStatus apierrors.APIStatus
+	if errors.As(err, &apiStatus) {
+		code := int(apiStatus.Status().Code)
+		return code >= http.StatusInternalServerError || code == 0
+	}
+	var (
+		syntaxErr *json.SyntaxError
+		typeErr   *json.UnmarshalTypeError
+	)
+	if errors.As(err, &syntaxErr) || errors.As(err, &typeErr) ||
+		runtime.IsMissingKind(err) || runtime.IsMissingVersion(err) {
+		return false
+	}
+	return true
+}
+
+func runStatusList[T any](
+	ctx context.Context,
+	fastFail bool,
+	reqTimeout time.Duration,
+	fn func(context.Context) (T, error),
+) (T, bool, bool, error) {
+	var zero T
+	if fastFail {
+		to := reqTimeout
+		if to <= 0 {
+			to = statusDefaultFastFailTimeout
+		}
+		reqCtx, cancel := k8sclient.WithFastFailTimeout(ctx, to)
+		res, err := fn(reqCtx)
+		cancel()
+		if err != nil {
+			return zero, false, isUnreachableListErr(err), err
+		}
+		return res, true, false, nil
+	}
+	if reqTimeout > 0 {
+		// Honor RequestTimeout as a per-attempt timeout while retrying until ctx expires or attempts finish.
+		var lastErr error
+		for attempt := 0; attempt < statusMaxTimeoutRetries; attempt++ {
+			if ctx.Err() != nil {
+				if lastErr == nil {
+					lastErr = ctx.Err()
+				}
+				break
+			}
+			attemptCtx, cancel := context.WithTimeout(ctx, reqTimeout)
+			res, err := fn(attemptCtx)
+			timedOutLocally := attemptCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+			cancel()
+			if err == nil {
+				return res, true, false, nil
+			}
+			lastErr = err
+			if !timedOutLocally && !isDeadlineOrRateLimitTimeout(err) {
+				break
+			}
+			if ctx.Err() != nil || attempt == statusMaxTimeoutRetries-1 {
+				break
+			}
+			delay := min(reqTimeout, 150*time.Millisecond*time.Duration(attempt+1))
+			if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
+				break
+			}
+		}
+		return zero, false, isUnreachableListErr(lastErr), lastErr
+	}
+	reqCtx := ctx
+	cancel := func() {}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		reqCtx, cancel = context.WithTimeout(ctx, statusDefaultRequestTimeout)
+	}
+	res, err := fn(reqCtx)
+	cancel()
+	if err != nil {
+		return zero, false, isUnreachableListErr(err), err
+	}
+	return res, true, false, nil
 }
 
 // QueryClusterStatus queries ClusterQueues, JobSets, optional Kueue Workloads, and Pods from the virtual cluster.
@@ -194,16 +282,6 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		defaultScopedNS = strings.TrimSpace(mgr.WorkloadNamespace)
 	}
 
-	reqOpts := k8sclient.DefaultRequestOptions()
-	if spec.FastFail {
-		to := spec.RequestTimeout
-		if to <= 0 {
-			to = 3 * time.Second
-		}
-		reqOpts = k8sclient.FastFailRequestOptions(to)
-	} else if spec.RequestTimeout > 0 {
-		reqOpts.Timeout = spec.RequestTimeout
-	}
 	liveOK := false
 	liveRESTOK := false
 	anyUnreachable := false
@@ -212,7 +290,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	// 1. ClusterQueues
 	if spec.IncludeClusterQueues && (useWatchCache || cc != nil) {
 		var (
-			items       []map[string]any
+			items       []*kueuev1beta2.ClusterQueue
 			ok          bool
 			fromCache   bool
 			unreachable bool
@@ -228,7 +306,26 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			}
 		}
 		if !ok && cc != nil {
-			items, ok, unreachable, err = listItemsChecked(ctx, cc, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
+			items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.ClusterQueue, error) {
+				var (
+					list *kueuev1beta2.ClusterQueueList
+					lErr error
+				)
+				if spec.FastFail {
+					list = &kueuev1beta2.ClusterQueueList{}
+					lErr = restGetNoRetry(reqCtx, cc.Kueue().KueueV1beta2().RESTClient(), "", "clusterqueues", "", &metav1.ListOptions{}, list)
+				} else {
+					list, lErr = cc.Kueue().KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
+				}
+				if lErr != nil {
+					return nil, lErr
+				}
+				out := make([]*kueuev1beta2.ClusterQueue, len(list.Items))
+				for i := range list.Items {
+					out[i] = &list.Items[i]
+				}
+				return out, nil
+			})
 		}
 		if ok {
 			liveOK = true
@@ -236,13 +333,15 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				liveRESTOK = true
 			}
 			for _, item := range items {
-				name := schema.MetaName(item)
+				if item == nil {
+					continue
+				}
+				name := item.Name
 				if name == "" {
 					name = "?"
 				}
-				st := schema.AsMap(item["status"])
-				adm, _ := schema.AsInt(st["admittedWorkloads"])
-				pend, _ := schema.AsInt(st["pendingWorkloads"])
+				adm := int(item.Status.AdmittedWorkloads)
+				pend := int(item.Status.PendingWorkloads)
 				snap.WorkloadsAdmitted += adm
 				snap.WorkloadsPending += pend
 				snap.CQAdmittedByName[name] = adm
@@ -252,17 +351,11 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				if spec.AccelResource != "" {
 					var accelSum resource.Quantity
 					foundAccel := false
-					for _, flv := range schema.SliceOfMaps(st["flavorsReservation"]) {
-						for _, rm := range schema.SliceOfMaps(flv["resources"]) {
-							if schema.AnyToString(rm["name"]) == spec.AccelResource {
+					for _, flv := range item.Status.FlavorsReservation {
+						for _, rm := range flv.Resources {
+							if string(rm.Name) == spec.AccelResource {
 								foundAccel = true
-								tot := strings.TrimSpace(schema.AnyToString(rm["total"]))
-								if tot == "" {
-									continue
-								}
-								if q, qErr := resource.ParseQuantity(tot); qErr == nil {
-									accelSum.Add(q)
-								}
+								accelSum.Add(rm.Total)
 							}
 						}
 					}
@@ -273,13 +366,11 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				}
 				snap.CQSummary = append(snap.CQSummary, fmt.Sprintf("%s[adm=%d,pend=%d%s]", name, adm, pend, accelUsed))
 			}
-		} else if err != nil {
-			if unreachable {
-				anyUnreachable = true
-				if spec.FastFail {
-					snap.Reachable = false
-					return snap
-				}
+		} else if err != nil && unreachable {
+			anyUnreachable = true
+			if spec.FastFail {
+				snap.Reachable = false
+				return snap
 			}
 		}
 	}
@@ -287,7 +378,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	// 2. JobSets
 	if spec.IncludeJobSets && (useWatchCache || cc != nil) {
 		var (
-			items       []map[string]any
+			items       []*unstructured.Unstructured
 			ok          bool
 			fromCache   bool
 			unreachable bool
@@ -303,11 +394,13 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			}
 		}
 		if !ok && cc != nil {
-			jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", url.PathEscape(mgrWorkloadNS))
+			jsNS := mgrWorkloadNS
 			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
-				jsPath = "/apis/jobset.x-k8s.io/v1alpha2/jobsets"
+				jsNS = ""
 			}
-			items, ok, unreachable, err = listItemsChecked(ctx, cc, jsPath, reqOpts)
+			items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*unstructured.Unstructured, error) {
+				return cc.ListUnstructured(reqCtx, k8sclient.JobSetV1Alpha2GVR, jsNS, metav1.ListOptions{})
+			})
 		}
 		if ok {
 			liveOK = true
@@ -315,41 +408,43 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				liveRESTOK = true
 			}
 			for _, item := range items {
-				ns := defaultObjNamespace(item)
+				if item == nil {
+					continue
+				}
+				ns := defaultNamespace(item.GetNamespace())
 				if nsFilter != nil && !nsFilter[ns] {
 					continue
 				}
 				snap.JobSetsTotal++
-				jid := schema.AnyToString(schema.MetaAnnotations(item)["kueue-optimizer.gke.io/job-id"])
+				jid := item.GetAnnotations()["kueue-optimizer.gke.io/job-id"]
 				if jid == "" {
-					jid = schema.AnyToString(schema.MetaLabels(item)["kueue-optimizer.gke.io/job-id"])
+					jid = item.GetLabels()["kueue-optimizer.gke.io/job-id"]
 				}
+				suspend, _, _ := unstructured.NestedBool(item.Object, "spec", "suspend")
 				switch {
-				case schema.HasConditionTrue(item, "Completed"):
+				case schema.HasConditionTrue(item.Object, "Completed"):
 					snap.JobSetsComplete++
 					snap.WorkloadsFinished++
 					if jid != "" {
 						snap.CompletedJobIDs[jid] = true
 					}
-				case schema.HasConditionTrue(item, "Failed"):
+				case schema.HasConditionTrue(item.Object, "Failed"):
 					snap.JobSetsFailed++
 					snap.WorkloadsFinished++
 					if jid != "" {
 						snap.CompletedJobIDs[jid] = true
 					}
-				case schema.AsMap(item["spec"])["suspend"] == true:
+				case suspend:
 					snap.JobSetsSuspend++
 				default:
 					snap.JobSetsActive++
 				}
 			}
-		} else if err != nil {
-			if unreachable {
-				anyUnreachable = true
-				if spec.FastFail {
-					snap.Reachable = false
-					return snap
-				}
+		} else if err != nil && unreachable {
+			anyUnreachable = true
+			if spec.FastFail {
+				snap.Reachable = false
+				return snap
 			}
 		}
 	}
@@ -361,7 +456,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			SummarizeWorkloadsIntoSnapshot(&snap, spec.PreloadedWorkloads, nsFilter, spec.PreserveCQIfEmpty)
 		} else if useWatchCache || cc != nil {
 			var (
-				items       []map[string]any
+				items       []*kueuev1beta2.Workload
 				ok          bool
 				fromCache   bool
 				unreachable bool
@@ -377,11 +472,30 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 				}
 			}
 			if !ok && cc != nil {
-				wlPath := "/apis/kueue.x-k8s.io/v1beta2/workloads"
+				wlNS := metav1.NamespaceAll
 				if spec.ScopeSingleNSWorkloads && singleNS != "" {
-					wlPath = fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", url.PathEscape(singleNS))
+					wlNS = singleNS
 				}
-				items, ok, unreachable, err = listItemsChecked(ctx, cc, wlPath, reqOpts)
+				items, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*kueuev1beta2.Workload, error) {
+					var (
+						list *kueuev1beta2.WorkloadList
+						lErr error
+					)
+					if spec.FastFail {
+						list = &kueuev1beta2.WorkloadList{}
+						lErr = restGetNoRetry(reqCtx, cc.Kueue().KueueV1beta2().RESTClient(), wlNS, "workloads", "", &metav1.ListOptions{}, list)
+					} else {
+						list, lErr = cc.Kueue().KueueV1beta2().Workloads(wlNS).List(reqCtx, metav1.ListOptions{})
+					}
+					if lErr != nil {
+						return nil, lErr
+					}
+					out := make([]*kueuev1beta2.Workload, len(list.Items))
+					for i := range list.Items {
+						out[i] = &list.Items[i]
+					}
+					return out, nil
+				})
 			}
 			if ok {
 				liveOK = true
@@ -389,13 +503,11 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 					liveRESTOK = true
 				}
 				SummarizeWorkloadsIntoSnapshot(&snap, items, nsFilter, spec.PreserveCQIfEmpty)
-			} else if err != nil {
-				if unreachable {
-					anyUnreachable = true
-					if spec.FastFail {
-						snap.Reachable = false
-						return snap
-					}
+			} else if err != nil && unreachable {
+				anyUnreachable = true
+				if spec.FastFail {
+					snap.Reachable = false
+					return snap
 				}
 			}
 		}
@@ -405,7 +517,6 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	if spec.IncludePods && (useWatchCache || cc != nil) {
 		var (
 			pods        []*corev1.Pod
-			podItems    []map[string]any
 			fromCache   bool
 			ok          bool
 			unreachable bool
@@ -421,64 +532,59 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			}
 		}
 		if !ok && cc != nil {
-			podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(mgrWorkloadNS))
+			podNS := mgrWorkloadNS
 			if nsFilter != nil && (len(nsFilter) > 1 || !nsFilter[mgrWorkloadNS]) {
-				podPath = "/api/v1/pods"
+				podNS = metav1.NamespaceAll
 			}
-			podItems, ok, unreachable, err = listItemsChecked(ctx, cc, podPath, reqOpts)
+			pods, ok, unreachable, err = runStatusList(ctx, spec.FastFail, spec.RequestTimeout, func(reqCtx context.Context) ([]*corev1.Pod, error) {
+				var (
+					list *corev1.PodList
+					lErr error
+				)
+				if spec.FastFail {
+					list = &corev1.PodList{}
+					lErr = restGetNoRetry(reqCtx, cc.Clientset().CoreV1().RESTClient(), podNS, "pods", "", &metav1.ListOptions{}, list)
+				} else {
+					list, lErr = cc.Clientset().CoreV1().Pods(podNS).List(reqCtx, metav1.ListOptions{})
+				}
+				if lErr != nil {
+					return nil, lErr
+				}
+				out := make([]*corev1.Pod, len(list.Items))
+				for i := range list.Items {
+					out[i] = &list.Items[i]
+				}
+				return out, nil
+			})
 		}
 		if ok {
 			liveOK = true
 			if !fromCache {
 				liveRESTOK = true
 			}
-			if fromCache {
-				for _, pod := range pods {
-					if pod == nil {
-						continue
-					}
-					ns := pod.Namespace
-					if ns == "" {
-						ns = schema.DefaultNamespace
-					}
-					if nsFilter != nil && !nsFilter[ns] {
-						continue
-					}
-					switch pod.Status.Phase {
-					case corev1.PodRunning:
-						snap.PodsRunning++
-					case corev1.PodPending:
-						snap.PodsPending++
-					case corev1.PodSucceeded:
-						snap.PodsSucceeded++
-					case corev1.PodFailed:
-						snap.PodsFailed++
-					}
+			for _, pod := range pods {
+				if pod == nil {
+					continue
 				}
-			} else {
-				for _, item := range podItems {
-					if nsFilter != nil && !nsFilter[defaultObjNamespace(item)] {
-						continue
-					}
-					switch schema.AsString(schema.AsMap(item["status"])["phase"]) {
-					case "Running":
-						snap.PodsRunning++
-					case "Pending":
-						snap.PodsPending++
-					case "Succeeded":
-						snap.PodsSucceeded++
-					case "Failed":
-						snap.PodsFailed++
-					}
+				if nsFilter != nil && !nsFilter[defaultNamespace(pod.Namespace)] {
+					continue
+				}
+				switch pod.Status.Phase {
+				case corev1.PodRunning:
+					snap.PodsRunning++
+				case corev1.PodPending:
+					snap.PodsPending++
+				case corev1.PodSucceeded:
+					snap.PodsSucceeded++
+				case corev1.PodFailed:
+					snap.PodsFailed++
 				}
 			}
-		} else if err != nil {
-			if unreachable {
-				anyUnreachable = true
-				if spec.FastFail {
-					snap.Reachable = false
-					return snap
-				}
+		} else if err != nil && unreachable {
+			anyUnreachable = true
+			if spec.FastFail {
+				snap.Reachable = false
+				return snap
 			}
 		}
 	}
@@ -493,49 +599,88 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	return snap
 }
 
+func buildJobSetWorkloadNamespaceSet(workloads []*kueuev1beta2.Workload) map[schema.NamespaceNameKey]bool {
+	out := make(map[schema.NamespaceNameKey]bool)
+	for _, wl := range workloads {
+		if wl == nil {
+			continue
+		}
+		ns := defaultNamespace(wl.Namespace)
+		for _, ref := range wl.OwnerReferences {
+			if ref.Kind == "JobSet" && ref.Name != "" {
+				out[schema.NamespaceNameKey{Namespace: ns, Name: ref.Name}] = true
+			}
+		}
+	}
+	return out
+}
+
+func isChildJobWorkloadOfTrackedJobSet(wl *kueuev1beta2.Workload, jobSetWLs map[schema.NamespaceNameKey]bool) bool {
+	if wl == nil || len(jobSetWLs) == 0 {
+		return false
+	}
+	for _, ref := range wl.OwnerReferences {
+		if ref.Kind == "JobSet" {
+			return false
+		}
+	}
+	ns := defaultNamespace(wl.Namespace)
+	parentJS := wl.Labels["jobset.sigs.k8s.io/jobset-name"]
+	if parentJS == "" {
+		for i := range wl.Spec.PodSets {
+			if v := wl.Spec.PodSets[i].Template.Labels["jobset.sigs.k8s.io/jobset-name"]; v != "" {
+				parentJS = v
+				break
+			}
+		}
+	}
+	return parentJS != "" && jobSetWLs[schema.NamespaceNameKey{Namespace: ns, Name: parentJS}]
+}
+
 // SummarizeWorkloadsIntoSnapshot classifies Kueue Workloads into snap, deduplicating child
 // Job Workloads owned by JobSets. When preserveCQIfEmpty is true and nsFilter is nil with 0 items,
 // existing CQ-level totals are preserved.
 func SummarizeWorkloadsIntoSnapshot(
 	snap *ClusterStatusSnapshot,
-	items []map[string]any,
+	items []*kueuev1beta2.Workload,
 	nsFilter map[string]bool,
 	preserveCQIfEmpty bool,
 ) {
 	snap.WorkloadsQueryOK = true
-	scoped := make([]map[string]any, 0, len(items))
+	scoped := make([]*kueuev1beta2.Workload, 0, len(items))
 	for _, it := range items {
 		if it == nil {
 			continue
 		}
-		if nsFilter != nil && !nsFilter[defaultObjNamespace(it)] {
+		if nsFilter != nil && !nsFilter[defaultNamespace(it.Namespace)] {
 			continue
 		}
 		scoped = append(scoped, it)
 	}
-	jsOwners := schema.BuildJobSetWorkloadNamespaceSet(scoped)
+	jsOwners := buildJobSetWorkloadNamespaceSet(scoped)
 
 	var admCnt, quotaResCnt, pendCnt, finishedCnt, evictedCnt int
-	topLevel := make([]map[string]any, 0, len(scoped))
+	topLevel := make([]*kueuev1beta2.Workload, 0, len(scoped))
 	for _, it := range scoped {
-		ns := defaultObjNamespace(it)
-		wlName := schema.MetaName(it)
+		ns := defaultNamespace(it.Namespace)
+		wlName := it.Name
 		wlKey := [2]string{ns, wlName}
 		if wlName != "" {
 			snap.PresentWorkloadKeys[wlKey] = true
 		}
-		if schema.IsChildJobWorkloadOfTrackedJobSet(it, jsOwners) {
+		if isChildJobWorkloadOfTrackedJobSet(it, jsOwners) {
 			continue
 		}
 
 		topLevel = append(topLevel, it)
-		finCond := schema.GetCondition(it, "Finished")
-		finTrue := finCond != nil && schema.AsString(finCond["status"]) == "True"
-		finSucceeded := finTrue && schema.AsString(finCond["reason"]) == "Succeeded"
-		admitted := schema.HasConditionTrue(it, "Admitted")
+		finCond := findLastMetaCondition(it.Status.Conditions, kueuev1beta2.WorkloadFinished)
+		finTrue := finCond != nil && finCond.Status == metav1.ConditionTrue
+		finSucceeded := finTrue && finCond.Reason == "Succeeded"
+		admitted := schema.HasMetaConditionTrue(it.Status.Conditions, kueuev1beta2.WorkloadAdmitted)
 		isDeactivated := schema.IsWorkloadDeactivated(it)
-		isGroupWL := schema.AnyToString(schema.MetaAnnotations(it)["kueue.x-k8s.io/is-group-workload"]) == "true"
-		isEvictedOrPreempted := schema.HasConditionTrue(it, "Evicted") || schema.HasConditionTrue(it, "Preempted")
+		isGroupWL := it.Annotations["kueue.x-k8s.io/is-group-workload"] == "true"
+		isEvictedOrPreempted := schema.HasMetaConditionTrue(it.Status.Conditions, kueuev1beta2.WorkloadEvicted) ||
+			schema.HasMetaConditionTrue(it.Status.Conditions, kueuev1beta2.WorkloadPreempted)
 
 		if isEvictedOrPreempted && wlName != "" && !finSucceeded {
 			snap.EvictedWorkloadKeys[wlKey] = true
@@ -551,7 +696,7 @@ func SummarizeWorkloadsIntoSnapshot(
 			pendCnt++
 		case admitted:
 			admCnt++
-		case schema.HasConditionTrue(it, "QuotaReserved"):
+		case schema.HasMetaConditionTrue(it.Status.Conditions, kueuev1beta2.WorkloadQuotaReserved):
 			quotaResCnt++
 		default:
 			pendCnt++

@@ -436,7 +436,7 @@ func TestToCleanYAMLQuotingOrderingAndRoundTrip(t *testing.T) {
 }
 
 func TestLoadJSONLEventsAndJobPodCount(t *testing.T) {
-	// LoadJSONLEvents: NDJSON (with a >64KiB line) + legacy JSON array + missingOK.
+	// loadJSONLEvents: NDJSON (with a >64KiB line) + legacy JSON array + missingOK.
 	tmpDir := t.TempDir()
 	ndjsonPath := filepath.Join(tmpDir, "events.jsonl")
 	bigPad := strings.Repeat("x", 80*1024)
@@ -444,9 +444,9 @@ func TestLoadJSONLEventsAndJobPodCount(t *testing.T) {
 	if err := os.WriteFile(ndjsonPath, []byte(ndjsonContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	evs, err := LoadJSONLEvents(ndjsonPath, false)
+	evs, err := loadJSONLEvents(ndjsonPath, false)
 	if err != nil || len(evs) != 2 {
-		t.Fatalf("LoadJSONLEvents(NDJSON) = (%d, %v)", len(evs), err)
+		t.Fatalf("loadJSONLEvents(NDJSON) = (%d, %v)", len(evs), err)
 	}
 	if !reflect.DeepEqual(evs[0]["replicas"], int64(3)) || !reflect.DeepEqual(evs[0]["dur"], float64(10.0)) {
 		t.Errorf("number types not preserved: replicas=%T(%v) dur=%T(%v)", evs[0]["replicas"], evs[0]["replicas"], evs[0]["dur"], evs[0]["dur"])
@@ -456,15 +456,15 @@ func TestLoadJSONLEventsAndJobPodCount(t *testing.T) {
 	if err := os.WriteFile(arrPath, []byte(`[{"k":1},{"k":2}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	arrEvs, err := LoadJSONLEvents(arrPath, false)
+	arrEvs, err := loadJSONLEvents(arrPath, false)
 	if err != nil || len(arrEvs) != 2 || arrEvs[1]["k"] != int64(2) {
-		t.Fatalf("LoadJSONLEvents(array) = (%+v, %v)", arrEvs, err)
+		t.Fatalf("loadJSONLEvents(array) = (%+v, %v)", arrEvs, err)
 	}
-	if missingEvs, err := LoadJSONLEvents(filepath.Join(tmpDir, "absent.json"), true); err != nil || len(missingEvs) != 0 {
-		t.Errorf("LoadJSONLEvents(missingOK=true) = (%v, %v)", missingEvs, err)
+	if missingEvs, err := loadJSONLEvents(filepath.Join(tmpDir, "absent.json"), true); err != nil || len(missingEvs) != 0 {
+		t.Errorf("loadJSONLEvents(missingOK=true) = (%v, %v)", missingEvs, err)
 	}
-	if _, err := LoadJSONLEvents(filepath.Join(tmpDir, "absent.json"), false); err == nil {
-		t.Errorf("LoadJSONLEvents(missingOK=false) expected error")
+	if _, err := loadJSONLEvents(filepath.Join(tmpDir, "absent.json"), false); err == nil {
+		t.Errorf("loadJSONLEvents(missingOK=false) expected error")
 	}
 
 	// Verify Kubernetes Job omitted parallelism defaults to 1 (not completions),

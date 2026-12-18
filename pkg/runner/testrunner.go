@@ -22,6 +22,9 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
@@ -316,9 +319,17 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			return 1, err
 		}
 	} else if useDefaultNodesFallback {
-		liveNodes, listErr := client.ListItems(ctx, "/api/v1/nodes", k8sclient.DefaultRequestOptions())
+		reqCtx, cancel := withDefaultClientTimeout(ctx)
+		nodeList, listErr := client.Clientset().CoreV1().Nodes().List(reqCtx, metav1.ListOptions{})
+		cancel()
+		var liveNodes []*corev1.Node
 		if listErr != nil {
 			fmt.Fprintf(errOut, "WARNING: failed listing live KWOK nodes before default fallback: %v\n", listErr)
+		} else if nodeList != nil {
+			liveNodes = make([]*corev1.Node, len(nodeList.Items))
+			for i := range nodeList.Items {
+				liveNodes[i] = &nodeList.Items[i]
+			}
 		}
 		if len(liveNodes) == 0 {
 			defaultNodes := loadDefaultChamberKWOKNodes(opts.RootDir)
@@ -568,7 +579,7 @@ func runSingleChamberMetricsReport(
 	totalPods int,
 	out io.Writer,
 ) error {
-	var snap map[string]any
+	var snap *k8sclient.ClusterSnapshot
 	if client := mgr.ChamberClient(); client != nil {
 		snap = client.CaptureClusterSaturationSnapshot(
 			ctx, replayResult.EndEpoch, false, 15*time.Second,

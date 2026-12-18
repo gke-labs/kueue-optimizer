@@ -15,15 +15,12 @@
 package k8sclient
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -38,7 +35,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/client-go/util/flowcontrol"
+	kueueclientset "sigs.k8s.io/kueue/client-go/clientset/versioned"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -52,44 +49,39 @@ const (
 	defaultChamberRetryBaseDelay   = 250 * time.Millisecond
 	defaultChamberReconnectDelay   = 150 * time.Millisecond
 	defaultChamberParallelWorkers  = 24
-	contentTypeApplyPatchYAML      = "application/apply-patch+yaml"
-	contentTypeMergePatchJSON      = "application/merge-patch+json"
-	contentTypeJSON                = "application/json"
 	maxRetryAfterDelay             = 5 * time.Second
 	maxTransientStatusBackoffDelay = 2 * time.Second
 	maxTransportBackoffDelay       = 1 * time.Second
 )
 
-// RequestOptions configures retry, timeout, reconnect, keep-alive, and header behavior for ChamberClient.APIRequest.
-type RequestOptions struct {
-	MaxAttempts        int
-	Timeout            time.Duration
-	AllowReconnect     bool
-	RetryNonIdempotent bool
-	DisableKeepAlives  bool
-	Headers            map[string]string
+type fastFailContextKey struct{}
+
+// WithFastFail returns a derived context instructing ChamberClient's transport wrapper
+// to execute at most one attempt without invoking reconnectFn and with req.Close=true.
+// If ctx is nil, context.Background() is used.
+func WithFastFail(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, fastFailContextKey{}, true)
 }
 
-// DefaultRequestOptions returns resilient defaults (6 attempts, 30s timeout, reconnect enabled).
-func DefaultRequestOptions() RequestOptions {
-	return RequestOptions{
-		MaxAttempts:    defaultChamberRetryAttempts,
-		Timeout:        defaultChamberRequestTimeout,
-		AllowReconnect: true,
+// WithFastFailTimeout wraps ctx with WithFastFail and, when timeout > 0, context.WithTimeout.
+// If ctx is nil, context.Background() is used.
+func WithFastFailTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ffCtx := WithFastFail(ctx)
+	if timeout > 0 {
+		return context.WithTimeout(ffCtx, timeout)
 	}
+	return ffCtx, func() {}
 }
 
-// FastFailRequestOptions returns single-attempt, no-reconnect options for fast probes and snapshots.
-func FastFailRequestOptions(timeout time.Duration) RequestOptions {
-	if timeout <= 0 {
-		timeout = 15 * time.Second
+func isFastFail(ctx context.Context) bool {
+	if ctx == nil {
+		return false
 	}
-	return RequestOptions{
-		MaxAttempts:       1,
-		Timeout:           timeout,
-		AllowReconnect:    false,
-		DisableKeepAlives: true,
-	}
+	v, _ := ctx.Value(fastFailContextKey{}).(bool)
+	return v
 }
 
 // APIError represents a non-2xx HTTP response from the virtual chamber kube-apiserver.
@@ -120,16 +112,14 @@ func IsStatusNotFound(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
 }
 
-// ChamberClient connects to a chamber's virtual kwok-kube-apiserver via mTLS
-// using client-go typed, dynamic, informer, and rate-limited HTTP clients with QPS=500, Burst=1000.
+// ChamberClient connects to a kueue-optimizer chamber's virtual kwok-kube-apiserver via mTLS
+// using typed Kubernetes, typed Kueue, dynamic, discovery, and informer clients with QPS=500, Burst=1000.
 type ChamberClient struct {
 	restConfig  *rest.Config
 	clientset   kubernetes.Interface
+	kueue       kueueclientset.Interface
 	dynamic     dynamic.Interface
 	gvrResolver *discoveryGVRResolver
-	httpClient  *http.Client
-	rateLimiter flowcontrol.RateLimiter
-	baseURL     string
 	reconnectFn func(context.Context) error
 
 	reconnectMu       sync.Mutex
@@ -152,14 +142,24 @@ type reconnectRoundTripper struct {
 	client *ChamberClient
 }
 
+func wrapLastReconnectError(err, lastReconnectErr error) error {
+	if err == nil || lastReconnectErr == nil {
+		return err
+	}
+	return fmt.Errorf("%w (last reconnect error: %w)", err, lastReconnectErr)
+}
+
 func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
+	fastFail := isFastFail(ctx)
 	// Watch streams are managed by client-go's Reflector; only trigger reconnect on initial dial error.
 	if req.URL != nil && req.URL.Query().Get("watch") == "true" {
 		resp, err := rt.base.RoundTrip(req)
-		if err != nil && ctx.Err() == nil && rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
+		if err != nil && ctx.Err() == nil {
 			rt.closeIdle()
-			rt.client.triggerReconnect(ctx)
+			if !fastFail && rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
+				_ = rt.client.triggerReconnect(ctx)
+			}
 		}
 		return resp, err
 	}
@@ -167,14 +167,15 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	canReplayBody := req.Body == nil || req.GetBody != nil
 	canRetryAfterSend := strings.ToUpper(req.Method) != http.MethodPost
 	maxAttempts := defaultChamberRetryAttempts
-	if !canReplayBody {
+	if fastFail || !canReplayBody {
 		maxAttempts = 1
 	}
 
 	var lastErr error
+	var lastReconnectErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, wrapLastReconnectError(ctx.Err(), lastReconnectErr)
 		}
 		attemptReq := req
 		if attempt > 0 {
@@ -182,10 +183,13 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 			if req.Body != nil {
 				bodyCopy, err := req.GetBody()
 				if err != nil {
-					return nil, err
+					return nil, wrapLastReconnectError(err, lastReconnectErr)
 				}
 				attemptReq.Body = bodyCopy
 			}
+		} else if fastFail {
+			attemptReq = req.Clone(ctx)
+			attemptReq.Close = true
 		}
 
 		resp, err := rt.base.RoundTrip(attemptReq)
@@ -196,7 +200,7 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 					if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-						return nil, sleepErr
+						return nil, wrapLastReconnectError(sleepErr, lastReconnectErr)
 					}
 					continue
 				}
@@ -205,7 +209,7 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
 					if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-						return nil, sleepErr
+						return nil, wrapLastReconnectError(sleepErr, lastReconnectErr)
 					}
 					continue
 				}
@@ -216,17 +220,19 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		lastErr = err
 		rt.closeIdle()
 		if attempt >= maxAttempts-1 || ctx.Err() != nil || (!canRetryAfterSend && !isConnRefusedError(err)) {
-			return nil, err
+			return nil, wrapLastReconnectError(err, lastReconnectErr)
 		}
-		if rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
-			rt.client.triggerReconnect(ctx)
+		if !fastFail && rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
+			if rErr := rt.client.triggerReconnect(ctx); rErr != nil {
+				lastReconnectErr = rErr
+			}
 		}
 		delay := min(maxTransportBackoffDelay, rt.client.baseReconnectDelay()*time.Duration(attempt+1))
 		if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-			return nil, sleepErr
+			return nil, wrapLastReconnectError(sleepErr, lastReconnectErr)
 		}
 	}
-	return nil, lastErr
+	return nil, wrapLastReconnectError(lastErr, lastReconnectErr)
 }
 
 func (rt *reconnectRoundTripper) WrappedRoundTripper() http.RoundTripper {
@@ -240,17 +246,6 @@ func (rt *reconnectRoundTripper) closeIdle() {
 	if rt != nil && rt.base != nil {
 		utilnet.CloseIdleConnectionsFor(rt.base)
 	}
-}
-
-func closeHTTPClientIdle(hc *http.Client) {
-	if hc == nil {
-		return
-	}
-	if hc.Transport != nil {
-		utilnet.CloseIdleConnectionsFor(hc.Transport)
-		return
-	}
-	hc.CloseIdleConnections()
 }
 
 func (c *ChamberClient) runReconnectLeader(ctx context.Context, ch chan struct{}) (err error) {
@@ -352,35 +347,22 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 		return nil, errors.New("rest.Config must not be nil")
 	}
 	cfgCopy := rest.CopyConfig(cfg)
+	if strings.TrimSpace(cfgCopy.Host) == "" {
+		return nil, errors.New("rest.Config host must be non-empty")
+	}
 	cfgCopy.QPS = chamberClientQPS
 	cfgCopy.Burst = chamberClientBurst
 
-	baseURL, err := normalizeBaseURL(cfgCopy.Host)
-	if err != nil {
-		return nil, err
-	}
-
 	cc := &ChamberClient{
-		baseURL:               baseURL,
 		reconnectFn:           reconnectFn,
 		closedCh:              make(chan struct{}),
-		rateLimiter:           flowcontrol.NewTokenBucketRateLimiter(chamberClientQPS, chamberClientBurst),
-		workloadNamespace:     "default",
+		workloadNamespace:     schema.DefaultNamespace,
 		retryBaseDelay:        defaultChamberRetryBaseDelay,
 		reconnectBackoffDelay: defaultChamberReconnectDelay,
 	}
 
-	// Build raw HTTP client before wrapping WrapTransport so APIRequest manages its own
-	// explicit RequestOptions (e.g. FastFailRequestOptions with MaxAttempts=1, AllowReconnect=false).
-	rawHTTPClient, err := rest.HTTPClientFor(cfgCopy)
-	if err != nil {
-		return nil, fmt.Errorf("create chamber HTTP client: %w", err)
-	}
-	rawHTTPClient.Timeout = 0
-	cc.httpClient = rawHTTPClient
-
-	// Attach reconnect+retry RoundTripper onto cfgCopy for client-go Clientset, Dynamic,
-	// Discovery, and SharedInformers (which also enforce cfgCopy.QPS/Burst via RESTClientFor).
+	// Attach reconnect+retry RoundTripper onto cfgCopy for client-go Clientset, Kueue,
+	// Dynamic, Discovery, and SharedInformers (which also enforce cfgCopy.QPS/Burst via RESTClientFor).
 	existingWrap := cfgCopy.WrapTransport
 	cfgCopy.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
 		if existingWrap != nil {
@@ -396,6 +378,10 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 	cs, err := kubernetes.NewForConfig(cfgCopy)
 	if err != nil {
 		return nil, fmt.Errorf("create chamber kubernetes clientset: %w", err)
+	}
+	kueueClient, err := kueueclientset.NewForConfig(cfgCopy)
+	if err != nil {
+		return nil, fmt.Errorf("create chamber kueue clientset: %w", err)
 	}
 	dyn, err := dynamic.NewForConfig(cfgCopy)
 	if err != nil {
@@ -415,28 +401,17 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 
 	cc.restConfig = cfgCopy
 	cc.clientset = cs
+	cc.kueue = kueueClient
 	cc.dynamic = dyn
 	cc.gvrResolver = newDiscoveryGVRResolver(discClient)
 	return cc, nil
 }
 
-func normalizeBaseURL(host string) (string, error) {
-	trimmed := strings.TrimSpace(host)
-	if trimmed == "" {
-		return "", errors.New("rest.Config host must be non-empty")
-	}
-	if !strings.Contains(trimmed, "://") {
-		trimmed = "https://" + trimmed
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("parse chamber host %q: %w", host, err)
-	}
-	return strings.TrimRight(u.String(), "/"), nil
-}
-
 // Clientset returns the typed Kubernetes clientset for the virtual chamber apiserver.
 func (c *ChamberClient) Clientset() kubernetes.Interface { return c.clientset }
+
+// Kueue returns the typed Kueue clientset for the virtual chamber apiserver.
+func (c *ChamberClient) Kueue() kueueclientset.Interface { return c.kueue }
 
 // Dynamic returns the dynamic Kubernetes client for the virtual chamber apiserver.
 func (c *ChamberClient) Dynamic() dynamic.Interface { return c.dynamic }
@@ -449,15 +424,12 @@ func (c *ChamberClient) RESTConfig() *rest.Config {
 	return rest.CopyConfig(c.restConfig)
 }
 
-// HTTPClient returns the underlying mTLS *http.Client constructed via rest.HTTPClientFor.
-func (c *ChamberClient) HTTPClient() *http.Client { return c.httpClient }
-
 // WorkloadNamespace returns the default namespace used when namespaced objects omit metadata.namespace.
 func (c *ChamberClient) WorkloadNamespace() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.workloadNamespace == "" {
-		return "default"
+		return schema.DefaultNamespace
 	}
 	return c.workloadNamespace
 }
@@ -468,19 +440,18 @@ func (c *ChamberClient) SetWorkloadNamespace(ns string) {
 	defer c.mu.Unlock()
 	trimmed := strings.TrimSpace(ns)
 	if trimmed == "" {
-		trimmed = "default"
+		trimmed = schema.DefaultNamespace
 	}
 	c.workloadNamespace = trimmed
 }
 
-// CloseIdleConnections flushes idle keep-alive sockets across both the raw HTTP client and
-// all client-go wrapped transports (clientset, dynamic, discovery, informers) without closing
-// the client permanently, for use across port-forward restarts.
+// CloseIdleConnections flushes idle keep-alive sockets across all client-go wrapped transports
+// (clientset, kueue, dynamic, discovery, informers) without closing the client permanently,
+// for use across port-forward restarts.
 func (c *ChamberClient) CloseIdleConnections() {
 	if c == nil {
 		return
 	}
-	closeHTTPClientIdle(c.httpClient)
 	c.mu.RLock()
 	wrappers := append([]*reconnectRoundTripper(nil), c.wrappedTransports...)
 	c.mu.RUnlock()
@@ -517,154 +488,25 @@ func (c *ChamberClient) Close() {
 
 // ProbeReadyz returns true if GET /readyz responds with HTTP 200 within timeout.
 func (c *ChamberClient) ProbeReadyz(ctx context.Context, timeout time.Duration) bool {
+	if c == nil || c.clientset == nil {
+		return false
+	}
+	restClient := c.clientset.Discovery().RESTClient()
+	if restClient == nil {
+		return false
+	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
-	status, _, err := c.APIRequest(ctx, http.MethodGet, "/readyz", nil, "", FastFailRequestOptions(timeout))
-	return err == nil && status == http.StatusOK
-}
-
-// APIRequest executes an authenticated HTTP/mTLS request against the chamber apiserver
-// with resilient retry and reconnect semantics:
-//   - HTTP 429 always retries (honoring Retry-After capped at 5s)
-//   - HTTP 500/502/503/504 retry only if method != POST or opts.RetryNonIdempotent
-//   - Transport errors trigger reconnectFn when opts.AllowReconnect is true;
-//     connection-refused errors may retry even for POST since the request was not sent
-//   - Errors redact Secret payloads before formatting request bodies.
-func (c *ChamberClient) APIRequest(
-	ctx context.Context,
-	method, path string,
-	body any,
-	contentType string,
-	opts RequestOptions,
-) (int, []byte, error) {
-	payload, err := marshalRequestBody(body)
-	if err != nil {
-		return 0, nil, fmt.Errorf("marshal body for %s %s: %w", method, path, err)
+	ffCtx, cancel := WithFastFailTimeout(ctx, timeout)
+	defer cancel()
+	res := restClient.Get().AbsPath("/readyz").MaxRetries(0).Do(ffCtx)
+	if res.Error() != nil {
+		return false
 	}
-
-	attempts := opts.MaxAttempts
-	if attempts <= 0 {
-		if opts.AllowReconnect {
-			attempts = defaultChamberRetryAttempts
-		} else {
-			attempts = 1
-		}
-	}
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = defaultChamberRequestTimeout
-	}
-
-	cleanPath := path
-	if !strings.HasPrefix(cleanPath, "/") {
-		cleanPath = "/" + cleanPath
-	}
-	fullURL := c.baseURL + cleanPath
-	canRetryAfterSend := strings.ToUpper(method) != http.MethodPost || opts.RetryNonIdempotent
-
-	var lastReconnectErr error
-	for attempt := 0; attempt < attempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			if lastReconnectErr != nil {
-				return 0, nil, fmt.Errorf("%w (last reconnect error: %w)", err, lastReconnectErr)
-			}
-			return 0, nil, err
-		}
-		if c.rateLimiter != nil {
-			if err := c.rateLimiter.Wait(ctx); err != nil {
-				return 0, nil, err
-			}
-		}
-
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		var bodyReader io.Reader
-		if len(payload) > 0 {
-			bodyReader = bytes.NewReader(payload)
-		}
-		req, reqErr := http.NewRequestWithContext(reqCtx, method, fullURL, bodyReader)
-		if reqErr != nil {
-			cancel()
-			return 0, nil, fmt.Errorf("build request %s %s: %w", method, path, reqErr)
-		}
-		req.Header.Set("Accept", contentTypeJSON)
-		if contentType != "" {
-			req.Header.Set("Content-Type", contentType)
-		}
-		for k, v := range opts.Headers {
-			req.Header.Set(k, v)
-		}
-		if opts.DisableKeepAlives {
-			req.Close = true
-		}
-
-		resp, doErr := c.httpClient.Do(req)
-		if doErr == nil {
-			data, readErr := io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			cancel()
-			if readErr == nil {
-				if attempt < attempts-1 {
-					if resp.StatusCode == http.StatusTooManyRequests {
-						delay := computeRetryAfterDelay(resp.Header.Get("Retry-After"), attempt, c.baseRetryDelay())
-						if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-							return 0, nil, sleepErr
-						}
-						continue
-					}
-					if isTransientServerStatus(resp.StatusCode) && canRetryAfterSend {
-						delay := min(maxTransientStatusBackoffDelay, c.baseRetryDelay()*time.Duration(attempt+1))
-						if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-							return 0, nil, sleepErr
-						}
-						continue
-					}
-				}
-				return resp.StatusCode, data, nil
-			}
-			doErr = readErr
-		} else {
-			cancel()
-		}
-
-		closeHTTPClientIdle(c.httpClient)
-		isConnRefused := isConnRefusedError(doErr)
-		canRetryExc := (attempt < attempts-1) && (canRetryAfterSend || isConnRefused) && ctx.Err() == nil
-		if !canRetryExc {
-			if len(payload) > 0 {
-				prettyBody := formatRedactedObjAsYAML(RedactObjForLogging(payload, cleanPath, false))
-				if lastReconnectErr != nil {
-					return 0, nil, fmt.Errorf(
-						"API request %s %s failed: %w (last reconnect error: %w)\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",
-						method, cleanPath, doErr, lastReconnectErr, method, cleanPath, prettyBody,
-					)
-				}
-				return 0, nil, fmt.Errorf(
-					"API request %s %s failed: %w\n\n--- Object YAML that caused the issue (%s %s) ---\n%s\n---",
-					method, cleanPath, doErr, method, cleanPath, prettyBody,
-				)
-			}
-			if lastReconnectErr != nil {
-				return 0, nil, fmt.Errorf("API request %s %s failed: %w (last reconnect error: %w)", method, cleanPath, doErr, lastReconnectErr)
-			}
-			return 0, nil, fmt.Errorf("API request %s %s failed: %w", method, cleanPath, doErr)
-		}
-
-		if opts.AllowReconnect && !c.closed.Load() && c.reconnectFn != nil {
-			if rErr := c.triggerReconnect(ctx); rErr != nil {
-				lastReconnectErr = rErr
-			}
-		}
-
-		delay := min(maxTransportBackoffDelay, c.baseReconnectDelay()*time.Duration(attempt+1))
-		if sleepErr := schema.SleepContext(ctx, delay); sleepErr != nil {
-			if lastReconnectErr != nil {
-				return 0, nil, fmt.Errorf("%w (last reconnect error: %w)", sleepErr, lastReconnectErr)
-			}
-			return 0, nil, sleepErr
-		}
-	}
-	return 0, nil, fmt.Errorf("failed API request: %s %s", method, path)
+	var code int
+	res.StatusCode(&code)
+	return code == http.StatusOK
 }
 
 func (c *ChamberClient) baseRetryDelay() time.Duration {
@@ -679,19 +521,6 @@ func (c *ChamberClient) baseReconnectDelay() time.Duration {
 		return c.reconnectBackoffDelay
 	}
 	return defaultChamberReconnectDelay
-}
-
-func marshalRequestBody(body any) ([]byte, error) {
-	switch tv := body.(type) {
-	case nil:
-		return nil, nil
-	case []byte:
-		return tv, nil
-	case string:
-		return []byte(tv), nil
-	default:
-		return json.Marshal(tv)
-	}
 }
 
 func isTransientServerStatus(code int) bool {

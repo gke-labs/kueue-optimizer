@@ -105,7 +105,7 @@ func sumCounterTotalInWindow(seriesList []Series, startEpoch, endEpoch float64) 
 }
 
 func countSnapshotWorkloadsByCluster(
-	managerSnapshot map[string]any,
+	managerSnapshot *k8sclient.ClusterSnapshot,
 	startEpoch, endEpoch *float64,
 ) (map[string]int, map[string]int) {
 	admitted := make(map[string]int)
@@ -113,12 +113,8 @@ func countSnapshotWorkloadsByCluster(
 	if managerSnapshot == nil {
 		return admitted, finished
 	}
-	typedSnap := k8sclient.DecodeTypedClusterSnapshot(managerSnapshot)
-	if typedSnap == nil {
-		return admitted, finished
-	}
 
-	for _, wl := range iterDeduplicatedTypedWorkloads(typedSnap.Workloads) {
+	for _, wl := range iterDeduplicatedTypedWorkloads(managerSnapshot.Workloads) {
 		cName := typedWorkloadClusterTarget(wl)
 		if cName == "" {
 			continue
@@ -224,7 +220,7 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 	mgrDisp := sumCounterByClusterInWindow(mgrRange["multikueue_workloads_dispatched_total"], bundle.StartEpoch, counterEnd, "cluster")
 	mgrAdm := sumCounterByClusterInWindow(mgrRange["multikueue_workloads_admitted_total"], bundle.StartEpoch, counterEnd, "cluster")
 
-	var mgrSnap map[string]any
+	var mgrSnap *k8sclient.ClusterSnapshot
 	if bundle.Manager != nil {
 		mgrSnap = bundle.Manager.Snapshot
 	}
@@ -247,7 +243,10 @@ func AggregateMultiKueueDispatchAndLoadBalance(bundle *MultiKueueMetricsBundle) 
 	for _, wName := range workerNames {
 		payload := bundle.Workers[wName]
 		isOffline := bundle.OfflineWorkers[wName]
-		wNodes := len(schema.SliceOfMaps(payload.Snapshot["nodes"]))
+		wNodes := 0
+		if payload.Snapshot != nil {
+			wNodes = len(payload.Snapshot.Nodes)
+		}
 		wPromOK := payload.PrometheusError == "" && !(isOffline && len(payload.RangeByName) == 0)
 
 		var wAdm, wFin, wEvict *int
@@ -492,12 +491,11 @@ func collectMultiKueuePriorityValues(bundle *MultiKueueMetricsBundle) map[string
 		return nil
 	}
 	merged := make(map[string]int32)
-	mergeFrom := func(snap map[string]any) {
+	mergeFrom := func(snap *k8sclient.ClusterSnapshot) {
 		if snap == nil {
 			return
 		}
-		typed := k8sclient.DecodeTypedClusterSnapshot(snap)
-		for k, v := range ExtractPriorityClassValues(typed, extractLegacyPriorityClassNames(snap)) {
+		for k, v := range ExtractPriorityClassValues(snap) {
 			if _, exists := merged[k]; !exists {
 				merged[k] = v
 			}

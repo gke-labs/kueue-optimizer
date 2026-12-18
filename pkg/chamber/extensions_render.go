@@ -19,92 +19,124 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func injectExtensionContainerWiring(ctr map[string]any, tlsCertMountPath string, resolvedImages map[string]string) {
-	rawImg := strings.TrimSpace(schema.AnyToString(ctr["image"]))
+type promStaticConfigYAML struct {
+	Labels  map[string]string `yaml:"labels"`
+	Targets []string          `yaml:"targets"`
+}
+
+type promTLSConfigYAML struct {
+	CAFile     string `yaml:"ca_file"`
+	ServerName string `yaml:"server_name"`
+}
+
+type promAuthorizationYAML struct {
+	CredentialsFile string `yaml:"credentials_file"`
+	Type            string `yaml:"type"`
+}
+
+type promScrapeConfigYAML struct {
+	Authorization  *promAuthorizationYAML `yaml:"authorization,omitempty"`
+	JobName        string                 `yaml:"job_name"`
+	MetricsPath    string                 `yaml:"metrics_path"`
+	Scheme         string                 `yaml:"scheme"`
+	ScrapeInterval string                 `yaml:"scrape_interval"`
+	StaticConfigs  []promStaticConfigYAML `yaml:"static_configs"`
+	TLSConfig      *promTLSConfigYAML     `yaml:"tls_config,omitempty"`
+}
+
+type kustomizeConfigMapGenYAML struct {
+	Files []string `yaml:"files"`
+	Name  string   `yaml:"name"`
+}
+
+func injectExtensionContainerWiring(ctr *corev1.Container, tlsCertMountPath string, resolvedImages map[string]string) {
+	rawImg := strings.TrimSpace(ctr.Image)
 	if rawImg != "" {
 		if rewritten, ok := resolvedImages[rawImg]; ok && rewritten != "" {
-			ctr["image"] = rewritten
+			ctr.Image = rewritten
 			if strings.HasPrefix(rewritten, "localhost:") {
-				ctr["imagePullPolicy"] = "Always"
+				ctr.ImagePullPolicy = corev1.PullAlways
 			}
 		}
 	}
 
-	envList := schema.AsSlice(ctr["env"])
 	hasKubeconfig := false
-	for _, em := range schema.SliceOfMaps(envList) {
-		if schema.AnyToString(em["name"]) == "KUBECONFIG" {
+	for i := range ctr.Env {
+		if ctr.Env[i].Name == "KUBECONFIG" {
 			hasKubeconfig = true
 			break
 		}
 	}
 	if !hasKubeconfig {
-		envList = append(envList, map[string]any{
-			"name":  "KUBECONFIG",
-			"value": ChamberKubeconfigPath,
+		ctr.Env = append(ctr.Env, corev1.EnvVar{
+			Name:  "KUBECONFIG",
+			Value: ChamberKubeconfigPath,
 		})
 	}
-	ctr["env"] = envList
 
-	mounts := schema.AsSlice(ctr["volumeMounts"])
-	existingPaths := map[string]bool{}
-	for _, mm := range schema.SliceOfMaps(mounts) {
-		existingPaths[schema.AnyToString(mm["mountPath"])] = true
+	existingPaths := make(map[string]bool, len(ctr.VolumeMounts))
+	for i := range ctr.VolumeMounts {
+		existingPaths[ctr.VolumeMounts[i].MountPath] = true
 	}
 	if !existingPaths["/etc/kubernetes/pki"] {
-		mounts = append(mounts, map[string]any{
-			"name":      "kwok-pki",
-			"mountPath": "/etc/kubernetes/pki",
-			"readOnly":  true,
+		ctr.VolumeMounts = append(ctr.VolumeMounts, corev1.VolumeMount{
+			Name:      "kwok-pki",
+			MountPath: "/etc/kubernetes/pki",
+			ReadOnly:  true,
 		})
 	}
 	if tlsCertMountPath != "" && !existingPaths[tlsCertMountPath] {
-		mounts = append(mounts, map[string]any{
-			"name":      "kwok-tls-certs",
-			"mountPath": tlsCertMountPath,
-			"readOnly":  true,
+		ctr.VolumeMounts = append(ctr.VolumeMounts, corev1.VolumeMount{
+			Name:      "kwok-tls-certs",
+			MountPath: tlsCertMountPath,
+			ReadOnly:  true,
 		})
 	}
-	ctr["volumeMounts"] = mounts
 }
 
-func kubectlInitContainer(name string, kubectlArgs []string, manifestVolName, manifestMountPath string) map[string]any {
-	args := make([]any, 0, len(kubectlArgs)+2)
+func kubectlInitContainer(name string, kubectlArgs []string, manifestVolName, manifestMountPath string) corev1.Container {
+	args := make([]string, 0, len(kubectlArgs)+2)
 	args = append(args, "--kubeconfig="+ChamberKubeconfigPath, "--cache-dir=/tmp/kube-cache")
-	for _, a := range kubectlArgs {
-		args = append(args, a)
-	}
-	return map[string]any{
-		"name":            name,
-		"image":           ExtensionKubectlImage,
-		"imagePullPolicy": "IfNotPresent",
-		"args":            args,
-		"securityContext": map[string]any{
-			"runAsNonRoot":             true,
-			"runAsUser":                65532,
-			"runAsGroup":               65532,
-			"allowPrivilegeEscalation": false,
-			"readOnlyRootFilesystem":   true,
-			"capabilities":             map[string]any{"drop": []any{"ALL"}},
-			"seccompProfile":           map[string]any{"type": "RuntimeDefault"},
+	args = append(args, kubectlArgs...)
+	return corev1.Container{
+		Name:            name,
+		Image:           ExtensionKubectlImage,
+		ImagePullPolicy: corev1.PullIfNotPresent,
+		Args:            args,
+		SecurityContext: &corev1.SecurityContext{
+			RunAsNonRoot:             ptr.To(true),
+			RunAsUser:                ptr.To(int64(65532)),
+			RunAsGroup:               ptr.To(int64(65532)),
+			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 		},
-		"resources": map[string]any{
-			"requests": map[string]any{"cpu": "50m", "memory": "64Mi"},
+		Resources: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("50m"),
+				corev1.ResourceMemory: resource.MustParse("64Mi"),
+			},
 		},
-		"volumeMounts": []any{
-			map[string]any{"name": "kwok-pki", "mountPath": "/etc/kubernetes/pki", "readOnly": true},
-			map[string]any{"name": manifestVolName, "mountPath": manifestMountPath, "readOnly": true},
-			map[string]any{"name": "tmp", "mountPath": "/tmp"},
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "kwok-pki", MountPath: "/etc/kubernetes/pki", ReadOnly: true},
+			{Name: manifestVolName, MountPath: manifestMountPath, ReadOnly: true},
+			{Name: "tmp", MountPath: "/tmp"},
 		},
 	}
 }
 
-func buildExtCRDInitContainers() []any {
-	return []any{
+func buildExtCRDInitContainers() []corev1.Container {
+	return []corev1.Container{
 		kubectlInitContainer(
 			extCRDApplyInitContainer,
 			[]string{"apply", "--server-side", "--force-conflicts", "-f", "/etc/manifests/ext-crds/"},
@@ -120,7 +152,7 @@ func buildExtCRDInitContainers() []any {
 	}
 }
 
-func buildExtBootstrapInitContainer() map[string]any {
+func buildExtBootstrapInitContainer() corev1.Container {
 	return kubectlInitContainer(
 		extBootstrapInitContainer,
 		[]string{"apply", "--server-side", "--force-conflicts", "-f", "/etc/manifests/ext-bootstrap/"},
@@ -129,10 +161,128 @@ func buildExtBootstrapInitContainer() map[string]any {
 	)
 }
 
+func wireExtensionDeployment(
+	dep *appsv1.Deployment,
+	ext *ChamberExtension,
+	hasCRDs, hasBootstrap bool,
+	crdCMName, bootstrapCMName string,
+	resolvedImages map[string]string,
+) {
+	if dep.Labels == nil {
+		dep.Labels = map[string]string{}
+	}
+	dep.Labels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
+	dep.Labels["kueue-optimizer.gke.io/extension"] = ext.Name
+
+	if dep.Spec.Template.Labels == nil {
+		dep.Spec.Template.Labels = map[string]string{}
+	}
+	dep.Spec.Template.Labels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
+	dep.Spec.Template.Labels["kueue-optimizer.gke.io/extension"] = ext.Name
+	if dep.Name != "" {
+		dep.Spec.Template.Labels["kueue-optimizer.gke.io/deployment"] = dep.Name
+	}
+
+	podSpec := &dep.Spec.Template.Spec
+	podSpec.ServiceAccountName = ""
+	podSpec.DeprecatedServiceAccount = ""
+	podSpec.AutomountServiceAccountToken = ptr.To(false)
+	if podSpec.SecurityContext == nil {
+		podSpec.SecurityContext = &corev1.PodSecurityContext{}
+	}
+	if podSpec.SecurityContext.FSGroup == nil {
+		switch {
+		case podSpec.SecurityContext.RunAsGroup != nil:
+			podSpec.SecurityContext.FSGroup = ptr.To(*podSpec.SecurityContext.RunAsGroup)
+		case podSpec.SecurityContext.RunAsUser != nil:
+			podSpec.SecurityContext.FSGroup = ptr.To(*podSpec.SecurityContext.RunAsUser)
+		default:
+			podSpec.SecurityContext.FSGroup = ptr.To(int64(65532))
+		}
+	}
+
+	existingVols := make(map[string]bool, len(podSpec.Volumes))
+	for i := range podSpec.Volumes {
+		existingVols[podSpec.Volumes[i].Name] = true
+	}
+	if !existingVols["kwok-pki"] {
+		podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
+			Name: "kwok-pki",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName:  "kwok-pki",
+					DefaultMode: ptr.To(int32(0o440)),
+				},
+			},
+		})
+	}
+	if !existingVols["kwok-tls-certs"] {
+		podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
+			Name: "kwok-tls-certs",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName:  "kwok-pki",
+					DefaultMode: ptr.To(int32(0o440)),
+					Items: []corev1.KeyToPath{
+						{Key: "ca.crt", Path: "ca.crt"},
+						{Key: "admin.crt", Path: "tls.crt"},
+						{Key: "admin.key", Path: "tls.key"},
+					},
+				},
+			},
+		})
+	}
+	if hasCRDs && !existingVols["ext-crds"] {
+		podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
+			Name: "ext-crds",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: crdCMName},
+				},
+			},
+		})
+	}
+	if hasBootstrap && !existingVols["ext-bootstrap"] {
+		podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
+			Name: "ext-bootstrap",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: bootstrapCMName},
+				},
+			},
+		})
+	}
+	if (hasCRDs || hasBootstrap) && !existingVols["tmp"] {
+		podSpec.Volumes = append(podSpec.Volumes, corev1.Volume{
+			Name: "tmp",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		})
+	}
+
+	for i := range podSpec.Containers {
+		injectExtensionContainerWiring(&podSpec.Containers[i], ext.TLSCertMountPath, resolvedImages)
+	}
+	for i := range podSpec.InitContainers {
+		injectExtensionContainerWiring(&podSpec.InitContainers[i], ext.TLSCertMountPath, resolvedImages)
+	}
+	var prependInits []corev1.Container
+	if hasCRDs {
+		prependInits = append(prependInits, buildExtCRDInitContainers()...)
+	}
+	if hasBootstrap {
+		prependInits = append(prependInits, buildExtBootstrapInitContainer())
+	}
+	if len(prependInits) > 0 {
+		podSpec.InitContainers = append(prependInits, podSpec.InitContainers...)
+	}
+}
+
 // RenderExtensionHostManifests renders host-cluster manifests for ext wired with chamber PKI,
 // KUBECONFIG, TLS serving cert mounts, automountServiceAccountToken=false, image rewrites,
 // and non-root (65532) kubectl CRD/bootstrap initContainers.
-func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[string]string) []map[string]any {
+func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[string]string) []*unstructured.Unstructured {
 	if ext == nil {
 		return nil
 	}
@@ -141,103 +291,28 @@ func RenderExtensionHostManifests(ext *ChamberExtension, resolvedImages map[stri
 	crdCMName := fmt.Sprintf("ext-%s-crds", ext.Name)
 	bootstrapCMName := fmt.Sprintf("ext-%s-bootstrap", ext.Name)
 
-	rendered := make([]map[string]any, 0, len(ext.HostDocs))
+	rendered := make([]*unstructured.Unstructured, 0, len(ext.HostDocs))
 	for _, doc := range ext.HostDocs {
-		cp := schema.DeepCopyMap(doc)
-		meta := schema.EnsureMap(cp, "metadata")
-		labels := schema.EnsureMap(meta, "labels")
-		labels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
-		labels["kueue-optimizer.gke.io/extension"] = ext.Name
-
-		if schema.AsString(cp["kind"]) == "Deployment" {
-			depName := schema.AnyToString(meta["name"])
-			tpl := schema.EnsureMap(schema.EnsureMap(cp, "spec"), "template")
-			tLabels := schema.EnsureMap(schema.EnsureMap(tpl, "metadata"), "labels")
-			tLabels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
-			tLabels["kueue-optimizer.gke.io/extension"] = ext.Name
-			if depName != "" {
-				tLabels["kueue-optimizer.gke.io/deployment"] = depName
-			}
-
-			podSpec := schema.EnsureMap(tpl, "spec")
-			delete(podSpec, "serviceAccountName")
-			delete(podSpec, "serviceAccount")
-			podSpec["automountServiceAccountToken"] = false
-			secCtx := schema.EnsureMap(podSpec, "securityContext")
-			if _, hasFSGroup := secCtx["fsGroup"]; !hasFSGroup {
-				if g, ok := secCtx["runAsGroup"]; ok && g != nil {
-					secCtx["fsGroup"] = g
-				} else if u, ok := secCtx["runAsUser"]; ok && u != nil {
-					secCtx["fsGroup"] = u
-				} else {
-					secCtx["fsGroup"] = int64(65532)
+		if doc == nil {
+			continue
+		}
+		if doc.GetKind() == "Deployment" {
+			if dep, err := schema.FromUnstructured[appsv1.Deployment](doc); err == nil && dep != nil {
+				wireExtensionDeployment(dep, ext, hasCRDs, hasBootstrap, crdCMName, bootstrapCMName, resolvedImages)
+				if updated, uErr := deploymentToUnstructured(dep); uErr == nil && updated != nil {
+					rendered = append(rendered, updated)
+					continue
 				}
 			}
-
-			volumes := schema.AsSlice(podSpec["volumes"])
-			existingVols := map[string]bool{}
-			for _, vm := range schema.SliceOfMaps(volumes) {
-				existingVols[schema.AnyToString(vm["name"])] = true
-			}
-			if !existingVols["kwok-pki"] {
-				volumes = append(volumes, map[string]any{
-					"name":   "kwok-pki",
-					"secret": map[string]any{"secretName": "kwok-pki", "defaultMode": 0o440},
-				})
-			}
-			if !existingVols["kwok-tls-certs"] {
-				volumes = append(volumes, map[string]any{
-					"name": "kwok-tls-certs",
-					"secret": map[string]any{
-						"secretName":  "kwok-pki",
-						"defaultMode": 0o440,
-						"items": []any{
-							map[string]any{"key": "ca.crt", "path": "ca.crt"},
-							map[string]any{"key": "admin.crt", "path": "tls.crt"},
-							map[string]any{"key": "admin.key", "path": "tls.key"},
-						},
-					},
-				})
-			}
-			if hasCRDs && !existingVols["ext-crds"] {
-				volumes = append(volumes, map[string]any{
-					"name":      "ext-crds",
-					"configMap": map[string]any{"name": crdCMName},
-				})
-			}
-			if hasBootstrap && !existingVols["ext-bootstrap"] {
-				volumes = append(volumes, map[string]any{
-					"name":      "ext-bootstrap",
-					"configMap": map[string]any{"name": bootstrapCMName},
-				})
-			}
-			if (hasCRDs || hasBootstrap) && !existingVols["tmp"] {
-				volumes = append(volumes, map[string]any{
-					"name":     "tmp",
-					"emptyDir": map[string]any{},
-				})
-			}
-			podSpec["volumes"] = volumes
-
-			for _, ctr := range schema.SliceOfMaps(podSpec["containers"]) {
-				injectExtensionContainerWiring(ctr, ext.TLSCertMountPath, resolvedImages)
-			}
-			var userInits []any
-			for _, ictr := range schema.SliceOfMaps(podSpec["initContainers"]) {
-				injectExtensionContainerWiring(ictr, ext.TLSCertMountPath, resolvedImages)
-				userInits = append(userInits, ictr)
-			}
-			var prependInits []any
-			if hasCRDs {
-				prependInits = append(prependInits, buildExtCRDInitContainers()...)
-			}
-			if hasBootstrap {
-				prependInits = append(prependInits, buildExtBootstrapInitContainer())
-			}
-			if len(prependInits) > 0 || len(userInits) > 0 {
-				podSpec["initContainers"] = append(prependInits, userInits...)
-			}
 		}
+		cp := schema.CloneUnstructured(doc)
+		labels := cp.GetLabels()
+		if labels == nil {
+			labels = map[string]string{}
+		}
+		labels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
+		labels["kueue-optimizer.gke.io/extension"] = ext.Name
+		cp.SetLabels(labels)
 		rendered = append(rendered, cp)
 	}
 	return rendered
@@ -285,15 +360,15 @@ func PatchPrometheusExtensionScrapes(promPath string, extensions []*ChamberExten
 				return fmt.Errorf("duplicate Prometheus job_name %q in %s", et.tgt.JobName, promPath)
 			}
 			existingJobs[et.tgt.JobName] = true
-			entry := map[string]any{
-				"job_name":        et.tgt.JobName,
-				"scrape_interval": interval,
-				"metrics_path":    et.tgt.Path,
-				"scheme":          et.tgt.Scheme,
-				"static_configs": []any{
-					map[string]any{
-						"targets": []any{fmt.Sprintf("%s:%d", et.tgt.Service, et.tgt.Port)},
-						"labels": map[string]any{
+			entry := promScrapeConfigYAML{
+				JobName:        et.tgt.JobName,
+				ScrapeInterval: interval,
+				MetricsPath:    et.tgt.Path,
+				Scheme:         et.tgt.Scheme,
+				StaticConfigs: []promStaticConfigYAML{
+					{
+						Targets: []string{fmt.Sprintf("%s:%d", et.tgt.Service, et.tgt.Port)},
+						Labels: map[string]string{
 							"component": "extension-" + et.extName,
 							"extension": et.extName,
 						},
@@ -301,15 +376,15 @@ func PatchPrometheusExtensionScrapes(promPath string, extensions []*ChamberExten
 				},
 			}
 			if et.tgt.Scheme == "https" {
-				entry["tls_config"] = map[string]any{
-					"ca_file":     "/etc/kubernetes/pki/ca.crt",
-					"server_name": et.tgt.Service,
+				entry.TLSConfig = &promTLSConfigYAML{
+					CAFile:     "/etc/kubernetes/pki/ca.crt",
+					ServerName: et.tgt.Service,
 				}
 			}
 			if et.tgt.AuthToken {
-				entry["authorization"] = map[string]any{
-					"type":             "Bearer",
-					"credentials_file": "/etc/kubernetes/pki/metrics-reader-token",
+				entry.Authorization = &promAuthorizationYAML{
+					Type:            "Bearer",
+					CredentialsFile: "/etc/kubernetes/pki/metrics-reader-token",
 				}
 			}
 			node, encErr := encodeValueToNode(entry)
@@ -355,9 +430,9 @@ func PatchKustomizationExtensions(kustPath string, extensionResourceFiles []stri
 			if existingCMs[cmName] {
 				continue
 			}
-			cmNode, encErr := encodeValueToNode(map[string]any{
-				"name":  cmName,
-				"files": []any{relFile},
+			cmNode, encErr := encodeValueToNode(kustomizeConfigMapGenYAML{
+				Name:  cmName,
+				Files: []string{relFile},
 			})
 			if encErr != nil {
 				return fmt.Errorf("encode configMapGenerator %q: %w", cmName, encErr)
@@ -370,12 +445,12 @@ func PatchKustomizationExtensions(kustPath string, extensionResourceFiles []stri
 }
 
 // OrderNamespacesFirst returns manifest documents with Namespace objects first, preserving relative order.
-func OrderNamespacesFirst(docs []map[string]any) []map[string]any {
+func OrderNamespacesFirst(docs []*unstructured.Unstructured) []*unstructured.Unstructured {
 	return schema.OrderNamespacesFirst(docs)
 }
 
-// SubstituteCABundleInDocs substitutes __KWOK_CA_BUNDLE__ and caBundle fields inside virtual manifest maps.
-func SubstituteCABundleInDocs(docs []map[string]any, caPEM []byte) ([]map[string]any, error) {
+// SubstituteCABundleInDocs substitutes __KWOK_CA_BUNDLE__ and caBundle fields inside virtual manifest documents.
+func SubstituteCABundleInDocs(docs []*unstructured.Unstructured, caPEM []byte) ([]*unstructured.Unstructured, error) {
 	if len(docs) == 0 {
 		return nil, nil
 	}
@@ -389,7 +464,7 @@ func SubstituteCABundleInDocs(docs []map[string]any, caPEM []byte) ([]map[string
 
 // RenderExtensionBootstrapYAML orders Namespace docs first, substitutes __KWOK_CA_BUNDLE__,
 // and serializes multi-document YAML for ext-<name>-bootstrap ConfigMap.
-func RenderExtensionBootstrapYAML(docs []map[string]any, caPEM []byte) (string, error) {
+func RenderExtensionBootstrapYAML(docs []*unstructured.Unstructured, caPEM []byte) (string, error) {
 	if len(docs) == 0 {
 		return "", nil
 	}

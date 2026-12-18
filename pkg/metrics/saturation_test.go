@@ -26,67 +26,91 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
 
-func iso(ep float64) string {
-	return time.Unix(int64(ep), 0).UTC().Format(time.RFC3339)
+func epochTime(ep float64) metav1.Time {
+	return metav1.NewTime(time.Unix(int64(ep), 0).UTC())
 }
 
-func makeNode(name, cpu, mem string, created, deleted string) map[string]any {
-	meta := map[string]any{"name": name}
-	if created != "" {
-		meta["creationTimestamp"] = created
+func epochTimePtr(ep float64) *metav1.Time {
+	t := epochTime(ep)
+	return &t
+}
+
+func int32Ptr(v int32) *int32 { return &v }
+
+func strPtr(v string) *string { return &v }
+
+func makeCond(typ string, status metav1.ConditionStatus, ep float64, reason, msg string) metav1.Condition {
+	c := metav1.Condition{Type: typ, Status: status, Reason: reason, Message: msg}
+	if ep > 0 {
+		c.LastTransitionTime = epochTime(ep)
 	}
-	if deleted != "" {
-		meta["deletionTimestamp"] = deleted
-	}
-	return map[string]any{
-		"metadata": meta,
-		"status": map[string]any{
-			"allocatable": map[string]any{"cpu": cpu, "memory": mem, "pods": "110"},
+	return c
+}
+
+func makeNode(name, cpu, mem string, createdEp, deletedEp float64) corev1.Node {
+	n := corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse(cpu),
+				corev1.ResourceMemory: resource.MustParse(mem),
+				corev1.ResourcePods:   resource.MustParse("110"),
+			},
 		},
 	}
+	if createdEp > 0 {
+		n.CreationTimestamp = epochTime(createdEp)
+	}
+	if deletedEp > 0 {
+		n.DeletionTimestamp = epochTimePtr(deletedEp)
+	}
+	return n
 }
 
-func makeWorkload(name, ns string, podSets []any, conds []any, extraMeta, extraStatus map[string]any) map[string]any {
-	meta := map[string]any{"name": name, "namespace": ns}
-	for k, v := range extraMeta {
-		meta[k] = v
-	}
-	st := map[string]any{"conditions": conds}
-	for k, v := range extraStatus {
-		st[k] = v
-	}
-	return map[string]any{
-		"metadata": meta,
-		"spec":     map[string]any{"podSets": podSets},
-		"status":   st,
-	}
-}
-
-func makePodSet(name string, count int, cpu string, tplAnns map[string]any, minCount *int) map[string]any {
-	ps := map[string]any{
-		"name":  name,
-		"count": count,
-		"template": map[string]any{
-			"metadata": map[string]any{"annotations": tplAnns},
-			"spec": map[string]any{
-				"containers": []any{
-					map[string]any{
-						"name":      "c",
-						"resources": map[string]any{"requests": map[string]any{"cpu": cpu}},
+func makePodSet(name string, count int32, cpu string, tplAnns map[string]string, minCount *int32) kueuev1beta2.PodSet {
+	return kueuev1beta2.PodSet{
+		Name:     kueuev1beta2.PodSetReference(name),
+		Count:    count,
+		MinCount: minCount,
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Annotations: tplAnns},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{
+						Name: "c",
+						Resources: corev1.ResourceRequirements{
+							Requests: corev1.ResourceList{
+								corev1.ResourceCPU: resource.MustParse(cpu),
+							},
+						},
 					},
 				},
 			},
 		},
 	}
-	if minCount != nil {
-		ps["minCount"] = *minCount
+}
+
+func makeWorkload(name, ns string, podSets []kueuev1beta2.PodSet, conds []metav1.Condition, mutate ...func(*kueuev1beta2.Workload)) kueuev1beta2.Workload {
+	wl := kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		Spec:       kueuev1beta2.WorkloadSpec{PodSets: podSets},
+		Status:     kueuev1beta2.WorkloadStatus{Conditions: conds},
 	}
-	return ps
+	for _, fn := range mutate {
+		if fn != nil {
+			fn(&wl)
+		}
+	}
+	return wl
 }
 
 func TestSnapshotD1NoAmbientKubeconfigAndLiveFailFast(t *testing.T) {
@@ -99,15 +123,28 @@ func TestSnapshotD1NoAmbientKubeconfigAndLiveFailFast(t *testing.T) {
 		t.Errorf("expected nil for missing kubeconfig, got %v", snap)
 	}
 
-	// JSON file loading works directly.
+	// JSON file loading works directly, and invalid JSON falls back to nil when no kubeconfig exists.
 	tmp := t.TempDir()
 	snapPath := filepath.Join(tmp, "snap.json")
-	raw, _ := json.Marshal(map[string]any{"nodes": []any{makeNode("n1", "4", "8Gi", "", "")}})
+	raw, err := json.Marshal(&k8sclient.ClusterSnapshot{Nodes: []corev1.Node{makeNode("n1", "4", "8Gi", 0, 0)}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(snapPath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if snap := LoadOrFetchClusterSnapshot(context.Background(), snapPath, "x", "", tmp); snap == nil {
-		t.Fatalf("expected JSON snapshot to load")
+	loaded := LoadOrFetchClusterSnapshot(context.Background(), snapPath, "x", "", tmp)
+	if loaded == nil || len(loaded.Nodes) != 1 || loaded.Nodes[0].Name != "n1" {
+		t.Fatalf("expected JSON snapshot with 1 node to load, got %+v", loaded)
+	}
+	for _, bad := range []string{`{`, `null`, `[]`, `{"capturedAtEpoch": 1}`} {
+		badPath := filepath.Join(tmp, "bad.json")
+		if err := os.WriteFile(badPath, []byte(bad), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := loadOrFetchClusterSnapshotWithError(context.Background(), badPath, "missing-ns", "", tmp); got != nil || err != nil {
+			t.Errorf("expected (nil, nil) fallback for invalid snapshot JSON %s without kubeconfig, got (%+v, %v)", bad, got, err)
+		}
 	}
 
 	// Live FetchClusterSnapshotFromClient fails fast on /api/v1/nodes error.
@@ -119,13 +156,19 @@ func TestSnapshotD1NoAmbientKubeconfigAndLiveFailFast(t *testing.T) {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{makeNode("n1", "4", "8Gi", "", "")}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{Items: []corev1.Node{makeNode("n1", "4", "8Gi", 0, 0)}})
 		case "/apis/kueue.x-k8s.io/v1beta2/workloads":
 			w.WriteHeader(http.StatusNotFound)
 		case "/apis/kueue.x-k8s.io/v1beta1/workloads":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"WorkloadList","items":[]}`))
 		case "/api/v1/pods":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{})
+		case "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(kueuev1beta2.WorkloadPriorityClassList{})
 		}
 	}))
 	defer srv.Close()
@@ -141,7 +184,7 @@ func TestSnapshotD1NoAmbientKubeconfigAndLiveFailFast(t *testing.T) {
 	}
 	failNodes = false
 	snap := FetchClusterSnapshotFromClient(context.Background(), cc)
-	if snap == nil || len(schema.SliceOfMaps(snap["nodes"])) != 1 {
+	if snap == nil || len(snap.Nodes) != 1 {
 		t.Errorf("expected live snapshot with 1 node, got %v", snap)
 	}
 }
@@ -156,50 +199,67 @@ func TestDurationD4D5D6AndCapacityM2(t *testing.T) {
 
 	// D5: requeued workload credits only post-eviction runtime, and pre-eviction Succeeded pod doesn't inflate FULL-DUR.
 	wl := makeWorkload("wl-requeue", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "40"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(110)},
-			map[string]any{"type": "Evicted", "status": "False", "lastTransitionTime": iso(150)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(190)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "40"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 110, "", ""),
+			makeCond("Evicted", metav1.ConditionFalse, 150, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 190, "Succeeded", ""),
 		},
-		nil,
-		map[string]any{"requeueState": map[string]any{"count": 1}},
+		func(w *kueuev1beta2.Workload) {
+			w.Status.RequeueState = &kueuev1beta2.RequeueState{Count: int32Ptr(1)}
+		},
 	)
-	cls := ClassifyWorkloadForSaturation(wl, nil, 100, 200)
+	cls := ClassifyWorkloadForSaturation(&wl, nil, 100, 200)
 	if cls.Outcome != "completed" || cls.EffResSec["cpu"] != 160.0 {
 		t.Errorf("D5 requeued workload: want completed cpu=160, got %+v", cls)
 	}
 
 	// D6: pre-test stale workload finished <= start_epoch -> out_of_window.
 	staleWL := makeWorkload("wl-old", "ai-lab",
-		[]any{makePodSet("main", 1, "4", nil, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(50)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(100)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", nil, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 50, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 100, "Succeeded", ""),
 		},
-		nil, nil,
 	)
-	if c := ClassifyWorkloadForSaturation(staleWL, nil, 100, 200); c.Outcome != "out_of_window" {
+	if c := ClassifyWorkloadForSaturation(&staleWL, nil, 100, 200); c.Outcome != "out_of_window" {
 		t.Errorf("D6 stale workload: want out_of_window, got %+v", c)
 	}
 
-	// M2: dynamic nodeCapacityTimeline (same-epoch last-wins, +1ms rounding, NaN/Inf/bool rejected).
-	tl := []map[string]any{
-		{"epoch": 100.0005, "capacity": map[string]any{"cpu": 4.0, "badBool": true, "badNaN": math.NaN()}},
-		{"epoch": 150.0, "capacity": map[string]any{"cpu": 99.0}}, // overridden by next same-epoch entry
-		{"epoch": 150.0, "capacity": map[string]any{"cpu": 8.0}},
+	// M2: dynamic nodeCapacityTimeline (same-epoch last-wins, +1ms rounding, bool/NaN/Inf/non-positive/ephemeral-storage rejected).
+	snapFromJSON, err := k8sclient.UnmarshalClusterSnapshot([]byte(`{
+		"nodes": [],
+		"nodeCapacityTimeline": [
+			{"epoch": 100.0005, "capacity": {"cpu": 4.0, "badBool": true, "ephemeral-storage": "100Gi"}},
+			{"epoch": 150.0, "capacity": {"cpu": 99.0}},
+			{"epoch": 150.0, "capacity": {"cpu": 8.0}}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot timeline: %v", err)
 	}
-	capSec, avgCap := IntegrateClusterCapacity(nil, 100.0, 200.0, tl)
+	snapFromJSON.NodeCapacityTimeline[0].Capacity["badNaN"] = math.NaN()
+	snapFromJSON.NodeCapacityTimeline[0].Capacity["badInf"] = math.Inf(1)
+	snapFromJSON.NodeCapacityTimeline[0].Capacity["zero"] = 0
+	snapFromJSON.NodeCapacityTimeline[0].Capacity["neg"] = -1
+	snapFromJSON.NodeCapacityTimeline[0].Capacity[string(corev1.ResourceEphemeralStorage)] = 50
+	snapFromJSON.NodeCapacityTimeline = append(snapFromJSON.NodeCapacityTimeline, k8sclient.NodeCapacityPoint{
+		Epoch:    math.NaN(),
+		Capacity: map[string]float64{"cpu": 999},
+	})
+	capSec, avgCap := IntegrateClusterCapacity(nil, 100.0, 200.0, snapFromJSON.NodeCapacityTimeline)
 	// [100,150]: 4*50=200; [150,200]: 8*50=400 -> total 600, avg 6.0
 	if math.Abs(capSec["cpu"]-600.0) > 1e-6 || math.Abs(avgCap["cpu"]-6.0) > 1e-6 {
 		t.Errorf("M2 timeline integration failed: capSec=%v avgCap=%v", capSec, avgCap)
 	}
-	if _, exists := capSec["badBool"]; exists {
-		t.Errorf("bool capacity should be rejected")
+	for _, badKey := range []string{"badBool", "badNaN", "badInf", "zero", "neg", string(corev1.ResourceEphemeralStorage)} {
+		if _, exists := capSec[badKey]; exists {
+			t.Errorf("capacity key %q should be rejected, got %v", badKey, capSec)
+		}
 	}
 
 	// M2 fallback: Node creationTimestamp/deletionTimestamp clipping.
-	nodes := []map[string]any{makeNode("n1", "4", "8Gi", iso(120), iso(180))}
+	nodes := []corev1.Node{makeNode("n1", "4", "8Gi", 120, 180)}
 	capSecN, _ := IntegrateClusterCapacity(nodes, 100.0, 200.0, nil)
 	if math.Abs(capSecN["cpu"]-240.0) > 1e-6 {
 		t.Errorf("M2 node timestamp clipping: want 240, got %v", capSecN["cpu"])
@@ -209,17 +269,18 @@ func TestDurationD4D5D6AndCapacityM2(t *testing.T) {
 func TestPerPodSetM1PartialM3AndStatesM4(t *testing.T) {
 	// M1: independent per-PodSet durations, per-PodSet infinite-duration, invalid "0" does not clear WL infinite.
 	wlM1 := makeWorkload("wl-m1", "ai-lab",
-		[]any{
-			makePodSet("short", 1, "2", map[string]any{AnnPodExecTime: "100"}, nil),
-			makePodSet("long", 1, "2", map[string]any{AnnPodExecTime: "0"}, nil), // invalid "0" preserves WL infinite!
+		[]kueuev1beta2.PodSet{
+			makePodSet("short", 1, "2", map[string]string{AnnPodExecTime: "100"}, nil),
+			makePodSet("long", 1, "2", map[string]string{AnnPodExecTime: "0"}, nil), // invalid "0" preserves WL infinite!
 		},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
 		},
-		map[string]any{"annotations": map[string]any{AnnInfiniteDuration: "true"}},
-		nil,
+		func(w *kueuev1beta2.Workload) {
+			w.Annotations = map[string]string{AnnInfiniteDuration: "true"}
+		},
 	)
-	slices := ExtractWorkloadPodSetSlices(wlM1, nil)
+	slices := ExtractWorkloadPodSetSlices(&wlM1, nil)
 	if len(slices) != 2 || slices[0].CfgDurSec == nil || *slices[0].CfgDurSec != 100 || slices[0].IsInfinite {
 		t.Fatalf("M1 short slice mismatch: %+v", slices)
 	}
@@ -228,74 +289,88 @@ func TestPerPodSetM1PartialM3AndStatesM4(t *testing.T) {
 	}
 
 	// M3: partial admission authoritative podSetAssignments count + count=0 PodSet.
-	min2 := 2
 	wlM3 := makeWorkload("wl-m3", "ai-lab",
-		[]any{
-			makePodSet("worker", 5, "1", map[string]any{AnnPodExecTime: "100"}, &min2),
+		[]kueuev1beta2.PodSet{
+			makePodSet("worker", 5, "1", map[string]string{AnnPodExecTime: "100"}, int32Ptr(2)),
 			makePodSet("empty", 0, "1", nil, nil),
 		},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(300)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 300, "Succeeded", ""),
 		},
-		nil,
-		map[string]any{
-			"admission": map[string]any{
-				"podSetAssignments": []any{
-					map[string]any{"name": "worker", "count": 4, "resourceUsage": map[string]any{"cpu": "4"}},
-					map[string]any{"name": "empty", "count": 0},
+		func(w *kueuev1beta2.Workload) {
+			w.Status.Admission = &kueuev1beta2.Admission{
+				PodSetAssignments: []kueuev1beta2.PodSetAssignment{
+					{
+						Name:          "worker",
+						Count:         int32Ptr(4),
+						ResourceUsage: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+					},
+					{
+						Name:  "empty",
+						Count: int32Ptr(0),
+					},
 				},
-			},
+			}
 		},
 	)
 	// R2 #18: GC-recovered uneven multi-wave Job (count=5, admitted=4, dur=100s, wall=200s) -> est_wave_factor = min(5/4=1.25, 2) = 1.25 -> 125s * 4 = 500 core-s!
-	clsM3 := ClassifyWorkloadForSaturation(wlM3, nil, 100, 300)
+	clsM3 := ClassifyWorkloadForSaturation(&wlM3, nil, 100, 300)
 	if clsM3.Outcome != "completed" || math.Abs(clsM3.EffResSec["cpu"]-500.0) > 1e-6 {
 		t.Errorf("M3/#18 GC-recovered uneven multi-wave: want completed cpu=500, got %+v", clsM3)
 	}
 
 	// M4: QuotaReserved=True without Admitted=True -> pending.
 	wlQR := makeWorkload("wl-qr", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
-		[]any{map[string]any{"type": "QuotaReserved", "status": "True"}},
-		nil, nil,
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
+		[]metav1.Condition{makeCond("QuotaReserved", metav1.ConditionTrue, 0, "", "")},
 	)
-	if c := ClassifyWorkloadForSaturation(wlQR, nil, 100, 200); c.Outcome != "pending" {
+	if c := ClassifyWorkloadForSaturation(&wlQR, nil, 100, 200); c.Outcome != "pending" {
 		t.Errorf("M4 QuotaReserved without Admitted: want pending, got %+v", c)
 	}
 
 	// M4: Admitted=True with only Pending pods -> admitted_pending_pods.
 	wlAP := makeWorkload("wl-ap", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		nil, nil,
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
 	)
-	pendingPod := map[string]any{"metadata": map[string]any{"name": "p1", "namespace": "ai-lab"}, "status": map[string]any{"phase": "Pending"}}
-	if c := ClassifyWorkloadForSaturation(wlAP, []map[string]any{pendingPod}, 100, 200); c.Outcome != "admitted_pending_pods" {
+	pendingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p1", Namespace: "ai-lab"},
+		Status:     corev1.PodStatus{Phase: corev1.PodPending},
+	}
+	if c := ClassifyWorkloadForSaturation(&wlAP, []*corev1.Pod{pendingPod}, 100, 200); c.Outcome != "admitted_pending_pods" {
 		t.Errorf("M4 admitted with pending pods: want admitted_pending_pods, got %+v", c)
 	}
 
 	// M4: preempted-t0-resubmit=true -> excluded_interrupted.
 	wlT0 := makeWorkload("wl-t0", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
 		nil,
-		map[string]any{"annotations": map[string]any{AnnPreemptedT0Resubmit: "true"}},
-		nil,
+		func(w *kueuev1beta2.Workload) {
+			w.Annotations = map[string]string{AnnPreemptedT0Resubmit: "true"}
+		},
 	)
-	if c := ClassifyWorkloadForSaturation(wlT0, nil, 100, 200); c.Outcome != "excluded_interrupted" {
+	if c := ClassifyWorkloadForSaturation(&wlT0, nil, 100, 200); c.Outcome != "excluded_interrupted" {
 		t.Errorf("M4 preempted-t0-resubmit: want excluded_interrupted, got %+v", c)
 	}
 
 	// M4: infra-pods accounting in full report.
-	snap := map[string]any{
-		"nodes": []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-		"pods": []any{
-			map[string]any{
-				"metadata": map[string]any{"name": "infra-1", "namespace": "infra-pods"},
-				"spec": map[string]any{
-					"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "2"}}}},
+	snap := &k8sclient.ClusterSnapshot{
+		Nodes: []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+		Pods: []corev1.Pod{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "infra-1", Namespace: "infra-pods"},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{
+						{
+							Name: "c",
+							Resources: corev1.ResourceRequirements{
+								Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+							},
+						},
+					},
 				},
-				"status": map[string]any{"phase": "Running", "startTime": iso(100)},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: epochTimePtr(100)},
 			},
 		},
 	}

@@ -20,6 +20,10 @@ import (
 	"sort"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -30,17 +34,16 @@ func resolveCQAndLQForCandidate(
 	manageJobsWithoutQueueName bool,
 ) (string, string) {
 	ns := cand.Namespace
-	rawMeta := asMap(cand.RawObj["metadata"])
-	rawLabels := asMap(rawMeta["labels"])
-	rawAnns := asMap(rawMeta["annotations"])
+	rawLabels := t0MetaScalarMap(cand.RawObj, "labels")
+	rawAnns := t0MetaScalarMap(cand.RawObj, "annotations")
 
 	tplLQ := ""
-	if len(cand.RawObj) > 0 || len(cand.MemberObjs) > 0 {
+	if t0HasObject(cand.RawObj) || len(cand.MemberObjs) > 0 {
 		for _, wfTpl := range iterCandidatePodTemplates(cand) {
-			if tMeta := asMap(wfTpl.Template["metadata"]); tMeta != nil {
+			if tMeta := schema.AsMap(wfTpl.Template["metadata"]); tMeta != nil {
 				tplLQ = firstNonEmpty(
-					strings.TrimSpace(asString(asMap(tMeta["labels"])["kueue.x-k8s.io/queue-name"])),
-					strings.TrimSpace(asString(asMap(tMeta["annotations"])["kueue.x-k8s.io/queue-name"])),
+					strings.TrimSpace(schema.FormatScalar(schema.AsMap(tMeta["labels"])["kueue.x-k8s.io/queue-name"])),
+					strings.TrimSpace(schema.FormatScalar(schema.AsMap(tMeta["annotations"])["kueue.x-k8s.io/queue-name"])),
 				)
 				if tplLQ != "" {
 					break
@@ -58,12 +61,13 @@ func resolveCQAndLQForCandidate(
 	lqName := firstNonEmpty(
 		cand.LocalQueueName,
 		execLQ,
-		asString(rawLabels["kueue.x-k8s.io/queue-name"]),
-		asString(rawAnns["kueue.x-k8s.io/queue-name"]),
+		rawLabels["kueue.x-k8s.io/queue-name"],
+		rawAnns["kueue.x-k8s.io/queue-name"],
 		tplLQ,
 	)
 
-	hasKueueSignal := lqName != "" || cqName != "" || cand.ExecInfo != nil || schema.HasKueueQueueOrDomain(cand.RawObj, lqName, false)
+	hasKueueDomain := t0HasObject(cand.RawObj) && schema.HasKueueQueueOrDomain(cand.RawObj.Object, lqName, false)
+	hasKueueSignal := lqName != "" || cqName != "" || cand.ExecInfo != nil || hasKueueDomain
 	if cand.FromWorkflowsJSON && !hasKueueSignal {
 		if schema.SystemNamespaces[cand.OrigNamespace] || !manageJobsWithoutQueueName {
 			return "", ""
@@ -71,8 +75,8 @@ func resolveCQAndLQForCandidate(
 	}
 
 	if lqName != "" && cqName == "" {
-		if lqDoc, ok := pi.LQsByKey[schema.NamespaceNameKey{Namespace: ns, Name: lqName}]; ok {
-			cqName = asString(asMap(lqDoc["spec"])["clusterQueue"])
+		if lqDoc, ok := pi.LQsByKey[schema.NamespaceNameKey{Namespace: ns, Name: lqName}]; ok && lqDoc != nil {
+			cqName = string(lqDoc.Spec.ClusterQueue)
 		}
 	}
 
@@ -80,7 +84,7 @@ func resolveCQAndLQForCandidate(
 
 	if lqName == "" && cqName != "" {
 		for _, k := range sortedLQKeys {
-			if k.Namespace == ns && asString(asMap(pi.LQsByKey[k]["spec"])["clusterQueue"]) == cqName {
+			if lqDoc := pi.LQsByKey[k]; k.Namespace == ns && lqDoc != nil && string(lqDoc.Spec.ClusterQueue) == cqName {
 				lqName = k.Name
 				break
 			}
@@ -97,7 +101,9 @@ func resolveCQAndLQForCandidate(
 		if len(nsLQs) == 1 {
 			lqName = nsLQs[0].Name
 			if cqName == "" {
-				cqName = asString(asMap(pi.LQsByKey[nsLQs[0]]["spec"])["clusterQueue"])
+				if lqDoc := pi.LQsByKey[nsLQs[0]]; lqDoc != nil {
+					cqName = string(lqDoc.Spec.ClusterQueue)
+				}
 			}
 		}
 	}
@@ -136,12 +142,12 @@ func resolvePodSetAssignmentForGroup(
 	count int,
 	reqs map[string]string,
 	placements []string,
-	cqDoc map[string]any,
+	cqDoc *kueuev1beta2.ClusterQueue,
 	pi *parsedInfra,
-	scrapedPSAs []map[string]any,
+	scrapedPSAs []kueuev1beta2.PodSetAssignment,
 	psHint string,
 	groupIndex, totalGroups int,
-) (map[string]any, bool) {
+) (kueuev1beta2.PodSetAssignment, bool) {
 	coveredToFlavors, allCQFlavors := extractCQResourceGroupFlavors(cqDoc)
 
 	firstPlaced := ""
@@ -151,25 +157,25 @@ func resolvePodSetAssignmentForGroup(
 			break
 		}
 	}
-	var sampleNode map[string]any
+	var sampleNode *corev1.Node
 	if firstPlaced != "" {
 		sampleNode = pi.Nodes[firstPlaced]
 	}
 
 	targetResources := selectTargetResources(reqs, coveredToFlavors, false)
 
-	validPSAFlavors := func(sPSA map[string]any) map[string]string {
+	validPSAFlavors := func(sPSA kueuev1beta2.PodSetAssignment) map[string]string {
 		out := map[string]string{}
-		for rk, fnVal := range asMap(sPSA["flavors"]) {
-			fn := asString(fnVal)
+		for rk, fnRef := range sPSA.Flavors {
+			fn := string(fnRef)
 			if _, ok := pi.FlavorsByName[fn]; ok {
-				out[rk] = fn
+				out[string(rk)] = fn
 			}
 		}
 		return out
 	}
 
-	psaMatchesNode := func(sPSA map[string]any) bool {
+	psaMatchesNode := func(sPSA kueuev1beta2.PodSetAssignment) bool {
 		flvs := validPSAFlavors(sPSA)
 		if len(flvs) == 0 {
 			return false
@@ -185,31 +191,31 @@ func resolvePodSetAssignmentForGroup(
 		return true
 	}
 
-	var matchedPSA map[string]any
+	var matchedPSA *kueuev1beta2.PodSetAssignment
 	if len(scrapedPSAs) > 0 {
-		for _, sPSA := range scrapedPSAs {
-			n := asString(sPSA["name"])
+		for i := range scrapedPSAs {
+			n := string(scrapedPSAs[i].Name)
 			if n != "" && (n == psHint || n == roleHash) {
-				matchedPSA = sPSA
+				matchedPSA = &scrapedPSAs[i]
 				break
 			}
 		}
 		if matchedPSA == nil && len(scrapedPSAs) == 1 {
-			matchedPSA = scrapedPSAs[0]
+			matchedPSA = &scrapedPSAs[0]
 		}
 		if matchedPSA == nil {
-			var nodeCompat []map[string]any
-			for _, sPSA := range scrapedPSAs {
-				if psaMatchesNode(sPSA) {
-					nodeCompat = append(nodeCompat, sPSA)
+			var nodeCompat []*kueuev1beta2.PodSetAssignment
+			for i := range scrapedPSAs {
+				if psaMatchesNode(scrapedPSAs[i]) {
+					nodeCompat = append(nodeCompat, &scrapedPSAs[i])
 				}
 			}
 			if len(nodeCompat) == 1 {
 				matchedPSA = nodeCompat[0]
 			} else if len(nodeCompat) > 1 {
-				var countMatches []map[string]any
+				var countMatches []*kueuev1beta2.PodSetAssignment
 				for _, sPSA := range nodeCompat {
-					if iv, ok := asIntExact(sPSA["count"]); ok && iv == count {
+					if sPSA.Count != nil && int(*sPSA.Count) == count {
 						countMatches = append(countMatches, sPSA)
 					}
 				}
@@ -219,13 +225,13 @@ func resolvePodSetAssignmentForGroup(
 			}
 		}
 		if matchedPSA == nil && len(scrapedPSAs) == totalGroups && groupIndex >= 0 && groupIndex < len(scrapedPSAs) && psaMatchesNode(scrapedPSAs[groupIndex]) {
-			matchedPSA = scrapedPSAs[groupIndex]
+			matchedPSA = &scrapedPSAs[groupIndex]
 		}
 	}
 
 	scrapedFlavors := map[string]string{}
 	if matchedPSA != nil {
-		scrapedFlavors = validPSAFlavors(matchedPSA)
+		scrapedFlavors = validPSAFlavors(*matchedPSA)
 	} else {
 		flavorsSeen := map[string]map[string]bool{}
 		for _, sPSA := range scrapedPSAs {
@@ -267,7 +273,7 @@ func resolvePodSetAssignmentForGroup(
 			}
 			if len(validPlacements) == count {
 				if ta := schema.BuildTopologyAssignment(validPlacements, topoLevels, pi.Nodes); ta != nil {
-					psa["topologyAssignment"] = ta
+					psa.TopologyAssignment = ta
 					usesTAS = true
 				}
 			}
@@ -276,36 +282,39 @@ func resolvePodSetAssignmentForGroup(
 	return psa, usesTAS
 }
 
-func firstCQFlavorDoc(cqDoc map[string]any, pi *parsedInfra) map[string]any {
+func firstCQFlavorDoc(cqDoc *kueuev1beta2.ClusterQueue, pi *parsedInfra) *kueuev1beta2.ResourceFlavor {
 	if _, all := extractCQResourceGroupFlavors(cqDoc); len(all) > 0 {
 		return pi.FlavorsByName[all[0]]
 	}
 	return nil
 }
 
-func resolveCandidateFlavorDoc(cqDoc map[string]any, pi *parsedInfra, scrapedPSAs []map[string]any, psName string) map[string]any {
-	var matched map[string]any
+func resolveCandidateFlavorDoc(cqDoc *kueuev1beta2.ClusterQueue, pi *parsedInfra, scrapedPSAs []kueuev1beta2.PodSetAssignment, psName string) *kueuev1beta2.ResourceFlavor {
+	var matched *kueuev1beta2.PodSetAssignment
 	if psName != "" {
-		for _, p := range scrapedPSAs {
-			if asString(p["name"]) == psName {
-				matched = p
+		for i := range scrapedPSAs {
+			if string(scrapedPSAs[i].Name) == psName {
+				matched = &scrapedPSAs[i]
 				break
 			}
 		}
 	}
 	if matched == nil && len(scrapedPSAs) == 1 {
-		matched = scrapedPSAs[0]
+		matched = &scrapedPSAs[0]
 	}
 	cands := scrapedPSAs
 	if matched != nil {
-		cands = []map[string]any{matched}
+		cands = []kueuev1beta2.PodSetAssignment{*matched}
 	}
 	for _, p := range cands {
-		flvs := asMap(p["flavors"])
-		if len(flvs) == 0 {
+		if len(p.Flavors) == 0 {
 			continue
 		}
-		keys := sortedMapKeys(flvs)
+		keys := make([]string, 0, len(p.Flavors))
+		for rk := range p.Flavors {
+			keys = append(keys, string(rk))
+		}
+		sort.Strings(keys)
 		sort.SliceStable(keys, func(i, j int) bool {
 			piAcc := keys[i] != "cpu" && keys[i] != "memory" && keys[i] != "pods" && keys[i] != "ephemeral-storage"
 			pjAcc := keys[j] != "cpu" && keys[j] != "memory" && keys[j] != "pods" && keys[j] != "ephemeral-storage"
@@ -315,7 +324,7 @@ func resolveCandidateFlavorDoc(cqDoc map[string]any, pi *parsedInfra, scrapedPSA
 			return keys[i] < keys[j]
 		})
 		for _, rk := range keys {
-			fn := asString(flvs[rk])
+			fn := string(p.Flavors[corev1.ResourceName(rk)])
 			if fn != "" {
 				if fDoc, ok := pi.FlavorsByName[fn]; ok {
 					return fDoc
@@ -330,7 +339,7 @@ func pickFittingNodeForPod(
 	pi *parsedInfra,
 	remNodeAlloc map[string]map[string]float64,
 	reqs map[string]string,
-	flvDoc map[string]any,
+	flvDoc *kueuev1beta2.ResourceFlavor,
 	usedNodes map[string]bool,
 	allowedTADomains map[string]map[string]bool,
 ) string {
@@ -369,10 +378,13 @@ func pickFittingNodeForPod(
 				continue
 			}
 			if p.requireTA && len(allowedTADomains) > 0 {
-				nLbls := asMap(asMap(nDoc["metadata"])["labels"])
+				var nLbls map[string]string
+				if nDoc != nil {
+					nLbls = nDoc.Labels
+				}
 				okTA := true
 				for lk, allowedVals := range allowedTADomains {
-					if !allowedVals[asString(nLbls[lk])] {
+					if !allowedVals[nLbls[lk]] {
 						okTA = false
 						break
 					}
@@ -533,8 +545,8 @@ func resolveT0PodEndEpoch(
 			}
 		}
 	}
-	if allowAnnotationFallback && effDelEp == nil && len(cand.RawObj) > 0 && !isWorkflowMarkedInfinite(cand.RawObj) {
-		if existingAnnDur, ok := schema.ExtractExistingPodExecSeconds(cand.RawObj); ok && existingAnnDur > 0 {
+	if allowAnnotationFallback && effDelEp == nil && t0HasObject(cand.RawObj) && !isWorkflowMarkedInfinite(cand.RawObj) {
+		if existingAnnDur, ok := schema.ExtractExistingPodExecSeconds(cand.RawObj.Object); ok && existingAnnDur > 0 {
 			v := opts.EffectiveStartEpoch + existingAnnDur
 			effDelEp = &v
 		}
@@ -545,23 +557,24 @@ func resolveT0PodEndEpoch(
 // isWorkflowMarkedInfinite reports whether obj is explicitly annotated as an unbounded/infinite
 // workload (at top-level metadata or across all of its pod templates), so placeholder execution
 // durations such as 864000s are not misinterpreted as finite remaining lifetimes.
-func isWorkflowMarkedInfinite(obj map[string]any) bool {
-	if obj == nil {
+func isWorkflowMarkedInfinite(obj *unstructured.Unstructured) bool {
+	if !t0HasObject(obj) {
 		return false
 	}
-	hasInfAnn := func(anns map[string]any) bool {
-		return strings.EqualFold(asString(anns["kueue-optimizer.gke.io/infinite-duration"]), "true") ||
-			strings.EqualFold(asString(anns["kueue-optimizer.gke.io/long-running-pod"]), "true")
+	hasInfAnn := func(rawObj *unstructured.Unstructured) bool {
+		anns := schema.MetaAnnotations(rawObj.Object)
+		return strings.EqualFold(schema.FormatScalar(anns["kueue-optimizer.gke.io/infinite-duration"]), "true") ||
+			strings.EqualFold(schema.FormatScalar(anns["kueue-optimizer.gke.io/long-running-pod"]), "true")
 	}
-	if hasInfAnn(schema.MetaAnnotations(obj)) {
+	if hasInfAnn(obj) {
 		return true
 	}
-	tpls := schema.IterWorkflowPodTemplates(obj, "")
+	tpls := schema.IterWorkflowPodTemplates(obj.Object, "")
 	if len(tpls) == 0 {
 		return false
 	}
 	for _, tpl := range tpls {
-		if !hasInfAnn(schema.MetaAnnotations(tpl.Template)) {
+		if !hasInfAnn(&unstructured.Unstructured{Object: tpl.Template}) {
 			return false
 		}
 	}

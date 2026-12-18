@@ -25,7 +25,11 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -33,7 +37,7 @@ import (
 
 // PrepareDeployOptions configures PrepareTmpDeployDir.
 type PrepareDeployOptions struct {
-	InitialNodes      []map[string]any
+	InitialNodes      []*corev1.Node
 	SetInitialNodes   bool
 	IncludeOverlays   bool
 	PreferClusterPKI  bool
@@ -84,7 +88,11 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	if opts.SetInitialNodes || opts.InitialNodes != nil {
 		nodesFile := filepath.Join(baseDst, "manifests", "kwok-nodes.yaml")
 		if len(opts.InitialNodes) > 0 && len(opts.InitialNodes) <= 50 {
-			if err := os.WriteFile(nodesFile, []byte(schema.DocsToPrettyYAML(opts.InitialNodes)), 0o644); err != nil {
+			nodesYAML, nErr := nodesToPrettyYAML(opts.InitialNodes)
+			if nErr != nil {
+				return "", fmt.Errorf("render kwok-nodes.yaml: %w", nErr)
+			}
+			if err := os.WriteFile(nodesFile, []byte(nodesYAML), 0o644); err != nil {
 				return "", fmt.Errorf("write kwok-nodes.yaml: %w", err)
 			}
 		} else {
@@ -169,7 +177,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 			renderedDocs := RenderExtensionHostManifests(ext, extImgs)
 			if len(renderedDocs) > 0 {
 				extRel := fmt.Sprintf("ext-%s.yaml", ext.Name)
-				if err := os.WriteFile(filepath.Join(baseDst, extRel), []byte(schema.DocsToPrettyYAML(renderedDocs)), 0o644); err != nil {
+				if err := os.WriteFile(filepath.Join(baseDst, extRel), []byte(unstructuredDocsToPrettyYAML(renderedDocs)), 0o644); err != nil {
 					return "", fmt.Errorf("write extension manifest %q: %w", extRel, err)
 				}
 				extResourceFiles = append(extResourceFiles, extRel)
@@ -180,7 +188,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 				if err := os.MkdirAll(filepath.Dir(crdPath), 0o755); err != nil {
 					return "", err
 				}
-				if err := os.WriteFile(crdPath, []byte(schema.DocsToPrettyYAML(ext.CRDDocs)), 0o644); err != nil {
+				if err := os.WriteFile(crdPath, []byte(unstructuredDocsToPrettyYAML(ext.CRDDocs)), 0o644); err != nil {
 					return "", fmt.Errorf("write extension CRDs %q: %w", crdRel, err)
 				}
 				extCRDCms = append(extCRDCms, [2]string{fmt.Sprintf("ext-%s-crds", ext.Name), crdRel})
@@ -262,7 +270,7 @@ func (m *ChamberManager) ApplyChamberManifests(ctx context.Context, dir string) 
 
 // DeployChamber stages images, prepares manifests, applies them via SSA, and waits for all
 // core + extension Deployments to become Available (with Kueue feature-gate crash auto-recovery).
-func (m *ChamberManager) DeployChamber(ctx context.Context, initialNodes []map[string]any, setInitialNodes bool) error {
+func (m *ChamberManager) DeployChamber(ctx context.Context, initialNodes []*corev1.Node, setInitialNodes bool) error {
 	if err := m.checkCancelled(ctx, "before start"); err != nil {
 		return err
 	}
@@ -382,7 +390,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		return err
 	}
 
-	var allCRDDocs, allManifestDocs []map[string]any
+	var allCRDDocs, allManifestDocs []*unstructured.Unstructured
 	var allCRDNames, allACNames []string
 	seenAC := map[string]bool{}
 	for _, ext := range m.Extensions {
@@ -399,7 +407,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 
 	if len(allCRDDocs) > 0 {
 		m.printf("==> Ensuring %d extension CRD(s) on virtual kwok-kube-apiserver...\n", len(allCRDNames))
-		if err := cc.ApplyManifestsParallel(ctx, allCRDDocs, 8, "kueue-optimizer"); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, cc, allCRDDocs, 8, "kueue-optimizer"); err != nil {
 			return err
 		}
 		if err := cc.WaitForCRDs(ctx, allCRDNames, timeout); err != nil {
@@ -423,18 +431,18 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		ordered := OrderNamespacesFirst(subbed)
 		m.printf("==> Applying %d extension virtual manifest(s) to kwok-kube-apiserver...\n", len(ordered))
 		// Apply Namespace docs first, then remaining manifests.
-		var nsDocs, restDocs []map[string]any
+		var nsDocs, restDocs []*unstructured.Unstructured
 		for _, d := range ordered {
-			if schema.AsString(d["kind"]) == "Namespace" {
+			if d != nil && d.GetKind() == "Namespace" {
 				nsDocs = append(nsDocs, d)
 			} else {
 				restDocs = append(restDocs, d)
 			}
 		}
-		if err := cc.ApplyManifestsParallel(ctx, nsDocs, 8, "kueue-optimizer"); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, cc, nsDocs, 8, "kueue-optimizer"); err != nil {
 			return err
 		}
-		if err := cc.ApplyManifestsParallel(ctx, restDocs, 8, "kueue-optimizer"); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, cc, restDocs, 8, "kueue-optimizer"); err != nil {
 			return err
 		}
 	}
@@ -446,7 +454,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 	m.printf("==> Waiting for extension AdmissionCheck(s) to become Active: %s...\n", strings.Join(allACNames, ", "))
 	waitStart := time.Now()
 	deadline := waitStart.Add(timeout)
-	lastACMap := map[string]map[string]any{}
+	lastACMap := map[string]*kueuev1beta2.AdmissionCheck{}
 	var lastListErr error
 
 	for attempt := 0; ; attempt++ {
@@ -461,18 +469,19 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		if rem > 0 && rem < reqTimeout {
 			reqTimeout = rem
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
-		items, listErr := cc.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/admissionchecks", k8sclient.FastFailRequestOptions(reqTimeout))
+		reqCtx, cancel := k8sclient.WithFastFailTimeout(ctx, reqTimeout)
+		acList := &kueuev1beta2.AdmissionCheckList{}
+		listErr := restGetNoRetry(reqCtx, cc.Kueue().KueueV1beta2().RESTClient(), "", "admissionchecks", "", &metav1.ListOptions{}, acList)
 		cancel()
 		if listErr == nil {
 			lastListErr = nil
-			lastACMap = make(map[string]map[string]any, len(items))
+			lastACMap = make(map[string]*kueuev1beta2.AdmissionCheck, len(acList.Items))
 			active := map[string]bool{}
-			for _, it := range items {
-				name := schema.MetaName(it)
-				lastACMap[name] = it
-				if schema.HasConditionTrue(it, "Active") {
-					active[name] = true
+			for i := range acList.Items {
+				ac := &acList.Items[i]
+				lastACMap[ac.Name] = ac
+				if schema.HasMetaConditionTrue(ac.Status.Conditions, kueuev1beta2.AdmissionCheckActive) {
+					active[ac.Name] = true
 				}
 			}
 			allActive := true
@@ -511,7 +520,11 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 	slices.Sort(sortedACs)
 	diagParts := make([]string, 0, len(sortedACs))
 	for _, acName := range sortedACs {
-		diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acName, schema.SummarizeObjectCondition(lastACMap[acName], "Active")))
+		detail := "missing"
+		if ac := lastACMap[acName]; ac != nil {
+			detail = schema.SummarizeMetaCondition(ac.Status.Conditions, kueuev1beta2.AdmissionCheckActive)
+		}
+		diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acName, detail))
 	}
 	if lastListErr != nil {
 		return fmt.Errorf(
@@ -549,26 +562,30 @@ func (m *ChamberManager) SyncKueueConfigurationToKWOKAPIServer(ctx context.Conte
 			return err
 		}
 	}
-	nsDoc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Namespace",
-		"metadata":   map[string]any{"name": "kueue-system"},
+	nsDoc := &corev1.Namespace{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "Namespace",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: "kueue-system"},
 	}
-	if err := cc.SSAApplyDoc(ctx, nsDoc, ""); err != nil {
+	if err := cc.SSAApply(ctx, nsDoc, ""); err != nil {
 		return err
 	}
-	cmDoc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]any{
-			"name":      "kueue-manager-config",
-			"namespace": "kueue-system",
+	cmDoc := &corev1.ConfigMap{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "ConfigMap",
 		},
-		"data": map[string]any{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kueue-manager-config",
+			Namespace: "kueue-system",
+		},
+		Data: map[string]string{
 			"controller_manager_config.yaml": cfgYAML,
 		},
 	}
-	return cc.SSAApplyDoc(ctx, cmDoc, "")
+	return cc.SSAApply(ctx, cmDoc, "")
 }
 
 // ApplyKWOKStages reads deploy/base/manifests/kwok-stages.yaml and SSA-applies all Stage docs concurrently.
@@ -593,5 +610,5 @@ func (m *ChamberManager) ApplyKWOKStages(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("parse %q: %w", stagesPath, err)
 	}
-	return cc.ApplyManifestsParallel(ctx, docs, 8, "")
+	return k8sclient.ApplySliceParallel(ctx, cc, docs, 8, "")
 }

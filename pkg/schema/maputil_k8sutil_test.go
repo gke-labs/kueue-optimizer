@@ -26,6 +26,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestMapSliceAndScalarAccessors(t *testing.T) {
@@ -61,15 +63,12 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 		t.Errorf("AsSlice(int) = %v, want nil", got)
 	}
 
-	// AsString (strictly string-only) vs AnyToString
+	// AsString (strictly string-only)
 	if AsString("hello") != "hello" || AsString(123) != "" || AsString(true) != "" || AsString(nil) != "" {
 		t.Errorf("AsString failed string-only semantics")
 	}
-	if AnyToString("hello") != "hello" || AnyToString(123) != "123" || AnyToString(nil) != "" {
-		t.Errorf("AnyToString failed")
-	}
 
-	// AsInt / AsInt64
+	// AsInt / asInt64
 	intValid := []struct {
 		in   any
 		want int64
@@ -90,16 +89,16 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 		{json.Number("12.0"), 12},
 	}
 	for _, tc := range intValid {
-		got64, ok64 := AsInt64(tc.in)
+		got64, ok64 := asInt64(tc.in)
 		got, ok := AsInt(tc.in)
 		if !ok64 || got64 != tc.want || !ok || int64(got) != tc.want {
-			t.Errorf("AsInt/AsInt64(%T %v) = (%d,%v)/(%d,%v), want %d", tc.in, tc.in, got, ok, got64, ok64, tc.want)
+			t.Errorf("AsInt/asInt64(%T %v) = (%d,%v)/(%d,%v), want %d", tc.in, tc.in, got, ok, got64, ok64, tc.want)
 		}
 	}
 	intInvalid := []any{nil, true, false, "42", math.NaN(), math.Inf(1), math.Inf(-1), uint64(math.MaxUint64), float64(1e30), json.Number("bad")}
 	for _, in := range intInvalid {
-		if _, ok := AsInt64(in); ok {
-			t.Errorf("AsInt64(%T %v) expected false", in, in)
+		if _, ok := asInt64(in); ok {
+			t.Errorf("asInt64(%T %v) expected false", in, in)
 		}
 		if _, ok := AsInt(in); ok {
 			t.Errorf("AsInt(%T %v) expected false", in, in)
@@ -147,12 +146,11 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 	meta["namespace"] = "team-a"
 	EnsureMap(meta, "labels")["app"] = "train"
 	EnsureMap(meta, "annotations")["note"] = "ok"
-	if MetaName(root) != "wl-1" || MetaNamespace(root) != "team-a" ||
-		AsString(MetaLabels(root)["app"]) != "train" || AsString(MetaAnnotations(root)["note"]) != "ok" {
+	if AsString(MetaLabels(root)["app"]) != "train" || AsString(MetaAnnotations(root)["note"]) != "ok" {
 		t.Errorf("Meta helpers returned unexpected values on %+v", root)
 	}
-	if MetaName(nil) != "" || MetaNamespace(nil) != "" || MetaLabels(nil) != nil || MetaAnnotations(nil) != nil {
-		t.Errorf("Meta helpers on nil should return zero values")
+	if MetaLabels(nil) != nil || MetaAnnotations(nil) != nil {
+		t.Errorf("Meta helpers on nil should return nil")
 	}
 
 	// SortedKeys
@@ -162,7 +160,7 @@ func TestMapSliceAndScalarAccessors(t *testing.T) {
 }
 
 func TestDeepCopyAndComputeMedian(t *testing.T) {
-	if DeepCopyMap(nil) != nil || DeepCopySlice(nil) != nil || DeepCopy(nil) != nil {
+	if DeepCopyMap(nil) != nil || deepCopySlice(nil) != nil || DeepCopy(nil) != nil {
 		t.Fatalf("DeepCopy should preserve nil")
 	}
 	orig := map[string]any{
@@ -359,115 +357,31 @@ func TestIsFailedFinishCondition(t *testing.T) {
 	}
 }
 
-func TestK8sConditionOrderOwnerAndJobSetDedupHelpers(t *testing.T) {
+func TestK8sConditionAndOrderNamespacesHelpers(t *testing.T) {
 	cq := map[string]any{
 		"kind":     "ClusterQueue",
 		"metadata": map[string]any{"name": "cq1"},
 		"status": map[string]any{
 			"conditions": []any{
 				map[string]any{"type": "Active", "status": "False", "reason": "FlavorNotFound", "message": "missing rf1"},
+				map[string]any{"type": "Established", "status": "True"},
 			},
 		},
 	}
-	if GetCondition(cq, "Active") == nil || GetCondition(cq, "Missing") != nil {
-		t.Fatalf("GetCondition mismatch")
-	}
-	if HasConditionTrue(cq, "Active") || !HasConditionStatus(cq, "Active", "False") {
-		t.Fatalf("HasConditionTrue/HasConditionStatus mismatch")
-	}
-	if got := SummarizeObjectCondition(cq, "Active"); got != "status=False, reason=FlavorNotFound, message=missing rf1" {
-		t.Errorf("SummarizeObjectCondition = %q", got)
-	}
-	if got := SummarizeObjectCondition(cq, "Ready"); got != "Ready condition not yet reported" {
-		t.Errorf("SummarizeObjectCondition(absent) = %q", got)
-	}
-	if got := SummarizeObjectCondition(nil, "Active"); got != "missing" {
-		t.Errorf("SummarizeObjectCondition(nil) = %q", got)
+	if HasConditionTrue(cq, "Active") || !HasConditionTrue(cq, "Established") || HasConditionTrue(cq, "Missing") || HasConditionTrue(nil, "Active") || HasConditionTrue(cq, "") {
+		t.Fatalf("HasConditionTrue mismatch")
 	}
 
 	// OrderNamespacesFirst
-	docs := []map[string]any{
-		{"kind": "ConfigMap", "metadata": map[string]any{"name": "cm1"}},
-		{"kind": "Namespace", "metadata": map[string]any{"name": "ns1"}},
-		{"kind": "Pod", "metadata": map[string]any{"name": "p1"}},
-		{"kind": "Namespace", "metadata": map[string]any{"name": "ns2"}},
+	docs := []*unstructured.Unstructured{
+		{Object: map[string]any{"kind": "ConfigMap", "metadata": map[string]any{"name": "cm1"}}},
+		{Object: map[string]any{"kind": "Namespace", "metadata": map[string]any{"name": "ns1"}}},
+		{Object: map[string]any{"kind": "Pod", "metadata": map[string]any{"name": "p1"}}},
+		{Object: map[string]any{"kind": "Namespace", "metadata": map[string]any{"name": "ns2"}}},
 	}
 	ordered := OrderNamespacesFirst(docs)
-	gotNames := []string{MetaName(ordered[0]), MetaName(ordered[1]), MetaName(ordered[2]), MetaName(ordered[3])}
+	gotNames := []string{ordered[0].GetName(), ordered[1].GetName(), ordered[2].GetName(), ordered[3].GetName()}
 	if !slices.Equal(gotNames, []string{"ns1", "ns2", "cm1", "p1"}) {
 		t.Errorf("OrderNamespacesFirst = %v", gotNames)
-	}
-
-	// OwnerRefNames & JobSet Workload deduplication
-	jsWL := map[string]any{
-		"metadata": map[string]any{
-			"name":      "jobset-js1-abc",
-			"namespace": "ai",
-			"ownerReferences": []any{
-				map[string]any{"kind": "JobSet", "name": "js1"},
-			},
-		},
-	}
-	childByMeta := map[string]any{
-		"metadata": map[string]any{
-			"name":      "job-js1-worker-0",
-			"namespace": "ai",
-			"labels":    map[string]any{"jobset.sigs.k8s.io/jobset-name": "js1"},
-			"ownerReferences": []any{
-				map[string]any{"kind": "Job", "name": "js1-worker-0"},
-			},
-		},
-	}
-	childByPodSetTpl := map[string]any{
-		"metadata": map[string]any{
-			"name":      "job-js1-worker-1",
-			"namespace": "ai",
-			"ownerReferences": []any{
-				map[string]any{"kind": "Job", "name": "js1-worker-1"},
-			},
-		},
-		"spec": map[string]any{
-			"podSets": []any{
-				map[string]any{
-					"name": "main",
-					"template": map[string]any{
-						"metadata": map[string]any{
-							"labels": map[string]any{"jobset.sigs.k8s.io/jobset-name": "js1"},
-						},
-					},
-				},
-			},
-		},
-	}
-	otherNSChild := map[string]any{
-		"metadata": map[string]any{
-			"name":      "job-js1-other-ns",
-			"namespace": "other",
-			"labels":    map[string]any{"jobset.sigs.k8s.io/jobset-name": "js1"},
-		},
-	}
-
-	if got := OwnerRefNames(jsWL, "JobSet"); !slices.Equal(got, []string{"js1"}) {
-		t.Errorf("OwnerRefNames(JobSet) = %v", got)
-	}
-	if len(OwnerRefNames(jsWL, "Job")) != 0 || !HasOwnerRefKind(jsWL, "JobSet") || HasOwnerRefKind(jsWL, "Job") {
-		t.Errorf("OwnerRef helpers failed")
-	}
-
-	jsSet := BuildJobSetWorkloadNamespaceSet([]map[string]any{jsWL, childByMeta, childByPodSetTpl, otherNSChild})
-	if !jsSet[NamespaceNameKey{Namespace: "ai", Name: "js1"}] || len(jsSet) != 1 {
-		t.Fatalf("BuildJobSetWorkloadNamespaceSet = %+v", jsSet)
-	}
-	if IsChildJobWorkloadOfTrackedJobSet(jsWL, jsSet) {
-		t.Errorf("parent JobSet Workload must not be treated as child")
-	}
-	if !IsChildJobWorkloadOfTrackedJobSet(childByMeta, jsSet) {
-		t.Errorf("child Workload with metadata.labels should be detected")
-	}
-	if !IsChildJobWorkloadOfTrackedJobSet(childByPodSetTpl, jsSet) {
-		t.Errorf("child Workload with podSet template label should be detected")
-	}
-	if IsChildJobWorkloadOfTrackedJobSet(otherNSChild, jsSet) {
-		t.Errorf("Workload in different namespace must not match")
 	}
 }

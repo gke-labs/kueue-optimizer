@@ -25,6 +25,10 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -190,16 +194,26 @@ func buildStartScraperOptions(
 }
 
 func countClusterQueueDocs(bundle *ScenarioBundle) int {
+	if bundle == nil {
+		return 0
+	}
 	n := 0
 	for _, d := range bundle.PrereqAndQueueDocs {
-		if asString(d["kind"]) == "ClusterQueue" {
-			n++
+		switch obj := d.(type) {
+		case *kueuev1beta2.ClusterQueue:
+			if obj != nil {
+				n++
+			}
+		case *unstructured.Unstructured:
+			if obj != nil && obj.GetKind() == "ClusterQueue" {
+				n++
+			}
 		}
 	}
 	return n
 }
 
-func loadDefaultChamberKWOKNodes(rootDir string) []map[string]any {
+func loadDefaultChamberKWOKNodes(rootDir string) []*corev1.Node {
 	if strings.TrimSpace(rootDir) == "" {
 		return nil
 	}
@@ -212,10 +226,12 @@ func loadDefaultChamberKWOKNodes(rootDir string) []map[string]any {
 	if err != nil {
 		return nil
 	}
-	var out []map[string]any
+	var out []*corev1.Node
 	for _, d := range docs {
-		if asString(d["kind"]) == "Node" {
-			out = append(out, d)
+		if d != nil && d.GetKind() == "Node" {
+			if node, err := schema.FromUnstructured[corev1.Node](d); err == nil && node != nil {
+				out = append(out, node)
+			}
 		}
 	}
 	return out

@@ -17,17 +17,18 @@ package runner
 import (
 	"sort"
 	"strconv"
-	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func buildInitialInfraPods(
-	qualifyingInitialPods []schema.InitialPodEntry,
+	qualifyingInitialPods []schema.ScrapedPodEntry,
 	claimedPodIndices map[int]bool,
 	opts initialBuildOptions,
-	nodesByName map[string]map[string]any,
+	nodesByName map[string]*corev1.Node,
 ) []InitialPodSpec {
 	var initialInfraPods []InitialPodSpec
 	usedNames := map[string]bool{}
@@ -36,12 +37,11 @@ func buildInitialInfraPods(
 			continue
 		}
 		remCompressed, isInf, execStr := computeCompressedPodDuration(opts.EffectiveStartEpoch, pe.DeleteEpoch, opts)
-		placement := asString(pe.Payload["placement"])
+		placement := t0PodPlacement(pe.Payload)
 		reqs := extractPodResourceRequests(pe.Payload)
-		isAgg := isAggregatedUnmanagedPodPayload(pe.Payload)
-		aggCount := 1
-		if isAgg {
-			aggCount = max(1, asInt(pe.Payload["aggregatedPodCount"], 1))
+		aggCount, isAgg := aggregatedPodCount(pe.Payload)
+		if !isAgg {
+			aggCount = 1
 		}
 		k8sPodName := allocateK8sName(pe.PodName, usedNames, "p", true)
 		pAnns := map[string]string{
@@ -110,7 +110,7 @@ func buildInitialWorkloadsAndPods(
 				scheduledNotAdmittedOwners[okKey] = true
 			}
 			if sw.ObjectKind == "Pod" {
-				if pgN := getPodMetaAnnotationOrLabel(asMap(sw.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
+				if pgN := getPodMetaAnnotationOrLabel(sw.Manifest, "kueue.x-k8s.io/pod-group-name"); pgN != "" {
 					scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: sw.Namespace, Name: pgN}] = true
 				}
 			}
@@ -201,41 +201,37 @@ func buildInitialWorkloadsAndPods(
 	}
 
 	// Resolve latest pre-start Pod Update payloads before filtering qualifying initial running pods.
-	var resolvedPodIncs []schema.InitialPodEntry
+	var resolvedPodIncs []schema.ScrapedPodEntry
 	if len(pi.PodIncarnations) > 0 {
 		if len(pi.PodUpdateHistory) > 0 {
 			podUpdCutoff := max(opts.EffectiveStartEpoch, opts.windowAnchorEpoch()+opts.InitialWindowSec) + 1e-6
-			resolvedPodIncs = make([]schema.InitialPodEntry, 0, len(pi.PodIncarnations))
+			resolvedPodIncs = make([]schema.ScrapedPodEntry, 0, len(pi.PodIncarnations))
 			for _, inc := range pi.PodIncarnations {
 				effPl := inc.Payload
 				if hist := pi.PodUpdateHistory[podUpdateKey{Namespace: inc.Namespace, PodName: inc.PodName, StartEpoch: inc.EvEpoch}]; len(hist) > 0 {
-					var latestPl map[string]any
+					var latestPl *schema.ScrapedPodPayload
 					for _, sample := range hist {
 						if sample.Epoch <= podUpdCutoff {
 							latestPl = sample.Payload
 						}
 					}
 					if latestPl != nil {
-						merged := copyStringAnyMap(latestPl)
-						if asString(merged["schedulingTime"]) == "" && inc.Payload["schedulingTime"] != nil {
-							merged["schedulingTime"] = inc.Payload["schedulingTime"]
+						merged := *latestPl
+						if merged.SchedulingTime == "" && inc.Payload != nil {
+							merged.SchedulingTime = inc.Payload.SchedulingTime
 						}
-						if asString(merged["firstNoticeTime"]) == "" && inc.Payload["firstNoticeTime"] != nil {
-							merged["firstNoticeTime"] = inc.Payload["firstNoticeTime"]
+						if merged.FirstNoticeTime == "" && inc.Payload != nil {
+							merged.FirstNoticeTime = inc.Payload.FirstNoticeTime
 						}
-						if strings.TrimSpace(asString(merged["namespace"])) == "" &&
-							strings.TrimSpace(asString(asMap(merged["metadata"])["namespace"])) == "" {
-							if origNS := firstNonEmpty(
-								strings.TrimSpace(asString(inc.Payload["namespace"])),
-								strings.TrimSpace(asString(asMap(inc.Payload["metadata"])["namespace"])),
-							); origNS != "" {
-								merged["namespace"] = origNS
+						if t0PodOrigNamespace(&merged) == "" {
+							if origNS := t0PodOrigNamespace(inc.Payload); origNS != "" {
+								merged.Namespace = origNS
 							}
 						}
-						effPl = merged
+						effPl = &merged
 					}
 				}
-				resolvedPodIncs = append(resolvedPodIncs, schema.InitialPodEntry{
+				resolvedPodIncs = append(resolvedPodIncs, schema.ScrapedPodEntry{
 					Namespace:   inc.Namespace,
 					PodName:     inc.PodName,
 					EvEpoch:     inc.EvEpoch,
@@ -249,10 +245,10 @@ func buildInitialWorkloadsAndPods(
 	}
 
 	iwCopy := opts.InitialWindowSec
-	qualifyingInitialPods, expiredInitialPodsCount, err := schema.FilterInitialRunningPods(
+	qualifyingInitialPods, expiredInitialPodsCount, err := schema.FilterInitialScrapedPods(
 		pi.PodNewEvents,
 		pi.PodDeleteEpochs,
-		schema.FilterInitialRunningPodsOptions{
+		schema.FilterInitialScrapedPodsOptions{
 			T0Epoch:                       opts.windowAnchorEpoch(),
 			EffectiveStartEpoch:           opts.EffectiveStartEpoch,
 			InitialWindowSec:              &iwCopy,
@@ -286,17 +282,21 @@ func buildInitialWorkloadsAndPods(
 	remNodeAlloc := make(map[string]map[string]float64, len(pi.Nodes))
 	for _, nName := range sortedMapKeys(pi.Nodes) {
 		nDoc := pi.Nodes[nName]
-		alloc := asMap(asMap(nDoc["status"])["allocatable"])
-		rem := make(map[string]float64, len(alloc))
-		for rk, rv := range alloc {
-			rem[rk] = schema.ParseK8sQuantity(rv, rk)
+		if nDoc == nil {
+			remNodeAlloc[nName] = map[string]float64{}
+			continue
+		}
+		rem := make(map[string]float64, len(nDoc.Status.Allocatable))
+		for rk, qty := range nDoc.Status.Allocatable {
+			name := string(rk)
+			rem[name] = schema.QuantityToStandardFloat(qty, name)
 		}
 		remNodeAlloc[nName] = rem
 	}
 	for _, pe := range qualifyingInitialPods {
-		plc := asString(pe.Payload["placement"])
-		if nodeRem, ok := remNodeAlloc[plc]; ok {
-			for rk, rv := range asMap(pe.Payload["resourceRequest"]) {
+		plc := t0PodPlacement(pe.Payload)
+		if nodeRem, ok := remNodeAlloc[plc]; ok && pe.Payload != nil {
+			for rk, rv := range pe.Payload.ResourceRequest {
 				nodeRem[rk] -= schema.ParseK8sQuantity(rv, rk)
 			}
 		}
@@ -326,9 +326,9 @@ func buildInitialWorkloadsAndPods(
 	nextResubSeq := 100000
 	for cIdx, cand := range activeCandidates {
 		lqName, cqName := resolveCQAndLQForCandidate(cand, pi, opts.ManageJobsWithoutQueueName)
-		candPods := append([]schema.InitialPodEntry(nil), matchedPodsByCand[cIdx]...)
+		candPods := append([]schema.ScrapedPodEntry(nil), matchedPodsByCand[cIdx]...)
 
-		if cand.Kind == "Deployment" && cand.FromWorkflowsJSON && len(cand.RawObj) > 0 && lqName != "" && cqName != "" {
+		if cand.Kind == "Deployment" && cand.FromWorkflowsJSON && t0HasObject(cand.RawObj) && lqName != "" && cqName != "" {
 			idep, err := bootstrapInitialDeployment(cand, candPods, lqName, cqName, pi, remNodeAlloc, opts)
 			if err != nil {
 				return nil, nil, nil, nil, 0, err
@@ -340,8 +340,8 @@ func buildInitialWorkloadsAndPods(
 			continue
 		}
 
-		if cand.Kind == "LeaderWorkerSet" && len(cand.RawObj) > 0 {
-			if lwsSpec := asMap(cand.RawObj["spec"]); lwsSpec != nil && lwsSpec["replicas"] != nil {
+		if cand.Kind == "LeaderWorkerSet" && t0HasObject(cand.RawObj) {
+			if lwsSpec := schema.AsMap(cand.RawObj.Object["spec"]); lwsSpec != nil && lwsSpec["replicas"] != nil {
 				if _, err := parseBoundedLWSReplicas(lwsSpec["replicas"], cand.Namespace, cand.Name, 1); err != nil {
 					return nil, nil, nil, nil, 0, err
 				}

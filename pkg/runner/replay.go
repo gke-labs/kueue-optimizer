@@ -25,6 +25,8 @@ import (
 	"strings"
 	"time"
 
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -58,7 +60,7 @@ func (s *singleClusterReplayState) pollCluster(ctx context.Context, now time.Tim
 		WorkloadNamespaces:    s.bundle.WorkloadNamespaces,
 		IncludeKueueWorkloads: true,
 	})
-	var rawOv []map[string]any
+	var rawOv []*kueuev1beta2.Workload
 	if canReuseSnapRawWorkloads(snap) {
 		rawOv = snap.RawWorkloads
 	}
@@ -148,7 +150,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 
 	s := newSingleClusterReplayState(mgr, bundle, opts)
 	if opts.EnableWatchCache && mgr.WatchCache() == nil {
-		if cc := mgr.ChamberClient(); cc != nil && cc.Clientset() != nil && cc.Dynamic() != nil {
+		if cc := mgr.ChamberClient(); cc != nil && cc.Clientset() != nil && cc.Kueue() != nil && cc.Dynamic() != nil {
 			if wc, wcErr := k8sclient.NewClusterWatchCache(cc, true); wcErr == nil {
 				if wc.Start(ctx, 5*time.Second) == nil {
 					mgr.SetWatchCache(wc)
@@ -571,7 +573,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		s.syncServingWorkloads(ctx, nil, nil, nil)
 	}
 
-	retiredList := make([]map[string]any, 0, len(s.retiredServingWorkloads))
+	retiredList := make([]kueuev1beta2.Workload, 0, len(s.retiredServingWorkloads))
 	for _, doc := range s.retiredServingWorkloads {
 		retiredList = append(retiredList, doc)
 	}

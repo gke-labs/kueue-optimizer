@@ -14,29 +14,11 @@
 
 package metrics
 
-import (
-	"math"
-	"strconv"
-	"strings"
-
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
-)
+import "github.com/gke-labs/kueue-optimizer/pkg/schema"
 
 func defaultNamespace(ns string) string {
 	if ns == "" {
 		return schema.DefaultNamespace
 	}
 	return ns
-}
-
-func parseFloatAny(v any) (float64, bool) {
-	if f, ok := schema.AsFloat64(v); ok {
-		return f, true
-	}
-	if s, ok := v.(string); ok {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return f, true
-		}
-	}
-	return 0, false
 }

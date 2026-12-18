@@ -21,6 +21,9 @@ import (
 	"io"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -179,23 +182,29 @@ func initMultiKueueChamber(
 	return nil
 }
 
-func inspectActiveObjects[K comparable](
-	ctx context.Context,
-	client *k8sclient.ChamberClient,
-	resource string,
+func mkLastMetaCondition(conds []metav1.Condition, condType string) *metav1.Condition {
+	for i := len(conds) - 1; i >= 0; i-- {
+		if conds[i].Type == condType {
+			return &conds[i]
+		}
+	}
+	return nil
+}
+
+func inspectActiveObjects[T any, K comparable](
 	wanted map[K]bool,
-	keyOf func(map[string]any) (K, bool),
+	items []T,
+	keyOf func(*T) (K, bool),
+	condsOf func(*T) []metav1.Condition,
 	labelOf func(K) string,
 ) map[string]string {
 	if len(wanted) == 0 {
 		return nil
 	}
-	byKey := make(map[K]map[string]any)
-	if items, err := client.ListItems(ctx, kueueAPI+"/"+resource, k8sclient.DefaultRequestOptions()); err == nil {
-		for _, obj := range items {
-			if k, ok := keyOf(obj); ok {
-				byKey[k] = obj
-			}
+	byKey := make(map[K]*T, len(items))
+	for i := range items {
+		if k, ok := keyOf(&items[i]); ok {
+			byKey[k] = &items[i]
 		}
 	}
 	details := make(map[string]string)
@@ -206,15 +215,16 @@ func inspectActiveObjects[K comparable](
 			details[lbl] = "not found"
 			continue
 		}
-		if schema.HasConditionTrue(obj, "Active") {
+		conds := condsOf(obj)
+		if schema.HasMetaConditionTrue(conds, "Active") {
 			continue
 		}
-		if cond := schema.GetCondition(obj, "Active"); cond != nil {
-			msg := asString(cond["message"])
+		if cond := mkLastMetaCondition(conds, "Active"); cond != nil {
+			msg := cond.Message
 			if len(msg) > 200 {
 				msg = msg[:200]
 			}
-			details[lbl] = fmt.Sprintf("status=%q, reason=%q, message=%q", asString(cond["status"]), asString(cond["reason"]), msg)
+			details[lbl] = fmt.Sprintf("status=%q, reason=%q, message=%q", string(cond.Status), cond.Reason, msg)
 		} else {
 			details[lbl] = "Active condition not yet reported"
 		}
@@ -236,21 +246,7 @@ func waitForFederationActive(
 		timeout = 120 * time.Second
 	}
 	client := mgr.ChamberClient()
-	nameKey := func(obj map[string]any) (string, bool) {
-		n := schema.MetaName(obj)
-		return n, n != ""
-	}
-	lqKey := func(obj map[string]any) ([2]string, bool) {
-		n := schema.MetaName(obj)
-		if n == "" {
-			return [2]string{}, false
-		}
-		ns := schema.MetaNamespace(obj)
-		if ns == "" {
-			ns = "default"
-		}
-		return [2]string{ns, n}, true
-	}
+	kueueClient := client.Kueue().KueueV1beta2()
 	idLabel := func(s string) string { return s }
 	lqLabel := func(k [2]string) string { return k[0] + "/" + k[1] }
 
@@ -258,17 +254,70 @@ func waitForFederationActive(
 	return pollUntil(ctx, timeout, 350*time.Millisecond, nil,
 		func() (bool, error) {
 			missing := make(map[string]map[string]string)
-			if m := inspectActiveObjects(ctx, client, "multikueueclusters", clusters, nameKey, idLabel); len(m) > 0 {
-				missing["multikueueclusters"] = m
+			if len(clusters) > 0 {
+				var items []kueuev1beta2.MultiKueueCluster
+				if list, err := kueueClient.MultiKueueClusters().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+					items = list.Items
+				}
+				if m := inspectActiveObjects(
+					clusters, items,
+					func(o *kueuev1beta2.MultiKueueCluster) (string, bool) { return o.Name, o.Name != "" },
+					func(o *kueuev1beta2.MultiKueueCluster) []metav1.Condition { return o.Status.Conditions },
+					idLabel,
+				); len(m) > 0 {
+					missing["multikueueclusters"] = m
+				}
 			}
-			if m := inspectActiveObjects(ctx, client, "admissionchecks", admissionChecks, nameKey, idLabel); len(m) > 0 {
-				missing["admissionchecks"] = m
+			if len(admissionChecks) > 0 {
+				var items []kueuev1beta2.AdmissionCheck
+				if list, err := kueueClient.AdmissionChecks().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+					items = list.Items
+				}
+				if m := inspectActiveObjects(
+					admissionChecks, items,
+					func(o *kueuev1beta2.AdmissionCheck) (string, bool) { return o.Name, o.Name != "" },
+					func(o *kueuev1beta2.AdmissionCheck) []metav1.Condition { return o.Status.Conditions },
+					idLabel,
+				); len(m) > 0 {
+					missing["admissionchecks"] = m
+				}
 			}
-			if m := inspectActiveObjects(ctx, client, "clusterqueues", clusterQueues, nameKey, idLabel); len(m) > 0 {
-				missing["clusterqueues"] = m
+			if len(clusterQueues) > 0 {
+				var items []kueuev1beta2.ClusterQueue
+				if list, err := kueueClient.ClusterQueues().List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+					items = list.Items
+				}
+				if m := inspectActiveObjects(
+					clusterQueues, items,
+					func(o *kueuev1beta2.ClusterQueue) (string, bool) { return o.Name, o.Name != "" },
+					func(o *kueuev1beta2.ClusterQueue) []metav1.Condition { return o.Status.Conditions },
+					idLabel,
+				); len(m) > 0 {
+					missing["clusterqueues"] = m
+				}
 			}
-			if m := inspectActiveObjects(ctx, client, "localqueues", localQueues, lqKey, lqLabel); len(m) > 0 {
-				missing["localqueues"] = m
+			if len(localQueues) > 0 {
+				var items []kueuev1beta2.LocalQueue
+				if list, err := kueueClient.LocalQueues(metav1.NamespaceAll).List(ctx, metav1.ListOptions{}); err == nil && list != nil {
+					items = list.Items
+				}
+				if m := inspectActiveObjects(
+					localQueues, items,
+					func(o *kueuev1beta2.LocalQueue) ([2]string, bool) {
+						if o.Name == "" {
+							return [2]string{}, false
+						}
+						ns := o.Namespace
+						if ns == "" {
+							ns = "default"
+						}
+						return [2]string{ns, o.Name}, true
+					},
+					func(o *kueuev1beta2.LocalQueue) []metav1.Condition { return o.Status.Conditions },
+					lqLabel,
+				); len(m) > 0 {
+					missing["localqueues"] = m
+				}
 			}
 			lastMissing = missing
 			return len(missing) == 0, nil

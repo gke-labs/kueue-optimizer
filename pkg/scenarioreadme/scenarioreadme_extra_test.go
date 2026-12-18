@@ -173,3 +173,109 @@ func TestHistogramRenderersEdgeCases(t *testing.T) {
 		t.Errorf("expected hour-formatted bucket labels for >= 3600s span:\n%s", hrH)
 	}
 }
+
+func TestTypedInfraLegacyFieldsRawQuantitiesAndPodMetadata(t *testing.T) {
+	t0 := "2026-08-01T00:00:00Z"
+	tHalf := "2026-08-01T00:00:00.5Z"
+	tDel := "2026-08-01T00:00:20Z"
+	scDir := filepath.Join(t.TempDir(), "typed-infra-edge")
+	if err := os.MkdirAll(scDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	n0 := makeTestNode("n-0", "16", "6144Gi", "110", nil, map[string]string{"pool": "a"})
+	writeJSONL(t, filepath.Join(scDir, "infra.json"), []map[string]any{
+		{"timestamp": t0, "eventType": "New", "payload": n0},
+		// Initial-window Update merges labels while preserving capacity/allocatable.
+		{"timestamp": tHalf, "eventType": "Update", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Node",
+			"metadata": map[string]any{"name": "n-0", "labels": map[string]any{"extra": "yes"}},
+		}},
+		// Legacy Cohort spec.parent and decimal weight "0.5" (must not canonicalize to "500m").
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta1", "kind": "Cohort",
+			"metadata": map[string]any{"name": "cohort-child"},
+			"spec": map[string]any{
+				"parent":      "cohort-root",
+				"fairSharing": map[string]any{"weight": "0.5"},
+			},
+		}},
+		// Legacy ClusterQueue spec.cohort, scalar borrowWithinCohort, "0Gi" lendingLimit, and omitted nominalQuota.
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta1", "kind": "ClusterQueue",
+			"metadata": map[string]any{"name": "cq-legacy"},
+			"spec": map[string]any{
+				"cohort":      "cohort-child",
+				"fairSharing": map[string]any{"weight": "1.2"},
+				"preemption": map[string]any{
+					"withinClusterQueue":  "LowerPriority",
+					"reclaimWithinCohort": "Any",
+					"borrowWithinCohort":  "LowerPriority",
+				},
+				"resourceGroups": []any{map[string]any{
+					"flavors": []any{map[string]any{
+						"name": "f1",
+						"resources": []any{
+							map[string]any{"name": "memory", "nominalQuota": "6144Gi", "lendingLimit": "0Gi"},
+							map[string]any{"name": "cpu"},
+						},
+					}},
+				}},
+			},
+		}},
+		// Pod record with both metadata and top-level name/namespace: metadata wins.
+		{"timestamp": t0, "eventType": "New", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Pod",
+			"name": "top-name", "namespace": "top-ns",
+			"metadata":        map[string]any{"name": "meta-name", "namespace": "meta-ns"},
+			"placement":       "n-0",
+			"schedulingTime":  t0,
+			"resourceRequest": map[string]any{"cpu": "2", "memory": "4Gi"},
+		}},
+		{"timestamp": tDel, "eventType": "Deleted", "payload": map[string]any{
+			"apiVersion": "v1", "kind": "Pod",
+			"name": "top-name", "namespace": "top-ns",
+			"metadata": map[string]any{"name": "meta-name", "namespace": "meta-ns"},
+		}},
+	})
+	writeJSONL(t, filepath.Join(scDir, "workflows.json"), nil)
+	writeJSONL(t, filepath.Join(scDir, "execution-time.json"), nil)
+
+	a, err := AnalyzeScenario(scDir)
+	if err != nil {
+		t.Fatalf("AnalyzeScenario: %v", err)
+	}
+	if got := a.NodesByName["n-0"].Labels["extra"]; got != "yes" {
+		t.Errorf("node update failed to merge label extra: %v", a.NodesByName["n-0"].Labels)
+	}
+	if a.InitNSCounts["meta-ns"] != 1 || a.InitNSCounts["top-ns"] != 0 {
+		t.Errorf("expected metadata.namespace to take precedence over top-level namespace, got %v", a.InitNSCounts)
+	}
+	if len(a.InitPodLifetimes) != 1 || math.Abs(a.InitPodLifetimes[0]-20.0) > 1e-6 {
+		t.Errorf("expected Deleted event to match metadata.name/namespace pod with 20s lifetime, got %v", a.InitPodLifetimes)
+	}
+
+	md, err := GenerateReadmeForScenario(scDir)
+	if err != nil {
+		t.Fatalf("GenerateReadmeForScenario: %v", err)
+	}
+	for _, want := range []string{
+		"| `cohort-child` | Yes | `cohort-root` | `0.5` | **1** (`cq-legacy`) |",
+		"| `cq-legacy` | `cohort-child` | `BestEffortFIFO` | `1.2` | `f1` |",
+		"lend: `memory=0Gi`",
+		"`LowerPriority` / `Any` / `LowerPriority`",
+		"`6144Gi`",
+	} {
+		if !strings.Contains(md, want) {
+			t.Errorf("README missing expected %q", want)
+		}
+	}
+	rg := extractRGTotalsWithRaw(a.CQsByName["cq-legacy"].Spec.ResourceGroups, a.rawCQs["cq-legacy"].resourceGroups)
+	if _, hasCPU := rg.NomTotals["cpu"]; hasCPU {
+		t.Errorf("omitted nominalQuota for cpu should not be added to NomTotals: %v", rg.NomTotals)
+	}
+	for _, unwanted := range []string{"`500m`", "`1200m`", "`memory=0`", "`6Ti`", "| Nominal `cpu` |", "daemonEndpoints:", "nodeInfo:"} {
+		if strings.Contains(md, unwanted) {
+			t.Errorf("README contains unwanted canonicalized/synthesized token %q", unwanted)
+		}
+	}
+}

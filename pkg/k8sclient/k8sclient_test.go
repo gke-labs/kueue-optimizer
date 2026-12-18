@@ -15,6 +15,7 @@
 package k8sclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
@@ -196,9 +198,14 @@ metadata:
 	if len(docs) != 2 {
 		t.Fatalf("len(docs) = %d, want 2", len(docs))
 	}
+	if docs[0].GetKind() != "ConfigMap" || docs[0].GetName() != "cm1" {
+		t.Fatalf("unexpected docs[0]: %s/%s", docs[0].GetKind(), docs[0].GetName())
+	}
+	if count, _, _ := unstructured.NestedInt64(docs[0].Object, "data", "count"); count != 42 {
+		t.Fatalf("docs[0].data.count = %d, want 42", count)
+	}
 	// Verify deep copy safety with unstructured.Unstructured (rejects int and time.Time).
-	u := &unstructured.Unstructured{Object: docs[0]}
-	_ = u.DeepCopy()
+	_ = docs[0].DeepCopy()
 }
 
 func TestSecretRedactionAndFormatAPIError(t *testing.T) {
@@ -292,74 +299,100 @@ func TestSecretRedactionAndFormatAPIError(t *testing.T) {
 	}
 }
 
-func TestChamberAPIRequestRetriesAndReconnect(t *testing.T) {
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestChamberTransportRetriesReconnectAndFastFail(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. HTTP 429 honors Retry-After and succeeds.
+	// 1. HTTP 429 honors Retry-After and replays POST bodies via client-go GetBody.
 	var count429 atomic.Int32
+	var seenNames []string
+	var seenBodies [][]byte
+	var mu sync.Mutex
 	srv429 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var pod corev1.Pod
+		if _, _, decErr := scheme.Codecs.UniversalDeserializer().Decode(body, nil, &pod); decErr != nil {
+			_ = json.Unmarshal(body, &pod)
+		}
+		mu.Lock()
+		seenNames = append(seenNames, pod.Name)
+		seenBodies = append(seenBodies, body)
+		mu.Unlock()
 		if count429.Add(1) <= 2 {
 			w.Header().Set("Retry-After", "0.01")
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"message":"rate limited"}`))
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"TooManyRequests","message":"rate limited","code":429}`))
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(&pod)
 	}))
 	defer srv429.Close()
 
 	c429 := newTestChamberClient(t, srv429.URL, nil)
-	status, body, err := c429.APIRequest(ctx, http.MethodPost, "/api/v1/pods", map[string]any{"x": 1}, contentTypeJSON, RequestOptions{MaxAttempts: 4})
-	if err != nil || status != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
-		t.Fatalf("429 retry failed: status=%d body=%q err=%v", status, body, err)
+	created, err := c429.Clientset().CoreV1().Pods("default").Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-429"},
+	}, metav1.CreateOptions{})
+	if err != nil || created.Name != "p-429" {
+		t.Fatalf("429 POST retry failed: pod=%+v err=%v", created, err)
 	}
 	if got := count429.Load(); got != 3 {
 		t.Fatalf("429 attempts = %d, want 3", got)
+	}
+	if strings.Join(seenNames, ",") != "p-429,p-429,p-429" || len(seenBodies) != 3 || len(seenBodies[0]) == 0 ||
+		!bytes.Equal(seenBodies[0], seenBodies[1]) || !bytes.Equal(seenBodies[0], seenBodies[2]) {
+		t.Fatalf("429 POST body not replayed identically across attempts: names=%v lens=%d", seenNames, len(seenBodies))
 	}
 	if d := computeRetryAfterDelay("120", 0, time.Second); d != 5*time.Second {
 		t.Fatalf("Retry-After cap = %v, want 5s", d)
 	}
 
-	// 2. HTTP 503 retries for GET (idempotent) but NOT for POST unless RetryNonIdempotent=true.
+	// 2. HTTP 503 retries for GET (idempotent) but NOT for POST, and WithFastFail disables GET retries.
 	var count503 atomic.Int32
 	srv503 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := count503.Add(1)
+		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet && n == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"ServiceUnavailable","code":503}`))
 			return
 		}
-		if r.Method == http.MethodPost && r.URL.Path == "/no-retry" {
+		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		if r.Method == http.MethodPost && r.URL.Path == "/retry-post" && n == 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"ServiceUnavailable","code":503}`))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-ok", Namespace: "default"}})
 	}))
 	defer srv503.Close()
 
 	c503 := newTestChamberClient(t, srv503.URL, nil)
-	status, _, err = c503.APIRequest(ctx, http.MethodGet, "/test", nil, "", RequestOptions{MaxAttempts: 3})
-	if err != nil || status != http.StatusOK || count503.Load() != 2 {
-		t.Fatalf("GET 503 retry failed: status=%d count=%d err=%v", status, count503.Load(), err)
+	if _, err := c503.Clientset().CoreV1().Pods("default").Get(ctx, "p-ok", metav1.GetOptions{}); err != nil || count503.Load() != 2 {
+		t.Fatalf("GET 503 retry failed: count=%d err=%v", count503.Load(), err)
 	}
 
 	count503.Store(0)
-	status, _, err = c503.APIRequest(ctx, http.MethodPost, "/no-retry", `{"a":1}`, contentTypeJSON, RequestOptions{MaxAttempts: 3})
-	if err != nil || status != http.StatusServiceUnavailable || count503.Load() != 1 {
-		t.Fatalf("non-idempotent POST should not retry 503: status=%d count=%d err=%v", status, count503.Load(), err)
+	if _, err := c503.Clientset().CoreV1().Pods("default").Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-no-retry"},
+	}, metav1.CreateOptions{}); err == nil || count503.Load() != 1 {
+		t.Fatalf("non-idempotent POST should not retry 503: count=%d err=%v", count503.Load(), err)
 	}
 
 	count503.Store(0)
-	status, _, err = c503.APIRequest(ctx, http.MethodPost, "/retry-post", `{"a":1}`, contentTypeJSON, RequestOptions{MaxAttempts: 3, RetryNonIdempotent: true})
-	if err != nil || status != http.StatusOK || count503.Load() != 2 {
-		t.Fatalf("RetryNonIdempotent POST 503 failed: status=%d count=%d err=%v", status, count503.Load(), err)
+	ffCtx, ffCancel := WithFastFailTimeout(nil, time.Second) //nolint:staticcheck // intentionally verify nil parent handling
+	defer ffCancel()
+	if _, err := c503.Clientset().CoreV1().Pods("default").Get(ffCtx, "p-ok", metav1.GetOptions{}); err == nil || count503.Load() != 1 {
+		t.Fatalf("WithFastFail GET 503 should not retry: count=%d err=%v", count503.Load(), err)
 	}
 
-	// 3. Transport error triggers reconnectFn when AllowReconnect=true, and redacts Secret body on failure.
+	// 3. Transport error triggers reconnectFn on normal calls (including conn-refused POST),
+	// redacts Secret body on SSAApply failure, and WithFastFail skips reconnect + retries.
 	closedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadURL := closedSrv.URL
 	closedSrv.Close()
@@ -369,19 +402,67 @@ func TestChamberAPIRequestRetriesAndReconnect(t *testing.T) {
 		reconnectCalls.Add(1)
 		return nil
 	})
-	secretDoc := map[string]any{"kind": "Secret", "metadata": map[string]any{"name": "s"}, "data": map[string]any{"k": "SECRET_VAL_99"}}
-	_, _, err = cDead.APIRequest(ctx, http.MethodPatch, "/api/v1/namespaces/default/secrets/s", secretDoc, contentTypeApplyPatchYAML, RequestOptions{
-		MaxAttempts:    3,
-		AllowReconnect: true,
-	})
+	secretObj := &corev1.Secret{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "default"},
+		StringData: map[string]string{"k": "SECRET_VAL_99"},
+	}
+	err = cDead.SSAApply(ctx, secretObj, "")
 	if err == nil {
 		t.Fatal("expected error against closed server")
 	}
-	if reconnectCalls.Load() != 2 {
-		t.Fatalf("reconnect calls = %d, want 2", reconnectCalls.Load())
+	if got := reconnectCalls.Load(); got != defaultChamberRetryAttempts-1 {
+		t.Fatalf("reconnect calls = %d, want %d", got, defaultChamberRetryAttempts-1)
 	}
 	if strings.Contains(err.Error(), "SECRET_VAL_99") || !strings.Contains(err.Error(), "<REDACTED>") {
 		t.Fatalf("transport error leaked secret:\n%v", err)
+	}
+
+	// POST connection-refused retries since request was never sent.
+	reconnectCalls.Store(0)
+	if _, err := cDead.Clientset().CoreV1().Pods("default").Create(ctx, &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "p-refused"},
+	}, metav1.CreateOptions{}); err == nil {
+		t.Fatal("expected conn-refused error on POST")
+	}
+	if got := reconnectCalls.Load(); got != defaultChamberRetryAttempts-1 {
+		t.Fatalf("conn-refused POST reconnect calls = %d, want %d", got, defaultChamberRetryAttempts-1)
+	}
+
+	// WithFastFail skips reconnect on transport error and on watch error, and sets Close=true
+	// without mutating the caller's *http.Request.
+	reconnectCalls.Store(0)
+	var observedClose atomic.Bool
+	var observedAttempts atomic.Int32
+	rt := &reconnectRoundTripper{
+		client: cDead,
+		base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			observedAttempts.Add(1)
+			observedClose.Store(r.Close)
+			return nil, errors.New("dial failed")
+		}),
+	}
+	origReq, err := http.NewRequestWithContext(WithFastFail(nil), http.MethodGet, "http://127.0.0.1:1/api/v1/nodes", nil) //nolint:staticcheck // verify nil parent
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RoundTrip(origReq); err == nil {
+		t.Fatal("expected dial error")
+	}
+	if observedAttempts.Load() != 1 || reconnectCalls.Load() != 0 || !observedClose.Load() || origReq.Close {
+		t.Fatalf("fastFail mismatch: attempts=%d reconnects=%d observedClose=%v origReq.Close=%v",
+			observedAttempts.Load(), reconnectCalls.Load(), observedClose.Load(), origReq.Close)
+	}
+
+	watchReq, err := http.NewRequestWithContext(WithFastFail(ctx), http.MethodGet, "http://127.0.0.1:1/api/v1/pods?watch=true", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.RoundTrip(watchReq); err == nil {
+		t.Fatal("expected watch dial error")
+	}
+	if reconnectCalls.Load() != 0 {
+		t.Fatalf("fastFail watch invoked reconnect %d time(s), want 0", reconnectCalls.Load())
 	}
 }
 
@@ -434,20 +515,27 @@ users:
 		t.Fatalf("NewChamberClientFromKubeconfig: %v", err)
 	}
 	defer c.Close()
+	if _, err := NewChamberClientFromConfig(&rest.Config{Host: "   "}, nil); err == nil {
+		t.Fatal("expected error for empty rest.Config host")
+	}
 	if c.RESTConfig().QPS != 500 || c.RESTConfig().Burst != 1000 {
 		t.Fatalf("unexpected QPS/Burst: %v/%v", c.RESTConfig().QPS, c.RESTConfig().Burst)
 	}
-	if c.Clientset() == nil || c.Dynamic() == nil || c.HTTPClient() == nil {
-		t.Fatal("expected non-nil Clientset, Dynamic, and HTTPClient")
+	if c.Clientset() == nil || c.Kueue() == nil || c.Dynamic() == nil {
+		t.Fatal("expected non-nil Clientset, Kueue, and Dynamic")
+	}
+
+	makeCM := func(name string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns1"},
+		}
 	}
 
 	// Healthy parallel apply sends SSA query params cleanly.
-	healthyDocs := []map[string]any{
-		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm-1", "namespace": "ns1"}},
-		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm-2", "namespace": "ns1"}},
-	}
-	if err := c.ApplyManifestsParallel(context.Background(), healthyDocs, 2, "custom-fm"); err != nil {
-		t.Fatalf("ApplyManifestsParallel healthy: %v", err)
+	healthyObjs := []runtime.Object{makeCM("cm-1"), makeCM("cm-2")}
+	if err := c.ApplyObjectsParallel(context.Background(), healthyObjs, 2, "custom-fm"); err != nil {
+		t.Fatalf("ApplyObjectsParallel healthy: %v", err)
 	}
 	mu.Lock()
 	gotQ := applied["/api/v1/namespaces/ns1/configmaps/cm-1"]
@@ -456,13 +544,20 @@ users:
 		t.Fatalf("SSA query = %q, want fieldManager=custom-fm&force=true", gotQ)
 	}
 
-	// Failing parallel apply fails fast on bad-cm without running unbounded remaining docs.
-	docs := []map[string]any{
-		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "bad-cm-1", "namespace": "ns1"}},
-		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "bad-cm-2", "namespace": "ns1"}},
-		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm-3", "namespace": "ns1"}},
+	// Generic ApplySliceParallel accepts typed slices without manual conversion.
+	if err := ApplySliceParallel(context.Background(), c, []*corev1.ConfigMap{makeCM("cm-slice")}, 2, "slice-fm"); err != nil {
+		t.Fatalf("ApplySliceParallel: %v", err)
 	}
-	err = c.ApplyManifestsParallel(context.Background(), docs, 2, "custom-fm")
+	mu.Lock()
+	gotSliceQ := applied["/api/v1/namespaces/ns1/configmaps/cm-slice"]
+	mu.Unlock()
+	if gotSliceQ != "fieldManager=slice-fm&force=true" {
+		t.Fatalf("ApplySliceParallel query = %q, want fieldManager=slice-fm&force=true", gotSliceQ)
+	}
+
+	// Failing parallel apply fails fast on bad-cm without running unbounded remaining docs.
+	objs := []runtime.Object{makeCM("bad-cm-1"), makeCM("bad-cm-2"), makeCM("cm-3")}
+	err = c.ApplyObjectsParallel(context.Background(), objs, 2, "custom-fm")
 	if err == nil || (!strings.Contains(err.Error(), "bad-cm-1") && !strings.Contains(err.Error(), "bad-cm-2")) {
 		t.Fatalf("expected error for bad CM, got: %v", err)
 	}
@@ -591,9 +686,9 @@ func TestHostClientOperationsWithFakes(t *testing.T) {
 	}
 
 	// SSAApplyDocs applies Namespace before other resources.
-	err = hc.SSAApplyDocs(ctx, []map[string]any{
-		{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm1", "namespace": "ch2"}},
-		{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ch2"}},
+	err = hc.SSAApplyDocs(ctx, []*unstructured.Unstructured{
+		{Object: map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm1", "namespace": "ch2"}}},
+		{Object: map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ch2"}}},
 	}, "test-fm")
 	if err != nil {
 		t.Fatalf("SSAApplyDocs: %v", err)
@@ -603,8 +698,8 @@ func TestHostClientOperationsWithFakes(t *testing.T) {
 	}
 
 	// SSAApplyDocs redacts Secret on failure.
-	err = hc.SSAApplyDocs(ctx, []map[string]any{
-		{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "fail-secret", "namespace": "ch2"}, "data": map[string]any{"k": "TOP_SECRET"}},
+	err = hc.SSAApplyDocs(ctx, []*unstructured.Unstructured{
+		{Object: map[string]any{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "fail-secret", "namespace": "ch2"}, "data": map[string]any{"k": "TOP_SECRET"}}},
 	}, "test-fm")
 	if err == nil || strings.Contains(err.Error(), "TOP_SECRET") || !strings.Contains(err.Error(), "<REDACTED>") {
 		t.Fatalf("SSAApplyDocs secret error redaction failed: %v", err)

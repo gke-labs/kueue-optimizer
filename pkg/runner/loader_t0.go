@@ -16,9 +16,14 @@ package runner
 
 import (
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -78,15 +83,60 @@ func computeCompressedPodDuration(startEpoch float64, endEpoch *float64, opts in
 	return remCompressed, isInf, execStr
 }
 
-func extractPodResourceRequests(pl map[string]any) map[string]string {
-	raw := asMap(pl["resourceRequest"])
-	if raw == nil {
+func t0HasObject(u *unstructured.Unstructured) bool {
+	return u != nil && len(u.Object) > 0
+}
+
+func t0MetaScalarMap(u *unstructured.Unstructured, field string) map[string]string {
+	if u == nil || u.Object == nil {
+		return nil
+	}
+	if m, ok, err := unstructured.NestedStringMap(u.Object, "metadata", field); err == nil && ok {
+		return m
+	}
+	raw, ok, err := unstructured.NestedFieldNoCopy(u.Object, "metadata", field)
+	if err != nil || !ok {
+		return nil
+	}
+	src := schema.AsMap(raw)
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[k] = schema.FormatScalar(v)
+	}
+	return out
+}
+
+func t0PodPlacement(pl *schema.ScrapedPodPayload) string {
+	if pl == nil {
+		return ""
+	}
+	return pl.Placement
+}
+
+func t0PodOrigNamespace(pl *schema.ScrapedPodPayload) string {
+	if pl == nil {
+		return ""
+	}
+	if ns := strings.TrimSpace(pl.Namespace); ns != "" {
+		return ns
+	}
+	if pl.Metadata != nil {
+		return strings.TrimSpace(pl.Metadata.Namespace)
+	}
+	return ""
+}
+
+func extractPodResourceRequests(pl *schema.ScrapedPodPayload) map[string]string {
+	if pl == nil || len(pl.ResourceRequest) == 0 {
 		return map[string]string{}
 	}
-	out := make(map[string]string, len(raw))
-	for rk, rv := range raw {
+	out := make(map[string]string, len(pl.ResourceRequest))
+	for rk, rv := range pl.ResourceRequest {
 		if rk != "ephemeral-storage" {
-			out[rk] = asString(rv)
+			out[rk] = rv
 		}
 	}
 	return out
@@ -132,29 +182,35 @@ func allocateK8sName(rawName string, usedNames map[string]bool, prefix string, a
 	return k8sName
 }
 
-func tolerationsFromNodeTaints(nodeDoc map[string]any) []map[string]any {
-	if nodeDoc == nil {
+func tolerationsFromNodeTaints(node *corev1.Node) []corev1.Toleration {
+	if node == nil {
 		return nil
 	}
-	var out []map[string]any
-	for _, tItem := range asSlice(asMap(nodeDoc["spec"])["taints"]) {
-		t := asMap(tItem)
-		if t == nil || asString(t["effect"]) != "NoExecute" {
+	var out []corev1.Toleration
+	for _, t := range node.Spec.Taints {
+		if t.Effect != corev1.TaintEffectNoExecute || nodeHealthTaintKeys[t.Key] {
 			continue
 		}
-		tKey := asString(t["key"])
-		if nodeHealthTaintKeys[tKey] {
-			continue
-		}
-		if tKey != "" {
-			rawVal := asString(t["value"])
-			if rawVal != "" {
-				out = append(out, map[string]any{"key": tKey, "operator": "Equal", "value": rawVal, "effect": "NoExecute"})
+		if t.Key != "" {
+			if t.Value != "" {
+				out = append(out, corev1.Toleration{
+					Key:      t.Key,
+					Operator: corev1.TolerationOpEqual,
+					Value:    t.Value,
+					Effect:   corev1.TaintEffectNoExecute,
+				})
 			} else {
-				out = append(out, map[string]any{"key": tKey, "operator": "Exists", "effect": "NoExecute"})
+				out = append(out, corev1.Toleration{
+					Key:      t.Key,
+					Operator: corev1.TolerationOpExists,
+					Effect:   corev1.TaintEffectNoExecute,
+				})
 			}
 		} else {
-			out = append(out, map[string]any{"operator": "Exists", "effect": "NoExecute"})
+			out = append(out, corev1.Toleration{
+				Operator: corev1.TolerationOpExists,
+				Effect:   corev1.TaintEffectNoExecute,
+			})
 		}
 	}
 	return out
@@ -168,91 +224,101 @@ func iterCandidatePodTemplates(cand *admittedInitialCandidate) []schema.PodTempl
 		if len(cand.MemberObjs) > 0 {
 			var out []schema.PodTemplateInfo
 			for _, m := range cand.MemberObjs {
-				if len(m) > 0 {
-					out = append(out, schema.IterWorkflowPodTemplates(m, "Pod")...)
+				if t0HasObject(m) {
+					out = append(out, schema.IterWorkflowPodTemplates(m.Object, "Pod")...)
 				}
 			}
 			return out
 		}
-		if len(cand.RawObj) == 0 {
+		if !t0HasObject(cand.RawObj) {
 			return nil
 		}
-		if asString(cand.RawObj["kind"]) == "Pod" || asMap(asMap(cand.RawObj["spec"])["template"]) == nil {
-			return schema.IterWorkflowPodTemplates(cand.RawObj, "Pod")
+		rawTpl, _, _ := unstructured.NestedFieldNoCopy(cand.RawObj.Object, "spec", "template")
+		if schema.FormatScalar(cand.RawObj.Object["kind"]) == "Pod" || schema.AsMap(rawTpl) == nil {
+			return schema.IterWorkflowPodTemplates(cand.RawObj.Object, "Pod")
 		}
-		return schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind)
+		return schema.IterWorkflowPodTemplates(cand.RawObj.Object, cand.Kind)
 	}
-	if len(cand.RawObj) == 0 {
+	if !t0HasObject(cand.RawObj) {
 		return nil
 	}
-	return schema.IterWorkflowPodTemplates(cand.RawObj, cand.Kind)
+	return schema.IterWorkflowPodTemplates(cand.RawObj.Object, cand.Kind)
 }
 
-func tolerationsFromCandidate(cand *admittedInitialCandidate) []map[string]any {
-	var out []map[string]any
+func tolerationsFromCandidate(cand *admittedInitialCandidate) []corev1.Toleration {
+	var out []corev1.Toleration
 	for _, wfTpl := range iterCandidatePodTemplates(cand) {
-		pSpec := asMap(wfTpl.Template["spec"])
+		pSpec := schema.AsMap(wfTpl.Template["spec"])
 		if pSpec == nil {
 			pSpec = wfTpl.Template
 		}
-		for _, tolItem := range asSlice(pSpec["tolerations"]) {
-			tol := asMap(tolItem)
-			if tol == nil || nodeHealthTaintKeys[asString(tol["key"])] {
+		for _, tolItem := range schema.AsSlice(pSpec["tolerations"]) {
+			tolMap := schema.AsMap(tolItem)
+			if tolMap == nil || nodeHealthTaintKeys[schema.FormatScalar(tolMap["key"])] {
 				continue
 			}
-			out = append(out, copyStringAnyMap(tol))
+			if tol, err := schema.MapToTyped[corev1.Toleration](tolMap); err == nil && tol != nil {
+				if nodeHealthTaintKeys[tol.Key] {
+					continue
+				}
+				out = append(out, *tol)
+			}
 		}
 	}
 	return out
 }
 
-func tolerationSig(tol map[string]any) string {
-	var parts []string
-	for _, k := range sortedMapKeys(tol) {
-		parts = append(parts, k+"="+asString(tol[k]))
+func tolerationSig(tol corev1.Toleration) string {
+	ts := ""
+	if tol.TolerationSeconds != nil {
+		ts = strconv.FormatInt(*tol.TolerationSeconds, 10)
 	}
-	return strings.Join(parts, ";")
+	return fmt.Sprintf("e=%s;k=%s;o=%s;t=%s;v=%s", tol.Effect, tol.Key, tol.Operator, ts, tol.Value)
 }
 
-func buildKWOKPausePodSpec(pauseImg string, reqs map[string]string, placement string, extraTolerations []map[string]any) map[string]any {
-	baseTol := map[string]any{
-		"key":      "kwok.x-k8s.io/node",
-		"operator": "Equal",
-		"value":    "fake",
-		"effect":   "NoSchedule",
+func buildKWOKPausePodSpec(pauseImg string, reqs map[string]string, placement string, extraTolerations []corev1.Toleration) corev1.PodSpec {
+	baseTol := corev1.Toleration{
+		Key:      "kwok.x-k8s.io/node",
+		Operator: corev1.TolerationOpEqual,
+		Value:    "fake",
+		Effect:   corev1.TaintEffectNoSchedule,
 	}
-	tolerations := []any{baseTol}
+	tolerations := []corev1.Toleration{baseTol}
 	seenTols := map[string]bool{tolerationSig(baseTol): true}
-	for _, tol := range extraTolerations {
-		if tol == nil {
-			continue
-		}
+	for i := range extraTolerations {
+		tol := extraTolerations[i]
 		sig := tolerationSig(tol)
 		if !seenTols[sig] {
 			seenTols[sig] = true
-			tolerations = append(tolerations, copyStringAnyMap(tol))
+			tolerations = append(tolerations, *tol.DeepCopy())
 		}
 	}
-	reqAny := strMapToAnyMap(reqs)
-	limAny := strMapToAnyMap(reqs)
-	podSpec := map[string]any{
-		"restartPolicy": "Never",
-		"tolerations":   tolerations,
-		"containers": []any{
-			map[string]any{
-				"name":  "pause",
-				"image": pauseImg,
-				"resources": map[string]any{
-					"requests": reqAny,
-					"limits":   limAny,
+	reqList := make(corev1.ResourceList, len(reqs))
+	limList := make(corev1.ResourceList, len(reqs))
+	for rk, rv := range reqs {
+		q, err := resource.ParseQuantity(strings.TrimSpace(rv))
+		if err != nil {
+			continue
+		}
+		rn := corev1.ResourceName(rk)
+		reqList[rn] = q.DeepCopy()
+		limList[rn] = q
+	}
+	return corev1.PodSpec{
+		RestartPolicy: corev1.RestartPolicyNever,
+		NodeName:      placement,
+		Tolerations:   tolerations,
+		Containers: []corev1.Container{
+			{
+				Name:  "pause",
+				Image: pauseImg,
+				Resources: corev1.ResourceRequirements{
+					Requests: reqList,
+					Limits:   limList,
 				},
 			},
 		},
 	}
-	if placement != "" {
-		podSpec["nodeName"] = placement
-	}
-	return podSpec
 }
 
 func buildKWOKPausePodManifest(
@@ -261,18 +327,20 @@ func buildKWOKPausePodManifest(
 	pauseImg string,
 	reqs map[string]string,
 	placement string,
-	extraTolerations []map[string]any,
-) map[string]any {
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Pod",
-		"metadata": map[string]any{
-			"name":        name,
-			"namespace":   namespace,
-			"labels":      strMapToAnyMap(labels),
-			"annotations": strMapToAnyMap(annotations),
+	extraTolerations []corev1.Toleration,
+) *corev1.Pod {
+	return &corev1.Pod{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       "Pod",
 		},
-		"spec": buildKWOKPausePodSpec(pauseImg, reqs, placement, extraTolerations),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   namespace,
+			Labels:      copyStringMap(labels),
+			Annotations: copyStringMap(annotations),
+		},
+		Spec: buildKWOKPausePodSpec(pauseImg, reqs, placement, extraTolerations),
 	}
 }
 
@@ -302,19 +370,19 @@ func computeInitialAgeSec(cand *admittedInitialCandidate, effectiveStartEpoch, s
 func resolveCandidatePriority(
 	cand *admittedInitialCandidate,
 	pi *parsedInfra,
-	labels, annotations map[string]any,
+	labels, annotations map[string]string,
 ) (string, *int, error) {
 	candTpls := iterCandidatePodTemplates(cand)
 	wpcRaw := firstNonEmpty(
-		strings.TrimSpace(asString(labels["kueue.x-k8s.io/priority-class"])),
-		strings.TrimSpace(asString(annotations["kueue.x-k8s.io/priority-class"])),
+		strings.TrimSpace(labels["kueue.x-k8s.io/priority-class"]),
+		strings.TrimSpace(annotations["kueue.x-k8s.io/priority-class"]),
 	)
 	if wpcRaw == "" {
 		for _, wfTpl := range candTpls {
-			if tMeta := asMap(wfTpl.Template["metadata"]); tMeta != nil {
+			if tMeta := schema.AsMap(wfTpl.Template["metadata"]); tMeta != nil {
 				wpcRaw = firstNonEmpty(
-					strings.TrimSpace(asString(asMap(tMeta["labels"])["kueue.x-k8s.io/priority-class"])),
-					strings.TrimSpace(asString(asMap(tMeta["annotations"])["kueue.x-k8s.io/priority-class"])),
+					strings.TrimSpace(schema.FormatScalar(schema.AsMap(tMeta["labels"])["kueue.x-k8s.io/priority-class"])),
+					strings.TrimSpace(schema.FormatScalar(schema.AsMap(tMeta["annotations"])["kueue.x-k8s.io/priority-class"])),
 				)
 				if wpcRaw != "" {
 					break
@@ -341,48 +409,52 @@ func resolveCandidatePriority(
 		v := *cand.ExecInfo.Priority
 		prioVal = &v
 	}
-	if prioVal == nil && annotations["kueue-optimizer.gke.io/priority"] != nil {
-		if iv, err := strconv.Atoi(strings.TrimSpace(asString(annotations["kueue-optimizer.gke.io/priority"]))); err == nil {
-			prioVal = &iv
+	if prioVal == nil {
+		if rawPrio, ok := annotations["kueue-optimizer.gke.io/priority"]; ok {
+			if iv, err := strconv.Atoi(strings.TrimSpace(rawPrio)); err == nil {
+				prioVal = &iv
+			}
 		}
 	}
-	if prioVal == nil && pcName != "" {
-		if wpc, ok := pi.PriorityClassesByName[pcName]; ok {
-			v := asInt(wpc["value"], 0)
+	if prioVal == nil && pcName != "" && pi != nil {
+		if wpc, ok := pi.PriorityClassesByName[pcName]; ok && wpc != nil {
+			v := int(wpc.Value)
 			prioVal = &v
 		}
 	}
-	if prioVal == nil && pcName != "" && !hasWPCLabel {
-		if kpc, ok := pi.K8sPriorityClasses[pcName]; ok {
-			v := asInt(kpc["value"], 0)
+	if prioVal == nil && pcName != "" && !hasWPCLabel && pi != nil {
+		if kpc, ok := pi.K8sPriorityClasses[pcName]; ok && kpc != nil {
+			v := int(kpc.Value)
 			prioVal = &v
 		}
 	}
 	explicitPodSpecPC := false
 	if prioVal == nil && !hasWPCLabel {
 		for _, wfTpl := range candTpls {
-			pSp := asMap(wfTpl.Template["spec"])
+			pSp := schema.AsMap(wfTpl.Template["spec"])
 			if pSp == nil {
 				pSp = wfTpl.Template
 			}
-			k8sPC := strings.TrimSpace(asString(pSp["priorityClassName"]))
+			k8sPC := strings.TrimSpace(schema.FormatScalar(pSp["priorityClassName"]))
 			if k8sPC != "" {
 				explicitPodSpecPC = true
-				if kpc, ok := pi.K8sPriorityClasses[k8sPC]; ok {
-					v := asInt(kpc["value"], 0)
-					prioVal = &v
-					break
+				if pi != nil {
+					if kpc, ok := pi.K8sPriorityClasses[k8sPC]; ok && kpc != nil {
+						v := int(kpc.Value)
+						prioVal = &v
+						break
+					}
 				}
 			}
 		}
 	}
-	if prioVal == nil && pcName == "" && !hasWPCLabel && !explicitPodSpecPC {
+	if prioVal == nil && pcName == "" && !hasWPCLabel && !explicitPodSpecPC && pi != nil {
 		var bestName string
 		var bestVal int
 		hasGlobalDefault := false
 		for kName, kpc := range pi.K8sPriorityClasses {
-			if b, ok := schema.AsBool(kpc["globalDefault"]); ok && b {
-				v := asInt(kpc["value"], 0)
+			if kpc != nil && kpc.GlobalDefault {
+				v := int(kpc.Value)
 				if !hasGlobalDefault || v < bestVal || (v == bestVal && kName < bestName) {
 					bestName = kName
 					bestVal = v
@@ -398,20 +470,12 @@ func resolveCandidatePriority(
 	return pcName, prioVal, nil
 }
 
-func canonicalResourceProfileKey(reqs map[string]any) string {
-	return schema.CanonicalResourceProfile(schema.ParseResourceQuantityMap(reqs))
-}
-
 func canonicalResourceProfileKeyStr(reqs map[string]string) string {
-	return canonicalResourceProfileKey(strMapToAnyMap(reqs))
-}
-
-func canonicalAccelProfileKey(reqs map[string]any) string {
-	return schema.CanonicalAccelProfile(schema.ParseResourceQuantityMap(reqs))
+	return schema.CanonicalResourceProfile(schema.ParseResourceStringMap(reqs))
 }
 
 func canonicalAccelProfileKeyStr(reqs map[string]string) string {
-	return canonicalAccelProfileKey(strMapToAnyMap(reqs))
+	return schema.CanonicalAccelProfile(schema.ParseResourceStringMap(reqs))
 }
 
 type workflowPodSetTemplateGroup struct {
@@ -421,8 +485,11 @@ type workflowPodSetTemplateGroup struct {
 	IsTAS      bool
 }
 
-func extractWorkflowPodSetTemplates(obj map[string]any, kind string) []workflowPodSetTemplateGroup {
-	return extractPodSetTemplatesFromInfos(schema.IterWorkflowPodTemplates(obj, kind))
+func extractWorkflowPodSetTemplates(obj *unstructured.Unstructured, kind string) []workflowPodSetTemplateGroup {
+	if obj == nil {
+		return nil
+	}
+	return extractPodSetTemplatesFromInfos(schema.IterWorkflowPodTemplates(obj.Object, kind))
 }
 
 func extractCandidatePodSetTemplates(cand *admittedInitialCandidate) []workflowPodSetTemplateGroup {
@@ -436,7 +503,7 @@ func extractPodSetTemplatesFromInfos(tpls []schema.PodTemplateInfo) []workflowPo
 			continue
 		}
 		tpl := wfTpl.Template
-		tAnns := asMap(asMap(tpl["metadata"])["annotations"])
+		tAnns := schema.AsMap(schema.AsMap(tpl["metadata"])["annotations"])
 		isTAS := false
 		for _, k := range []string{
 			"kueue.x-k8s.io/podset-required-topology",
@@ -444,27 +511,27 @@ func extractPodSetTemplatesFromInfos(tpls []schema.PodTemplateInfo) []workflowPo
 			"kueue.x-k8s.io/podset-unconstrained-topology",
 			"kueue.x-k8s.io/podset-slice-required-topology",
 		} {
-			if strings.TrimSpace(asString(tAnns[k])) != "" {
+			if strings.TrimSpace(schema.FormatScalar(tAnns[k])) != "" {
 				isTAS = true
 				break
 			}
 		}
-		pSpec := asMap(tpl["spec"])
+		pSpec := schema.AsMap(tpl["spec"])
 		if pSpec == nil {
 			pSpec = tpl
 		}
 		parsed := schema.ExtractPodSpecResources(pSpec, false)
 		rawReqs := map[string]string{}
-		containers := asSlice(pSpec["containers"])
+		containers := schema.AsSlice(pSpec["containers"])
 		limitsDiffer := false
 		for _, cItem := range containers {
-			c := asMap(cItem)
+			c := schema.AsMap(cItem)
 			if c == nil {
 				continue
 			}
-			rBlk := asMap(c["resources"])
-			lims := asMap(rBlk["limits"])
-			reqs := asMap(rBlk["requests"])
+			rBlk := schema.AsMap(c["resources"])
+			lims := schema.AsMap(rBlk["limits"])
+			reqs := schema.AsMap(rBlk["requests"])
 			if len(lims) > 0 {
 				if len(lims) != len(reqs) {
 					limitsDiffer = true
@@ -480,22 +547,22 @@ func extractPodSetTemplatesFromInfos(tpls []schema.PodTemplateInfo) []workflowPo
 			for rk, rv := range reqs {
 				if rk != "ephemeral-storage" {
 					if _, exists := rawReqs[rk]; !exists {
-						rawReqs[rk] = asString(rv)
+						rawReqs[rk] = schema.FormatScalar(rv)
 					}
 				}
 			}
 			for rk, rv := range lims {
 				if rk != "ephemeral-storage" {
 					if _, exists := rawReqs[rk]; !exists {
-						rawReqs[rk] = asString(rv)
+						rawReqs[rk] = schema.FormatScalar(rv)
 					}
 				}
 			}
 		}
 		if len(containers) > 1 ||
-			len(asSlice(pSpec["initContainers"])) > 0 ||
-			len(asMap(pSpec["overhead"])) > 0 ||
-			len(asMap(pSpec["resources"])) > 0 ||
+			len(schema.AsSlice(pSpec["initContainers"])) > 0 ||
+			len(schema.AsMap(pSpec["overhead"])) > 0 ||
+			len(schema.AsMap(pSpec["resources"])) > 0 ||
 			limitsDiffer {
 			rawReqs = formatRequestQuantities(parsed)
 		}
@@ -512,17 +579,29 @@ func extractPodSetTemplatesFromInfos(tpls []schema.PodTemplateInfo) []workflowPo
 	return groups
 }
 
-func getPodMetaAnnotationOrLabel(meta map[string]any, key string) string {
-	if meta == nil {
+func getPodMetaAnnotationOrLabel(obj metav1.Object, key string) string {
+	if obj == nil || key == "" {
 		return ""
 	}
-	if anns := asMap(meta["annotations"]); anns != nil {
-		if val := strings.TrimSpace(asString(anns[key])); val != "" {
-			return val
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		if u == nil || u.Object == nil {
+			return ""
 		}
+		if anns := schema.MetaAnnotations(u.Object); anns != nil {
+			if val := strings.TrimSpace(schema.FormatScalar(anns[key])); val != "" {
+				return val
+			}
+		}
+		if lbls := schema.MetaLabels(u.Object); lbls != nil {
+			return strings.TrimSpace(schema.FormatScalar(lbls[key]))
+		}
+		return ""
 	}
-	if lbls := asMap(meta["labels"]); lbls != nil {
-		return strings.TrimSpace(asString(lbls[key]))
+	if rv := reflect.ValueOf(obj); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return ""
 	}
-	return ""
+	if val := strings.TrimSpace(obj.GetAnnotations()[key]); val != "" {
+		return val
+	}
+	return strings.TrimSpace(obj.GetLabels()[key])
 }

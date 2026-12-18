@@ -20,16 +20,38 @@ import (
 	"os"
 
 	"go.yaml.in/yaml/v3"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func transformCRD(doc map[string]any, caBundle string) {
-	if anns := schema.MetaAnnotations(doc); anns != nil {
-		delete(anns, "cert-manager.io/inject-ca-from")
+type yamlClientConnection struct {
+	Burst int `yaml:"burst"`
+	QPS   int `yaml:"qps"`
+}
+
+type yamlLabelSelector struct {
+	MatchExpressions []yamlLabelSelectorReq `yaml:"matchExpressions"`
+}
+
+type unstructuredJSONList struct {
+	APIVersion string                       `json:"apiVersion"`
+	Items      []*unstructured.Unstructured `json:"items"`
+	Kind       string                       `json:"kind"`
+}
+
+func transformCRD(doc *unstructured.Unstructured, caBundle string) {
+	if doc == nil || doc.Object == nil {
+		return
 	}
-	spec := schema.AsMap(doc["spec"])
-	if spec == nil {
+	unstructured.RemoveNestedField(doc.Object, "metadata", "annotations", "cert-manager.io/inject-ca-from")
+	rawSpec, ok, _ := unstructured.NestedFieldNoCopy(doc.Object, "spec")
+	spec := schema.AsMap(rawSpec)
+	if !ok || spec == nil {
 		return
 	}
 	if conv := schema.AsMap(spec["conversion"]); conv != nil && schema.AsString(conv["strategy"]) == "Webhook" {
@@ -39,35 +61,40 @@ func transformCRD(doc map[string]any, caBundle string) {
 	StripDescriptions(spec["versions"])
 }
 
-func transformWebhookConfiguration(doc map[string]any, caBundle string, addInitialPodSelector bool) {
-	kind := schema.AsString(doc["kind"])
-	if anns := schema.MetaAnnotations(doc); anns != nil {
-		delete(anns, "cert-manager.io/inject-ca-from")
+func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle string, addInitialPodSelector bool) {
+	if doc == nil || doc.Object == nil {
+		return
 	}
-	for _, wh := range schema.SliceOfMaps(doc["webhooks"]) {
+	kind := doc.GetKind()
+	unstructured.RemoveNestedField(doc.Object, "metadata", "annotations", "cert-manager.io/inject-ca-from")
+	rawWebhooks, _, _ := unstructured.NestedFieldNoCopy(doc.Object, "webhooks")
+	for _, wh := range schema.SliceOfMaps(rawWebhooks) {
 		RewriteWebhookClientConfig(schema.EnsureMap(wh, "clientConfig"), caBundle, 9443)
 		if addInitialPodSelector && kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
 			objSel := schema.EnsureMap(wh, "objectSelector")
 			exprs := schema.AsSlice(objSel["matchExpressions"])
 			hasExcl := false
 			for _, ex := range schema.SliceOfMaps(exprs) {
-				if schema.AsString(ex["key"]) == initialPodLabelKey && schema.AsString(ex["operator"]) == "NotIn" {
+				if schema.AsString(ex["key"]) == initialPodLabelKey && schema.AsString(ex["operator"]) == string(metav1.LabelSelectorOpNotIn) {
 					hasExcl = true
 					break
 				}
 			}
 			if !hasExcl {
-				objSel["matchExpressions"] = append(exprs, map[string]any{
-					"key":      initialPodLabelKey,
-					"operator": "NotIn",
-					"values":   []any{"true"},
+				reqMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&metav1.LabelSelectorRequirement{
+					Key:      initialPodLabelKey,
+					Operator: metav1.LabelSelectorOpNotIn,
+					Values:   []string{"true"},
 				})
+				if err == nil {
+					objSel["matchExpressions"] = append(exprs, reqMap)
+				}
 			}
 		}
 	}
 }
 
-func readUpstreamManifestDocs(path, label string) ([]map[string]any, error) {
+func readUpstreamManifestDocs(path, label string) ([]*unstructured.Unstructured, error) {
 	rawBytes, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read raw %s manifest %q: %w", label, path, err)
@@ -79,8 +106,8 @@ func readUpstreamManifestDocs(path, label string) ([]map[string]any, error) {
 	return docs, nil
 }
 
-func transformManagerConfigCM(doc map[string]any, cmName string, mutate func(cfgNode *yaml.Node)) (string, error) {
-	rawCfg := schema.AsString(schema.AsMap(doc["data"])["controller_manager_config.yaml"])
+func transformManagerConfigCM(doc *unstructured.Unstructured, cmName string, mutate func(cfgNode *yaml.Node)) (string, error) {
+	rawCfg, _, _ := unstructured.NestedString(doc.Object, "data", "controller_manager_config.yaml")
 	cfgDocs, err := decodeYAMLNodeDocs(rawCfg)
 	if err != nil {
 		return "", fmt.Errorf("parse %s YAML: %w", cmName, err)
@@ -100,7 +127,7 @@ func transformManagerConfigCM(doc map[string]any, cmName string, mutate func(cfg
 	return ApacheYAMLHeader + body, nil
 }
 
-func writeYAMLDocsFile(path string, docs []map[string]any, label string) error {
+func writeYAMLDocsFile(path string, docs []*unstructured.Unstructured, label string) error {
 	rawYAML, err := DumpYAMLDocs(docs)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", label, err)
@@ -123,51 +150,59 @@ func writeJSONFile(path string, payload any, label string) error {
 	return nil
 }
 
-func kueueMetricsReaderRBACDocs() []map[string]any {
-	return []map[string]any{
-		{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRole",
-			"metadata": map[string]any{
-				"labels": map[string]any{
-					"app.kubernetes.io/component": "metrics-reader",
-					"app.kubernetes.io/name":      "kueue",
-					"app.kubernetes.io/part-of":   "kueue-optimizer",
-				},
-				"name": "kueue-metrics-reader",
-			},
-			"rules": []any{
-				map[string]any{
-					"nonResourceURLs": []any{"/metrics"},
-					"verbs":           []any{"get"},
-				},
-			},
+func kueueMetricsReaderRBACDocs() ([]*unstructured.Unstructured, error) {
+	rbacLabels := map[string]string{
+		"app.kubernetes.io/component": "metrics-reader",
+		"app.kubernetes.io/name":      "kueue",
+		"app.kubernetes.io/part-of":   "kueue-optimizer",
+	}
+	role := &rbacv1.ClusterRole{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: rbacv1.SchemeGroupVersion.String(),
+			Kind:       "ClusterRole",
 		},
-		{
-			"apiVersion": "rbac.authorization.k8s.io/v1",
-			"kind":       "ClusterRoleBinding",
-			"metadata": map[string]any{
-				"labels": map[string]any{
-					"app.kubernetes.io/component": "metrics-reader",
-					"app.kubernetes.io/name":      "kueue",
-					"app.kubernetes.io/part-of":   "kueue-optimizer",
-				},
-				"name": "kueue-metrics-reader-binding",
-			},
-			"roleRef": map[string]any{
-				"apiGroup": "rbac.authorization.k8s.io",
-				"kind":     "ClusterRole",
-				"name":     "kueue-metrics-reader",
-			},
-			"subjects": []any{
-				map[string]any{
-					"apiGroup": "rbac.authorization.k8s.io",
-					"kind":     "User",
-					"name":     "kwok-metrics-reader",
-				},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "kueue-metrics-reader",
+			Labels: rbacLabels,
+		},
+		Rules: []rbacv1.PolicyRule{
+			{
+				NonResourceURLs: []string{"/metrics"},
+				Verbs:           []string{"get"},
 			},
 		},
 	}
+	binding := &rbacv1.ClusterRoleBinding{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: rbacv1.SchemeGroupVersion.String(),
+			Kind:       "ClusterRoleBinding",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "kueue-metrics-reader-binding",
+			Labels: rbacLabels,
+		},
+		RoleRef: rbacv1.RoleRef{
+			APIGroup: rbacv1.GroupName,
+			Kind:     "ClusterRole",
+			Name:     "kueue-metrics-reader",
+		},
+		Subjects: []rbacv1.Subject{
+			{
+				APIGroup: rbacv1.GroupName,
+				Kind:     rbacv1.UserKind,
+				Name:     "kwok-metrics-reader",
+			},
+		},
+	}
+	roleU, err := schema.ObjectToUnstructuredForSSA(role, false)
+	if err != nil {
+		return nil, err
+	}
+	bindingU, err := schema.ObjectToUnstructuredForSSA(binding, false)
+	if err != nil {
+		return nil, err
+	}
+	return []*unstructured.Unstructured{roleU, bindingU}, nil
 }
 
 // TransformKueueOptions configures TransformKueue.
@@ -189,15 +224,15 @@ func TransformKueue(opts TransformKueueOptions) error {
 		return err
 	}
 
-	var otherCRDs []map[string]any
-	var workloadsCRD map[string]any
-	var bootstrapDocs []map[string]any
+	var otherCRDs []*unstructured.Unstructured
+	var workloadsCRD *unstructured.Unstructured
+	var bootstrapDocs []*unstructured.Unstructured
 	var managerConfigStr string
 
 	for _, doc := range docs {
-		kind := schema.AsString(doc["kind"])
-		apiVersion := schema.AsString(doc["apiVersion"])
-		name := schema.MetaName(doc)
+		kind := doc.GetKind()
+		apiVersion := doc.GetAPIVersion()
+		name := doc.GetName()
 
 		switch {
 		case kind == "ConfigMap" && name == "kueue-manager-config":
@@ -212,19 +247,19 @@ func TransformKueue(opts TransformKueueOptions) error {
 				for _, gk := range []string{"Job.batch", "Pod", "Workload.kueue.x-k8s.io", "JobSet.jobset.x-k8s.io"} {
 					mappingSet(gkConc, gk, scalarIntNode(20))
 				}
-				ccNode, _ := encodeValueToNode(map[string]any{"qps": 1000, "burst": 2000})
+				ccNode, _ := encodeValueToNode(yamlClientConnection{QPS: 1000, Burst: 2000})
 				mappingSet(cfgNode, "clientConnection", ccNode)
-				nsSelNode, _ := encodeValueToNode(map[string]any{
-					"matchExpressions": []any{
-						map[string]any{
-							"key":      "kubernetes.io/metadata.name",
-							"operator": "NotIn",
-							"values":   []any{"kube-system", "kueue-system", "infra-pods"},
+				nsSelNode, _ := encodeValueToNode(yamlLabelSelector{
+					MatchExpressions: []yamlLabelSelectorReq{
+						{
+							Key:      "kubernetes.io/metadata.name",
+							Operator: string(metav1.LabelSelectorOpNotIn),
+							Values:   []string{"kube-system", "kueue-system", "infra-pods"},
 						},
-						map[string]any{
-							"key":      "kueue.x-k8s.io/exclude",
-							"operator": "NotIn",
-							"values":   []any{"true"},
+						{
+							Key:      "kueue.x-k8s.io/exclude",
+							Operator: string(metav1.LabelSelectorOpNotIn),
+							Values:   []string{"true"},
 						},
 					},
 				})
@@ -250,10 +285,8 @@ func TransformKueue(opts TransformKueueOptions) error {
 			bootstrapDocs = append(bootstrapDocs, doc)
 
 		case kind == "APIService" && apiVersion == "apiregistration.k8s.io/v1":
-			if anns := schema.MetaAnnotations(doc); anns != nil {
-				delete(anns, "cert-manager.io/inject-ca-from")
-			}
-			spec := schema.EnsureMap(doc, "spec")
+			unstructured.RemoveNestedField(doc.Object, "metadata", "annotations", "cert-manager.io/inject-ca-from")
+			spec := schema.EnsureMap(doc.Object, "spec")
 			delete(spec, "insecureSkipTLSVerify")
 			if opts.CABundle != "" {
 				spec["caBundle"] = opts.CABundle
@@ -278,7 +311,11 @@ func TransformKueue(opts TransformKueueOptions) error {
 		return fmt.Errorf("workloads.kueue.x-k8s.io CRD not found in kustomize output")
 	}
 
-	bootstrapDocs = append(bootstrapDocs, kueueMetricsReaderRBACDocs()...)
+	rbacDocs, err := kueueMetricsReaderRBACDocs()
+	if err != nil {
+		return fmt.Errorf("build Kueue metrics reader RBAC manifests: %w", err)
+	}
+	bootstrapDocs = append(bootstrapDocs, rbacDocs...)
 
 	if err := os.WriteFile(opts.OutConfigPath, []byte(managerConfigStr), 0o644); err != nil {
 		return fmt.Errorf("write %q: %w", opts.OutConfigPath, err)
@@ -310,15 +347,15 @@ func TransformJobSet(opts TransformJobSetOptions) error {
 		return err
 	}
 
-	var jobsetCRDs []map[string]any
-	var bootstrapDocs []map[string]any
+	var jobsetCRDs []*unstructured.Unstructured
+	var bootstrapDocs []*unstructured.Unstructured
 	var managerConfigStr string
 	hasJobSetsCRD := false
 
 	for _, doc := range docs {
-		kind := schema.AsString(doc["kind"])
-		apiVersion := schema.AsString(doc["apiVersion"])
-		name := schema.MetaName(doc)
+		kind := doc.GetKind()
+		apiVersion := doc.GetAPIVersion()
+		name := doc.GetName()
 
 		switch {
 		case kind == "ConfigMap" && name == "jobset-manager-config":
@@ -331,7 +368,7 @@ func TransformJobSet(opts TransformJobSetOptions) error {
 				if _, hasRN := mappingGet(leNode, "resourceName"); hasRN < 0 {
 					mappingSet(leNode, "resourceName", scalarStrNode("6d4f6a47.jobset.x-k8s.io"))
 				}
-				ccNode, _ := encodeValueToNode(map[string]any{"qps": 1000, "burst": 2000})
+				ccNode, _ := encodeValueToNode(yamlClientConnection{QPS: 1000, Burst: 2000})
 				mappingSet(cfgNode, "clientConnection", ccNode)
 				mappingSet(mappingEnsureMap(cfgNode, "internalCertManagement"), "enable", scalarBoolNode(false))
 			})
@@ -366,18 +403,14 @@ func TransformJobSet(opts TransformJobSetOptions) error {
 		return fmt.Errorf("jobsets.jobset.x-k8s.io CRD not found in kustomize output")
 	}
 
-	var crdsPayload map[string]any
+	var crdsPayload any
 	if len(jobsetCRDs) == 1 {
 		crdsPayload = jobsetCRDs[0]
 	} else {
-		items := make([]any, len(jobsetCRDs))
-		for i, c := range jobsetCRDs {
-			items[i] = c
-		}
-		crdsPayload = map[string]any{
-			"apiVersion": "v1",
-			"kind":       "List",
-			"items":      items,
+		crdsPayload = unstructuredJSONList{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "List",
+			Items:      jobsetCRDs,
 		}
 	}
 

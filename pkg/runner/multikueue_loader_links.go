@@ -22,6 +22,10 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -29,7 +33,7 @@ func isSyntheticT0WorkloadName(name string) bool {
 	return strings.HasPrefix(name, "t0pg-")
 }
 
-func cqHasMultiKueueAdmissionCheck(cqDoc map[string]any, mkACNames map[string]bool) bool {
+func cqHasMultiKueueAdmissionCheck(cqDoc *kueuev1beta2.ClusterQueue, mkACNames map[string]bool) bool {
 	for _, acName := range CQApplicableAdmissionChecks(cqDoc, nil) {
 		if mkACNames[acName] {
 			return true
@@ -76,18 +80,14 @@ func sliceUnsplitWorkerLWSPodsForReplica(workerIWL InitialWorkloadPodGroup, base
 	for _, p := range workerIWL.Pods {
 		matched := false
 		origName := p.Name
-		if pMeta := asMap(p.Manifest["metadata"]); pMeta != nil {
-			if pAnns := asMap(pMeta["annotations"]); pAnns != nil {
-				if on := asString(pAnns["kueue-optimizer.gke.io/original-name"]); on != "" {
-					origName = on
-				}
+		if p.Manifest != nil {
+			if on := p.Manifest.Annotations["kueue-optimizer.gke.io/original-name"]; on != "" {
+				origName = on
 			}
-			if pLbls := asMap(pMeta["labels"]); pLbls != nil {
-				if rawGI := strings.TrimSpace(asString(pLbls["leaderworkerset.sigs.k8s.io/group-index"])); rawGI != "" {
-					if gi, err := strconv.Atoi(rawGI); err == nil && gi >= 0 && gi < totalReplicas {
-						buckets[gi] = append(buckets[gi], p)
-						matched = true
-					}
+			if rawGI := strings.TrimSpace(p.Manifest.Labels["leaderworkerset.sigs.k8s.io/group-index"]); rawGI != "" {
+				if gi, err := strconv.Atoi(rawGI); err == nil && gi >= 0 && gi < totalReplicas {
+					buckets[gi] = append(buckets[gi], p)
+					matched = true
 				}
 			}
 		}
@@ -270,16 +270,14 @@ func matchInitialLinks(
 
 	mkACNames := make(map[string]bool)
 	for name, doc := range mgmtBundle.AdmissionChecks {
-		if asString(asMap(doc["spec"])["controllerName"]) == MultiKueueControllerName {
+		if doc != nil && doc.Spec.ControllerName == MultiKueueControllerName {
 			mkACNames[name] = true
 		}
 	}
 	mkCQNames := make(map[string]bool)
-	for _, doc := range mgmtBundle.PrereqAndQueueDocs {
-		if asString(doc["kind"]) == "ClusterQueue" && cqHasMultiKueueAdmissionCheck(doc, mkACNames) {
-			if name := asString(asMap(doc["metadata"])["name"]); name != "" {
-				mkCQNames[name] = true
-			}
+	for _, doc := range docsOfKind(mgmtBundle, "ClusterQueue") {
+		if cq := mkDecodeTyped[kueuev1beta2.ClusterQueue](doc); cq != nil && cq.Name != "" && cqHasMultiKueueAdmissionCheck(cq, mkACNames) {
+			mkCQNames[cq.Name] = true
 		}
 	}
 
@@ -332,12 +330,16 @@ func matchInitialLinks(
 		rawAssigned := mIWL.AssignedClusterName
 		// Evaluate MultiKueue eligibility BEFORE scanning workers so management-local t0 workloads
 		// never steal same-named worker-local workloads.
+		managedBy := ""
+		if mIWL.RawParentManifest != nil && mIWL.RawParentManifest.Object != nil {
+			managedBy, _, _ = unstructured.NestedString(mIWL.RawParentManifest.Object, "spec", "managedBy")
+		}
 		isMKManaged := rawAssigned != "" ||
 			mIWL.MultiKueueOrigin != "" ||
 			mIWL.MultiKueueOriginUID != "" ||
 			mIWL.PrebuiltWorkloadName != "" ||
 			(mIWL.ClusterQueueName != "" && mkCQNames[mIWL.ClusterQueueName]) ||
-			asString(asMap(mIWL.RawParentManifest["spec"])["managedBy"]) == MultiKueueControllerName
+			managedBy == MultiKueueControllerName
 		if !isMKManaged {
 			mgmtLocalOut = append(mgmtLocalOut, mChunks...)
 			continue
@@ -446,32 +448,31 @@ func matchInitialLinks(
 	return links, linkedKeys, mgmtLocalOut
 }
 
-func summarizeWorkerNodeGeometry(nodes []map[string]any) (int, int, int, int) {
+func summarizeWorkerNodeGeometry(nodes []*corev1.Node) (int, int, int, int) {
 	if len(nodes) == 0 {
 		return 1, 4, 16, 110
 	}
 	maxCPU, maxMem, maxPods := 1, 1, 1
 	for _, nd := range nodes {
-		st := asMap(nd["status"])
-		alloc := asMap(st["allocatable"])
-		if len(alloc) == 0 {
-			alloc = asMap(st["capacity"])
+		var alloc corev1.ResourceList
+		if nd != nil {
+			alloc = nd.Status.Allocatable
+			if len(alloc) == 0 {
+				alloc = nd.Status.Capacity
+			}
 		}
-		cpuRaw := alloc["cpu"]
-		if cpuRaw == nil {
-			cpuRaw = "4"
+		c := 4
+		if q, ok := alloc[corev1.ResourceCPU]; ok {
+			c = max(1, int(math.Ceil(schema.QuantityToStandardFloat(q, "cpu"))))
 		}
-		memRaw := alloc["memory"]
-		if memRaw == nil {
-			memRaw = "16Gi"
+		m := 16
+		if q, ok := alloc[corev1.ResourceMemory]; ok {
+			m = max(1, int(math.Ceil(schema.QuantityToStandardFloat(q, "memory"))))
 		}
-		podsRaw := alloc["pods"]
-		if podsRaw == nil {
-			podsRaw = "110"
+		p := 110
+		if q, ok := alloc[corev1.ResourcePods]; ok {
+			p = max(1, int(math.Round(schema.QuantityToStandardFloat(q, "pods"))))
 		}
-		c := max(1, int(math.Ceil(schema.ParseK8sQuantity(cpuRaw, "cpu"))))
-		m := max(1, int(math.Ceil(schema.ParseK8sQuantity(memRaw, "memory"))))
-		p := max(1, int(math.Round(schema.ParseK8sQuantity(podsRaw, "pods"))))
 		if c > maxCPU {
 			maxCPU = c
 		}

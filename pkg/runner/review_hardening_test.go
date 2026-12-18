@@ -31,7 +31,13 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/rest"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -222,8 +228,8 @@ func TestLeaderWorkerSetMultiReplicaExpansionAndNeutralPrioritySynthesis(t *test
 			if sw.PodCount != 2 {
 				t.Errorf("replica %q PodCount = %d, want 2", sw.Name, sw.PodCount)
 			}
-			for _, rawRJ := range asSlice(asMap(sw.Manifest["spec"])["replicatedJobs"]) {
-				if rep := asInt(asMap(rawRJ)["replicas"], -1); rep != 1 {
+			for _, rawRJ := range schema.AsSlice(schema.AsMap(sw.Manifest.Object["spec"])["replicatedJobs"]) {
+				if rep := schema.ParseIntOr(schema.AsMap(rawRJ)["replicas"], -1); rep != 1 {
 					t.Errorf("replica %q replicatedJob replicas = %d, want 1", sw.Name, rep)
 				}
 			}
@@ -233,11 +239,11 @@ func TestLeaderWorkerSetMultiReplicaExpansionAndNeutralPrioritySynthesis(t *test
 			if sw.PodCount != 1 {
 				t.Errorf("omitted-parallelism Job PodCount = %d, want 1 (not completions=10)", sw.PodCount)
 			}
-			mAnn := asMap(asMap(sw.Manifest["metadata"])["annotations"])
-			if gotWaves := asString(mAnn["kueue-optimizer.gke.io/pod-waves"]); gotWaves != "10" {
+			mAnn := sw.Manifest.GetAnnotations()
+			if gotWaves := mAnn["kueue-optimizer.gke.io/pod-waves"]; gotWaves != "10" {
 				t.Errorf("omitted-parallelism Job pod-waves = %q, want 10", gotWaves)
 			}
-			if gotExec := asString(mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"]); gotExec != "10" {
+			if gotExec := mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"]; gotExec != "10" {
 				t.Errorf("omitted-parallelism Job per-wave pod-execution-time-seconds = %q, want 10 (100s / 10 waves)", gotExec)
 			}
 		}
@@ -253,16 +259,20 @@ func TestLeaderWorkerSetMultiReplicaExpansionAndNeutralPrioritySynthesis(t *test
 	foundWPC := false
 	foundK8sPC := false
 	for _, doc := range bundle.PrereqAndQueueDocs {
-		if asString(doc["kind"]) == "WorkloadPriorityClass" && schema.MetaName(doc) == "undeclared-prio-a" {
-			foundWPC = true
-			if val := asInt(doc["value"], -999); val != 0 {
-				t.Fatalf("synthesized WorkloadPriorityClass value = %d, want neutral 0", val)
+		switch typed := doc.(type) {
+		case *kueuev1beta2.WorkloadPriorityClass:
+			if typed.Name == "undeclared-prio-a" {
+				foundWPC = true
+				if typed.Value != 0 {
+					t.Fatalf("synthesized WorkloadPriorityClass value = %d, want neutral 0", typed.Value)
+				}
 			}
-		}
-		if asString(doc["kind"]) == "PriorityClass" && schema.MetaName(doc) == "undeclared-k8s-pc" {
-			foundK8sPC = true
-			if val := asInt(doc["value"], -999); val != 0 {
-				t.Fatalf("synthesized PriorityClass value = %d, want neutral 0", val)
+		case *schedulingv1.PriorityClass:
+			if typed.Name == "undeclared-k8s-pc" {
+				foundK8sPC = true
+				if typed.Value != 0 {
+					t.Fatalf("synthesized PriorityClass value = %d, want neutral 0", typed.Value)
+				}
 			}
 		}
 	}
@@ -282,41 +292,40 @@ func TestServingWorkloadDisappearanceRecordedAsGarbageCollectedNotPreempted(t *t
 		WorkloadNamespaces:       []string{"default"},
 		PrimaryWorkloadNamespace: "default",
 		ScheduledWorkflows: []ScheduledWorkflow{
-			{Namespace: "default", ObjectKind: "Deployment", Name: "web", Manifest: map[string]any{"kind": "Deployment", "metadata": map[string]any{"name": "web", "namespace": "default"}}},
+			{Namespace: "default", ObjectKind: "Deployment", Name: "web", Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "Deployment", "metadata": map[string]any{"name": "web", "namespace": "default"}}}},
 		},
 	}
 	s := newSingleClusterReplayState(mgr, bundle, ReplayOptions{Speedup: 1.0})
 	wk := [2]string{"default", "deployment-web-abc"}
 	s.liveServingWLs[wk] = liveServingEntry{
 		DeploymentName: "web",
-		Doc: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "Workload",
-			"metadata":   map[string]any{"name": wk[1], "namespace": wk[0]},
-			"status": map[string]any{
-				"conditions": []any{
-					map[string]any{"type": "Admitted", "status": "True", "reason": "Admitted"},
+		Doc: &kueuev1beta2.Workload{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "Workload"},
+			ObjectMeta: metav1.ObjectMeta{Name: wk[1], Namespace: wk[0]},
+			Status: kueuev1beta2.WorkloadStatus{
+				Conditions: []metav1.Condition{
+					{Type: "Admitted", Status: metav1.ConditionTrue, Reason: "Admitted"},
 				},
 			},
 		},
 	}
 
 	// Sync with empty live workload list (workload vanished unexpectedly without clean scale-down or node failure).
-	s.syncServingWorkloads(context.Background(), nil, []map[string]any{}, nil)
+	s.syncServingWorkloads(context.Background(), nil, []*kueuev1beta2.Workload{}, nil)
 
 	retDoc, ok := s.retiredServingWorkloads[wk]
 	if !ok {
 		t.Fatalf("expected disappeared serving workload recorded in retiredServingWorkloads")
 	}
-	if schema.HasConditionTrue(retDoc, "Evicted") {
+	if schema.HasMetaConditionTrue(retDoc.Status.Conditions, "Evicted") {
 		t.Fatalf("disappeared serving workload must NOT fabricate Evicted=True/Preempted: %+v", retDoc)
 	}
-	fin := schema.GetCondition(retDoc, "Finished")
-	if fin == nil || asString(fin["status"]) != "True" || asString(fin["reason"]) != "GarbageCollected" {
+	fin := apimeta.FindStatusCondition(retDoc.Status.Conditions, "Finished")
+	if fin == nil || fin.Status != metav1.ConditionTrue || fin.Reason != "GarbageCollected" {
 		t.Fatalf("expected Finished=True reason=GarbageCollected, got %+v", fin)
 	}
-	adm := schema.GetCondition(retDoc, "Admitted")
-	if adm == nil || asString(adm["reason"]) == "Unsuspended" {
+	adm := apimeta.FindStatusCondition(retDoc.Status.Conditions, "Admitted")
+	if adm == nil || adm.Reason == "Unsuspended" {
 		t.Fatalf("GarbageCollected must not rewrite Admitted condition to bogus Unsuspended reason: %+v", adm)
 	}
 }
@@ -329,7 +338,7 @@ func TestDeleteWorkflowAndChildrenUsesValidV1DeleteOptions(t *testing.T) {
 			body, _ := io.ReadAll(r.Body)
 			var obj map[string]any
 			_ = json.Unmarshal(body, &obj)
-			seenDeleteAPIVer = asString(obj["apiVersion"])
+			seenDeleteAPIVer = schema.AsString(obj["apiVersion"])
 			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
 			return
 		}
@@ -341,7 +350,10 @@ func TestDeleteWorkflowAndChildrenUsesValidV1DeleteOptions(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{
+		Host:          srv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +378,7 @@ func TestDeleteWorkflowAndChildrenUsesValidV1DeleteOptions(t *testing.T) {
 func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing.T) {
 	// 1. Long multi-replica LWS name (> 45 chars) must produce distinct metadata.name per replica.
 	longName := "super-long-production-leaderworkerset-inference-deployment-name-alpha"
-	rawLWS := map[string]any{
+	rawLWS := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "leaderworkerset.x-k8s.io/v1",
 		"kind":       "LeaderWorkerSet",
 		"metadata": map[string]any{
@@ -375,9 +387,9 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 			"labels":    map[string]any{"kueue.x-k8s.io/queue-name": "lq-a"},
 		},
 		"spec": map[string]any{
-			"replicas": 3,
+			"replicas": int64(3),
 			"leaderWorkerTemplate": map[string]any{
-				"size": 2,
+				"size": int64(2),
 				"workerTemplate": map[string]any{
 					"spec": map[string]any{
 						"containers": []any{map[string]any{"name": "w", "image": "pause"}},
@@ -385,7 +397,7 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 				},
 			},
 		},
-	}
+	}}
 	sanitized, _ := InjectPodExecutionTimeAndSanitizeWorkflow(rawLWS, SanitizeWorkflowOptions{
 		ExecStr:                  "10",
 		RawDurationSec:           10,
@@ -412,7 +424,7 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 	}
 	seenMetaNames := map[string]bool{}
 	for i, rep := range expanded {
-		mName := asString(asMap(rep.Manifest["metadata"])["name"])
+		mName := rep.Manifest.GetName()
 		maxLen := maxWorkflowNameLen(rep.Manifest, "JobSet")
 		if len(mName) > maxLen || !strings.HasSuffix(mName, fmt.Sprintf("-r%d", i)) {
 			t.Errorf("replica %d metadata.name = %q (len=%d, max=%d), expected suffix -r%d within maxLen", i, mName, len(mName), maxLen, i)
@@ -511,15 +523,15 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 	if par != 3 || comp != 3 || waves != 1 {
 		t.Errorf("jobParallelismAndWaves(p=8,c=3) = (%d,%d,%d), want (3,3,1)", par, comp, waves)
 	}
-	_, zeroPods := InjectPodExecutionTimeAndSanitizeWorkflow(map[string]any{
+	_, zeroPods := InjectPodExecutionTimeAndSanitizeWorkflow(&unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
 		"metadata":   map[string]any{"name": "zero-job", "namespace": "default"},
 		"spec": map[string]any{
-			"parallelism": 0,
+			"parallelism": int64(0),
 			"template":    map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause"}}}},
 		},
-	}, SanitizeWorkflowOptions{ExecStr: "10", RawDurationSec: 10, CompressedDurationSec: 10, Speedup: 1.0})
+	}}, SanitizeWorkflowOptions{ExecStr: "10", RawDurationSec: 10, CompressedDurationSec: 10, Speedup: 1.0})
 	if zeroPods != 0 {
 		t.Errorf("Job with parallelism=0 returned totalPods=%d, want 0", zeroPods)
 	}
@@ -624,7 +636,7 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 		if iwl.ResubmitItem == nil {
 			t.Fatalf("T0 LWS replica %d missing ResubmitItem", i)
 		}
-		if rjs := asSlice(asMap(iwl.ResubmitItem.Manifest["spec"])["replicatedJobs"]); len(rjs) == 0 || asInt(asMap(rjs[0])["replicas"], 0) != 1 {
+		if rjs := schema.AsSlice(schema.AsMap(iwl.ResubmitItem.Manifest.Object["spec"])["replicatedJobs"]); len(rjs) == 0 || schema.ParseIntOr(schema.AsMap(rjs[0])["replicas"], 0) != 1 {
 			t.Errorf("T0 LWS replica %d ResubmitItem not single-replica: %+v", i, rjs)
 		}
 	}
@@ -756,8 +768,8 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 		if iwl.RawParentManifest == nil || iwl.ResubmitItem == nil {
 			t.Fatalf("replica %q missing RawParentManifest or ResubmitItem", iwl.OwnerName)
 		}
-		rawName := asString(asMap(iwl.RawParentManifest["metadata"])["name"])
-		resubName := asString(asMap(iwl.ResubmitItem.Manifest["metadata"])["name"])
+		rawName := iwl.RawParentManifest.GetName()
+		resubName := iwl.ResubmitItem.Manifest.GetName()
 		if rawName == "" || rawName != resubName {
 			t.Errorf("replica %q RawParentManifest.name (%q) != ResubmitItem.Manifest.name (%q)", iwl.OwnerName, rawName, resubName)
 		}
@@ -794,10 +806,10 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 		ScrapedWorkloadName: "wl-alpha",
 		MultiKueueOriginUID: "uid-alpha",
 		Pods: []InitialPodSpec{
-			{Name: "p0a", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: map[string]any{"metadata": map[string]any{"annotations": map[string]any{"kueue-optimizer.gke.io/original-name": lwsLongA + "-0"}}}},
-			{Name: "p0b", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: map[string]any{"metadata": map[string]any{"annotations": map[string]any{"kueue-optimizer.gke.io/original-name": lwsLongA + "-0-1"}}}},
-			{Name: "p1a", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: map[string]any{"metadata": map[string]any{"annotations": map[string]any{"kueue-optimizer.gke.io/original-name": lwsLongA + "-1"}}}},
-			{Name: "p1b", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: map[string]any{"metadata": map[string]any{"annotations": map[string]any{"kueue-optimizer.gke.io/original-name": lwsLongA + "-1-1"}}}},
+			{Name: "p0a", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"kueue-optimizer.gke.io/original-name": lwsLongA + "-0"}}}},
+			{Name: "p0b", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"kueue-optimizer.gke.io/original-name": lwsLongA + "-0-1"}}}},
+			{Name: "p1a", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"kueue-optimizer.gke.io/original-name": lwsLongA + "-1"}}}},
+			{Name: "p1b", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{"kueue-optimizer.gke.io/original-name": lwsLongA + "-1-1"}}}},
 		},
 	}
 	linksUnsplit, linkedKeysUnsplit, _ := matchInitialLinks(mgmtSplit, map[string]*ScenarioBundle{"w1": {InitialWorkloads: []InitialWorkloadPodGroup{unsplitWorkerIWL}}}, []string{"w1"}, "mk", nil)
@@ -818,16 +830,20 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 	var deletedPaths []string
 	var delMu sync.Mutex
 	delSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodDelete {
 			delMu.Lock()
 			deletedPaths = append(deletedPaths, r.URL.Path)
 			delMu.Unlock()
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{}`))
+		_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
 	}))
 	defer delSrv.Close()
-	delCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: delSrv.URL}, nil)
+	delCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{
+		Host:          delSrv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -852,8 +868,8 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 		initialWLSiblingsByKey: map[string]map[[2]string][][2]string{ManagementClusterKey: {}},
 		initialWLByKey: map[string]map[[2]string]InitialWorkloadPodGroup{
 			ManagementClusterKey: {
-				sk0: {Namespace: "default", WorkloadName: "t0pg-lws-r0", RawParentManifest: map[string]any{"apiVersion": "jobset.x-k8s.io/v1alpha2"}},
-				sk1: {Namespace: "default", WorkloadName: "t0pg-lws-r1", RawParentManifest: map[string]any{"apiVersion": "jobset.x-k8s.io/v1alpha2"}},
+				sk0: {Namespace: "default", WorkloadName: "t0pg-lws-r0", RawParentManifest: &unstructured.Unstructured{Object: map[string]any{"apiVersion": "jobset.x-k8s.io/v1alpha2"}}},
+				sk1: {Namespace: "default", WorkloadName: "t0pg-lws-r1", RawParentManifest: &unstructured.Unstructured{Object: map[string]any{"apiVersion": "jobset.x-k8s.io/v1alpha2"}}},
 			},
 		},
 		mgrT0ParentBySynthetic: map[[2]string][2]string{
@@ -894,11 +910,11 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 
 	// 4. (9-loader_duration) Expanded LWS with 2 distinct incarnations keeps incarnation 1 in median imputation.
 	sws := []ScheduledWorkflow{
-		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r0", CanonicalOwnerName: "lws-a", IncarnationIndex: 0, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 60, Manifest: map[string]any{"kind": "JobSet"}},
-		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r1", CanonicalOwnerName: "lws-a", IncarnationIndex: 0, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 60, Manifest: map[string]any{"kind": "JobSet"}},
-		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r0", CanonicalOwnerName: "lws-a", IncarnationIndex: 1, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 300, Manifest: map[string]any{"kind": "JobSet"}},
-		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r1", CanonicalOwnerName: "lws-a", IncarnationIndex: 1, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 300, Manifest: map[string]any{"kind": "JobSet"}},
-		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-missing", LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: false, ExecutionDurationSec: 10, Manifest: map[string]any{"kind": "JobSet", "metadata": map[string]any{}}},
+		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r0", CanonicalOwnerName: "lws-a", IncarnationIndex: 0, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 60, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet"}}},
+		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r1", CanonicalOwnerName: "lws-a", IncarnationIndex: 0, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 60, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet"}}},
+		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r0", CanonicalOwnerName: "lws-a", IncarnationIndex: 1, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 300, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet"}}},
+		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-a-r1", CanonicalOwnerName: "lws-a", IncarnationIndex: 1, LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: true, ExecutionDurationSec: 300, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet"}}},
+		{Namespace: "default", ObjectKind: "LeaderWorkerSet", Name: "lws-missing", LocalQueueName: "lq1", PodCount: 2, IndexedFromExecutionTime: false, ExecutionDurationSec: 10, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet", "metadata": map[string]any{}}}},
 	}
 	_, imputed, err := applyMissingDurationPolicy(sws, nil, "impute", 10, 1.0, 0.1, nil, nil, "")
 	if err != nil || imputed != 1 {
@@ -912,6 +928,7 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 	// 5. (9-multikueue_outage) Failed ScaleDeployment(0) when reconnection also fails MUST keep
 	// worker marked offline (never rolling back to online with a nil ChamberClient!).
 	scaleFailSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":500,"message":"scale failed"}`))
 	}))
@@ -954,7 +971,7 @@ func TestPass5RunnerFixes(t *testing.T) {
 	// label on BOTH expandLeaderWorkerSetScheduledItems and T0 RawParentManifest, while preserving
 	// exact formatLWSReplicaName consistency without relying on the label text.
 	lwsLong := strings.Repeat("a", 70)
-	lwsLongRaw := map[string]any{
+	lwsLongRaw := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "leaderworkerset.x-k8s.io/v1",
 		"kind":       "LeaderWorkerSet",
 		"metadata": map[string]any{
@@ -963,9 +980,9 @@ func TestPass5RunnerFixes(t *testing.T) {
 			"labels":    map[string]any{"kueue.x-k8s.io/queue-name": "lq1"},
 		},
 		"spec": map[string]any{
-			"replicas": 2,
+			"replicas": int64(2),
 			"leaderWorkerTemplate": map[string]any{
-				"size": 2,
+				"size": int64(2),
 				"leaderTemplate": map[string]any{
 					"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "image": "pause", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
 				},
@@ -974,7 +991,7 @@ func TestPass5RunnerFixes(t *testing.T) {
 				},
 			},
 		},
-	}
+	}}
 	translatedJS, _ := InjectPodExecutionTimeAndSanitizeWorkflow(lwsLongRaw, SanitizeWorkflowOptions{
 		ExecStr:                  "10",
 		RawDurationSec:           10,
@@ -1002,7 +1019,7 @@ func TestPass5RunnerFixes(t *testing.T) {
 		t.Fatalf("expected 2 expanded LWS replicas, got %d", len(expanded))
 	}
 	for i, rep := range expanded {
-		lbl := asString(asMap(asMap(rep.Manifest["metadata"])["labels"])["leaderworkerset.sigs.k8s.io/name"])
+		lbl := rep.Manifest.GetLabels()["leaderworkerset.sigs.k8s.io/name"]
 		if lbl == "" || len(lbl) > 63 || !isValidK8sLabelValue(lbl) {
 			t.Errorf("replica %d invalid leaderworkerset.sigs.k8s.io/name label %q (len=%d)", i, lbl, len(lbl))
 		}
@@ -1012,11 +1029,11 @@ func TestPass5RunnerFixes(t *testing.T) {
 	// unassigned pods set podSetName MUST balance uniformly by resource profile (1 leader + 1 worker per replica).
 	t0 := 1000.0
 	pi := &parsedInfra{
-		LQsByKey: map[schema.NamespaceNameKey]map[string]any{
-			{Namespace: "default", Name: "lq1"}: {"spec": map[string]any{"clusterQueue": "cq1"}},
+		LQsByKey: map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue{
+			{Namespace: "default", Name: "lq1"}: {Spec: kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq1"}},
 		},
-		CQs: map[string]map[string]any{
-			"cq1": {"metadata": map[string]any{"name": "cq1"}, "spec": map[string]any{"resourceGroups": []any{}}},
+		CQs: map[string]*kueuev1beta2.ClusterQueue{
+			"cq1": {ObjectMeta: metav1.ObjectMeta{Name: "cq1"}},
 		},
 	}
 	candPartial := &admittedInitialCandidate{
@@ -1033,11 +1050,11 @@ func TestPass5RunnerFixes(t *testing.T) {
 	// unassigned synthesized pods HAVE podSetName="leader"/"worker" and use "resourceRequest"
 	// (the field read by extractPodResourceRequests). Without profile matching, synth-leader
 	// would land on r0 (giving r0 two cpu=1 pods and r1 two cpu=2 pods).
-	candPods := []schema.InitialPodEntry{
-		{Namespace: "default", PodName: lwsLong + "-0", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}, "resourceRequest": map[string]any{"cpu": "1"}}},
-		{Namespace: "default", PodName: lwsLong + "-1-1", Payload: map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "1"}, "resourceRequest": map[string]any{"cpu": "2"}}},
-		{Namespace: "default", PodName: "synth-leader", Payload: map[string]any{"podSetName": "leader", "resourceRequest": map[string]any{"cpu": "1"}}},
-		{Namespace: "default", PodName: "synth-worker", Payload: map[string]any{"podSetName": "worker", "resourceRequest": map[string]any{"cpu": "2"}}},
+	candPods := []schema.ScrapedPodEntry{
+		{Namespace: "default", PodName: lwsLong + "-0", Payload: &schema.ScrapedPodPayload{Labels: schema.FlexStringMap{"leaderworkerset.sigs.k8s.io/group-index": "0"}, ResourceRequest: schema.FlexStringMap{"cpu": "1"}}},
+		{Namespace: "default", PodName: lwsLong + "-1-1", Payload: &schema.ScrapedPodPayload{Labels: schema.FlexStringMap{"leaderworkerset.sigs.k8s.io/group-index": "1"}, ResourceRequest: schema.FlexStringMap{"cpu": "2"}}},
+		{Namespace: "default", PodName: "synth-leader", Payload: &schema.ScrapedPodPayload{PodSetName: "leader", ResourceRequest: schema.FlexStringMap{"cpu": "1"}}},
+		{Namespace: "default", PodName: "synth-worker", Payload: &schema.ScrapedPodPayload{PodSetName: "worker", ResourceRequest: schema.FlexStringMap{"cpu": "2"}}},
 	}
 	nextResub := 10
 	iwls, err := materializeInitialWorkloadsForCandidate(
@@ -1074,13 +1091,12 @@ func TestPass5RunnerFixes(t *testing.T) {
 		if iwl.RawParentManifest == nil {
 			t.Fatalf("replica %d missing RawParentManifest", i)
 		}
-		pMeta := asMap(iwl.RawParentManifest["metadata"])
-		pLbl := asString(asMap(pMeta["labels"])["leaderworkerset.sigs.k8s.io/name"])
+		pLbl := iwl.RawParentManifest.GetLabels()["leaderworkerset.sigs.k8s.io/name"]
 		if len(pLbl) > 63 || !isValidK8sLabelValue(pLbl) {
 			t.Errorf("replica %d RawParentManifest label invalid: %q (len=%d)", i, pLbl, len(pLbl))
 		}
-		wantName := asString(asMap(expanded[i].Manifest["metadata"])["name"])
-		if gotName := asString(pMeta["name"]); gotName != wantName {
+		wantName := expanded[i].Manifest.GetName()
+		if gotName := iwl.RawParentManifest.GetName(); gotName != wantName {
 			t.Errorf("replica %d RawParentManifest name %q != expanded JobSet name %q", i, gotName, wantName)
 		}
 	}
@@ -1141,8 +1157,8 @@ func TestPass5RunnerFixes(t *testing.T) {
 		WorkloadName: "wl-bar", Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "bar",
 		ScrapedWorkloadName: "wl-bar", MultiKueueOrigin: "mk",
 		Pods: []InitialPodSpec{
-			{Name: "bar-0", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: map[string]any{"metadata": map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}}}},
-			{Name: "bar-0-1", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: map[string]any{"metadata": map[string]any{"labels": map[string]any{"leaderworkerset.sigs.k8s.io/group-index": "0"}}}},
+			{Name: "bar-0", ResourceRequest: map[string]string{"cpu": "1"}, Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"leaderworkerset.sigs.k8s.io/group-index": "0"}}}},
+			{Name: "bar-0-1", ResourceRequest: map[string]string{"cpu": "2"}, Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"leaderworkerset.sigs.k8s.io/group-index": "0"}}}},
 		},
 	}
 	linksPart, _, _ := matchInitialLinks(
@@ -1226,8 +1242,8 @@ func TestPass5RunnerFixes(t *testing.T) {
 		},
 	}
 	swInc := []ScheduledWorkflow{
-		{Namespace: "default", ObjectKind: "Job", Name: "repeat-job", LocalQueueName: "lq-main", CreationEpoch: ce1, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: map[string]any{"kind": "Job"}},
-		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-other", CreationEpoch: 1600, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: map[string]any{"kind": "Job", "metadata": map[string]any{}}},
+		{Namespace: "default", ObjectKind: "Job", Name: "repeat-job", LocalQueueName: "lq-main", CreationEpoch: ce1, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "Job"}}},
+		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-other", CreationEpoch: 1600, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "Job", "metadata": map[string]any{}}}},
 	}
 	_, impCnt, err := applyMissingDurationPolicy(swInc, execIdx, "impute", 5, 1.0, 0.1, nil, nil, "")
 	if err != nil || impCnt != 1 {
@@ -1240,6 +1256,7 @@ func TestPass5RunnerFixes(t *testing.T) {
 	// 6. (Item 13-outage) If shutdown/cancel is active when ScaleDeployment(0) fails, abort phantom outage
 	// immediately so reports do not retain an open OutageInterval.
 	stopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer stopSrv.Close()
@@ -1283,17 +1300,17 @@ func TestPass6RunnerFixes(t *testing.T) {
 	//   (a) Missing WPC label must NOT fall through to PodSpec K8s priorityClassName.
 	//   (b) Workload with neither WPC nor PodSpec priorityClassName uses lowest-value globalDefault K8s PC.
 	pi := &parsedInfra{
-		PriorityClassesByName: map[string]map[string]any{},
-		K8sPriorityClasses: map[string]map[string]any{
-			"k8s-high":     {"value": 900},
-			"def-higher":   {"value": 50, "globalDefault": true},
-			"def-lowest-b": {"value": 10, "globalDefault": true},
-			"def-lowest-a": {"value": 10, "globalDefault": true},
+		PriorityClassesByName: map[string]*kueuev1beta2.WorkloadPriorityClass{},
+		K8sPriorityClasses: map[string]*schedulingv1.PriorityClass{
+			"k8s-high":     {Value: 900},
+			"def-higher":   {Value: 50, GlobalDefault: true},
+			"def-lowest-b": {Value: 10, GlobalDefault: true},
+			"def-lowest-a": {Value: 10, GlobalDefault: true},
 		},
 	}
 	candMissingWPC := &admittedInitialCandidate{
 		Kind: "Job",
-		RawObj: map[string]any{
+		RawObj: &unstructured.Unstructured{Object: map[string]any{
 			"metadata": map[string]any{
 				"labels": map[string]any{"kueue.x-k8s.io/priority-class": "missing-wpc"},
 			},
@@ -1302,9 +1319,9 @@ func TestPass6RunnerFixes(t *testing.T) {
 					"spec": map[string]any{"priorityClassName": "k8s-high"},
 				},
 			},
-		},
+		}},
 	}
-	pcName, prioVal, err := resolveCandidatePriority(candMissingWPC, pi, map[string]any{"kueue.x-k8s.io/priority-class": "missing-wpc"}, nil)
+	pcName, prioVal, err := resolveCandidatePriority(candMissingWPC, pi, map[string]string{"kueue.x-k8s.io/priority-class": "missing-wpc"}, nil)
 	if err != nil {
 		t.Fatalf("resolveCandidatePriority(missing-wpc): %v", err)
 	}
@@ -1314,14 +1331,14 @@ func TestPass6RunnerFixes(t *testing.T) {
 
 	candGlobalDef := &admittedInitialCandidate{
 		Kind: "Job",
-		RawObj: map[string]any{
+		RawObj: &unstructured.Unstructured{Object: map[string]any{
 			"metadata": map[string]any{},
 			"spec": map[string]any{
 				"template": map[string]any{
 					"spec": map[string]any{},
 				},
 			},
-		},
+		}},
 	}
 	_, defVal, err := resolveCandidatePriority(candGlobalDef, pi, nil, nil)
 	if err != nil {
@@ -1336,6 +1353,7 @@ func TestPass6RunnerFixes(t *testing.T) {
 	ctxRoll, cancelRoll := context.WithCancel(context.Background())
 	var hitCount atomic.Int32
 	rollSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		n := hitCount.Add(1)
 		if n >= 2 {
 			// Cancel ctx during rollback reconnect after ScaleDeployment(0) already failed.
@@ -1389,9 +1407,9 @@ func TestPass6RunnerFixes(t *testing.T) {
 		},
 	}
 	swDrift := []ScheduledWorkflow{
-		{Namespace: "default", ObjectKind: "Job", Name: "drift-job", LocalQueueName: "lq-main", CreationEpoch: ceWF, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: map[string]any{"kind": "Job"}},
+		{Namespace: "default", ObjectKind: "Job", Name: "drift-job", LocalQueueName: "lq-main", CreationEpoch: ceWF, PodCount: 1, IndexedFromExecutionTime: true, ExecutionDurationSec: 50, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "Job"}}},
 		// Use an unindexed queue so missing-job falls through to globalDurs (where durDup=999.0 would leak if 2.0s tolerance regressed to 0.5s).
-		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-unseen", CreationEpoch: 1500, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: map[string]any{"kind": "Job", "metadata": map[string]any{}}},
+		{Namespace: "default", ObjectKind: "Job", Name: "missing-job", LocalQueueName: "lq-unseen", CreationEpoch: 1500, PodCount: 1, IndexedFromExecutionTime: false, ExecutionDurationSec: 5, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "Job", "metadata": map[string]any{}}}},
 	}
 	_, impCnt, err := applyMissingDurationPolicy(swDrift, execIdxDrift, "impute", 5, 1.0, 0.1, nil, nil, "")
 	if err != nil || impCnt != 1 {
@@ -1417,15 +1435,15 @@ func TestPass6RunnerFixes(t *testing.T) {
 	}
 	cands, _, _ := matchInitialPodsToCandidates(
 		nil,
-		[]schema.InitialPodEntry{
+		[]schema.ScrapedPodEntry{
 			{
 				Namespace: "override-ns",
 				PodName:   "synth-pod-0",
-				Payload: map[string]any{
-					"namespace":    "orig-team",
-					"workloadName": "wl-synth",
-					"ownerKind":    "PodGroup",
-					"ownerName":    "pg-synth",
+				Payload: &schema.ScrapedPodPayload{
+					Namespace:    "orig-team",
+					WorkloadName: "wl-synth",
+					OwnerKind:    "PodGroup",
+					OwnerName:    "pg-synth",
 				},
 			},
 		},
@@ -1532,11 +1550,17 @@ func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
 	}))
 	defer mgrSrv.Close()
 
-	hostClient, err := k8sclient.NewHostClientFromConfig(&rest.Config{Host: hostSrv.URL})
+	hostClient, err := k8sclient.NewHostClientFromConfig(&rest.Config{
+		Host:          hostSrv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	mgrCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: mgrSrv.URL}, nil)
+	mgrCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{
+		Host:          mgrSrv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1582,14 +1606,14 @@ func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
 					EventType:           "Update",
 					ObjectKind:          "MultiKueueCluster",
 					Name:                "w1",
-					Manifest: map[string]any{
+					Manifest: &unstructured.Unstructured{Object: map[string]any{
 						"apiVersion": "kueue.x-k8s.io/v1beta2",
 						"kind":       "MultiKueueCluster",
 						"metadata": map[string]any{
 							"name":        "w1",
 							"annotations": map[string]any{ClusterOutageAnnotation: "true"},
 						},
-					},
+					}},
 				},
 				{
 					TargetWallOffsetSec: 0.02,
@@ -1597,11 +1621,11 @@ func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
 					EventType:           "New",
 					ObjectKind:          "ClusterQueue",
 					Name:                "cq-fail",
-					Manifest: map[string]any{
+					Manifest: &unstructured.Unstructured{Object: map[string]any{
 						"apiVersion": "kueue.x-k8s.io/v1beta2",
 						"kind":       "ClusterQueue",
 						"metadata":   map[string]any{"name": "cq-fail"},
-					},
+					}},
 				},
 			},
 		},
@@ -1661,29 +1685,29 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 		if _, err := parseBoundedLWSReplicas(rawRep, "default", "huge-lws", 1); err == nil {
 			t.Errorf("parseBoundedLWSReplicas accepted invalid/oversized replicas=%#v", rawRep)
 		}
-		rawLWS := map[string]any{
+		rawLWS := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "leaderworkerset.x-k8s.io/v1",
 			"kind":       "LeaderWorkerSet",
 			"metadata":   map[string]any{"name": "huge-lws", "namespace": "default"},
 			"spec": map[string]any{
 				"replicas": rawRep,
 				"leaderWorkerTemplate": map[string]any{
-					"size":           1,
+					"size":           int64(1),
 					"workerTemplate": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "w", "image": "pause"}}}},
 				},
 			},
-		}
+		}}
 		sw := ScheduledWorkflow{
 			Seq:        1,
 			ObjectKind: "LeaderWorkerSet",
 			Name:       "huge-lws",
 			Namespace:  "default",
-			Manifest: map[string]any{
+			Manifest: &unstructured.Unstructured{Object: map[string]any{
 				"apiVersion": "jobset.x-k8s.io/v1alpha2",
 				"kind":       "JobSet",
 				"metadata":   map[string]any{"name": "huge-lws", "namespace": "default"},
-				"spec":       map[string]any{"replicatedJobs": []any{map[string]any{"name": "worker", "replicas": 1}}},
-			},
+				"spec":       map[string]any{"replicatedJobs": []any{map[string]any{"name": "worker", "replicas": int64(1)}}},
+			}},
 		}
 		nextSeq := 2
 		if _, err := expandLeaderWorkerSetScheduledItems(sw, rawLWS, &nextSeq); err == nil {
@@ -1701,7 +1725,7 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 
 	// Direct synthesis and deployment bootstrap bounds checks (including overflowing replicas*size).
 	piBound := &parsedInfra{
-		CQs: map[string]map[string]any{"cq-a": {"metadata": map[string]any{"name": "cq-a"}}},
+		CQs: map[string]*kueuev1beta2.ClusterQueue{"cq-a": {ObjectMeta: metav1.ObjectMeta{Name: "cq-a"}}},
 	}
 	synthCases := []struct {
 		name string
@@ -1711,41 +1735,41 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 			name: "LWS-replicas-times-size",
 			cand: &admittedInitialCandidate{
 				Namespace: "default", Kind: "LeaderWorkerSet", Name: "huge-lws-size", FromWorkflowsJSON: true,
-				RawObj: map[string]any{"spec": map[string]any{"replicas": 1000, "leaderWorkerTemplate": map[string]any{"size": 200}}},
+				RawObj: &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"replicas": int64(1000), "leaderWorkerTemplate": map[string]any{"size": int64(200)}}}},
 			},
 		},
 		{
 			name: "LWS-mul-overflow",
 			cand: &admittedInitialCandidate{
 				Namespace: "default", Kind: "LeaderWorkerSet", Name: "huge-lws-ovf", FromWorkflowsJSON: true,
-				RawObj: map[string]any{"spec": map[string]any{"replicas": math.MaxInt/2 + 2, "leaderWorkerTemplate": map[string]any{"size": 4}}},
+				RawObj: &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"replicas": int64(math.MaxInt/2 + 2), "leaderWorkerTemplate": map[string]any{"size": int64(4)}}}},
 			},
 		},
 		{
 			name: "Job-parallelism",
 			cand: &admittedInitialCandidate{
 				Namespace: "default", Kind: "Job", Name: "huge-job", FromWorkflowsJSON: true,
-				RawObj: map[string]any{"spec": map[string]any{"parallelism": 1_000_000_000}},
+				RawObj: &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"parallelism": int64(1_000_000_000)}}},
 			},
 		},
 		{
 			name: "PodGroup-total-count",
 			cand: &admittedInitialCandidate{
 				Namespace: "default", Kind: "PodGroup", Name: "huge-pg", FromWorkflowsJSON: true,
-				MemberObjs: []map[string]any{{
+				MemberObjs: []*unstructured.Unstructured{{Object: map[string]any{
 					"metadata": map[string]any{"name": "p0", "annotations": map[string]any{"kueue.x-k8s.io/pod-group-total-count": "1000000000"}},
 					"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
-				}},
+				}}},
 			},
 		},
 		{
 			name: "PodGroup-total-count-overflow",
 			cand: &admittedInitialCandidate{
 				Namespace: "default", Kind: "PodGroup", Name: "huge-pg-ovf", FromWorkflowsJSON: true,
-				MemberObjs: []map[string]any{{
+				MemberObjs: []*unstructured.Unstructured{{Object: map[string]any{
 					"metadata": map[string]any{"name": "p0", "annotations": map[string]any{"kueue.x-k8s.io/pod-group-total-count": "999999999999999999999"}},
 					"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
-				}},
+				}}},
 			},
 		},
 	}
@@ -1756,7 +1780,7 @@ func TestLeaderWorkerSetReplicaBoundRejectsOversized(t *testing.T) {
 	}
 	hugeDepCand := &admittedInitialCandidate{
 		Namespace: "default", Kind: "Deployment", Name: "huge-dep", FromWorkflowsJSON: true,
-		RawObj: map[string]any{"metadata": map[string]any{"name": "huge-dep", "namespace": "default"}, "spec": map[string]any{"replicas": 1_000_000_000}},
+		RawObj: &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"name": "huge-dep", "namespace": "default"}, "spec": map[string]any{"replicas": int64(1_000_000_000)}}},
 	}
 	if _, err := bootstrapInitialDeployment(hugeDepCand, nil, "lq-a", "cq-a", piBound, map[string]map[string]float64{}, initialBuildOptions{Speedup: 1}); err == nil {
 		t.Errorf("bootstrapInitialDeployment accepted Deployment with replicas=1_000_000_000")

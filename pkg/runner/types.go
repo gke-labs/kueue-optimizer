@@ -23,7 +23,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -253,7 +260,7 @@ type InitialPodSpec struct {
 	ResourceRequest      map[string]string
 	RemainingDurationSec float64
 	IsInfinite           bool
-	Manifest             map[string]any
+	Manifest             *corev1.Pod
 	AggregatedPodCount   int
 }
 
@@ -283,7 +290,7 @@ type ScheduledWorkflow struct {
 	CompressedDurationSec        float64
 	IndexedFromExecutionTime     bool
 	PodCount                     int
-	Manifest                     map[string]any
+	Manifest                     *unstructured.Unstructured
 	CreationEpoch                float64
 	IncarnationIndex             int
 	HasExplicitPodExecAnnotation bool
@@ -315,7 +322,7 @@ type ScheduledWorkflowUpdate struct {
 	Paused              bool
 	TemplateHash        string
 	UpdateTypes         []string
-	Manifest            map[string]any
+	Manifest            *unstructured.Unstructured
 }
 
 // InitialDeploymentBootstrap represents an apps/v1 Deployment running (fully or partially admitted) at t0.
@@ -334,12 +341,12 @@ type InitialDeploymentBootstrap struct {
 	PriorityClassName        string
 	Priority                 *int
 	IsTAS                    bool
-	Manifest                 map[string]any
-	CQDoc                    map[string]any
-	FlavorsByName            map[string]map[string]any
-	TopologiesByName         map[string]map[string]any
-	NodesByName              map[string]map[string]any
-	ScrapedPodSetAssignments []map[string]any
+	Manifest                 *appsv1.Deployment
+	CQDoc                    *kueuev1beta2.ClusterQueue
+	FlavorsByName            map[string]*kueuev1beta2.ResourceFlavor
+	TopologiesByName         map[string]*kueuev1beta2.Topology
+	NodesByName              map[string]*corev1.Node
+	ScrapedPodSetAssignments []kueuev1beta2.PodSetAssignment
 	IncarnationIndex         int
 }
 
@@ -386,7 +393,7 @@ type ScheduledInfraEvent struct {
 	ReadyStatus         string
 	IsNotReady          bool
 	HasNoExecuteTaint   bool
-	Manifest            map[string]any
+	Manifest            *unstructured.Unstructured
 	HasExplicitCapacity bool
 	HasExplicitLabels   bool
 }
@@ -403,8 +410,8 @@ type InitialWorkloadPodGroup struct {
 	Priority                 *int
 	IsTAS                    bool
 	Pods                     []InitialPodSpec
-	WorkloadManifest         map[string]any
-	WorkloadStatus           map[string]any
+	WorkloadManifest         *kueuev1beta2.Workload
+	WorkloadStatus           kueuev1beta2.WorkloadStatus
 	ResubmitItem             *ScheduledWorkflow
 	OriginalAgeSec           float64
 	AssignedClusterName      string
@@ -414,9 +421,9 @@ type InitialWorkloadPodGroup struct {
 	ScrapedWorkloadName      string
 	ChunkIndex               int
 	ChunkCount               int
-	RawParentManifest        map[string]any
-	ScrapedPodSetAssignments []map[string]any
-	CQDoc                    map[string]any
+	RawParentManifest        *unstructured.Unstructured
+	ScrapedPodSetAssignments []kueuev1beta2.PodSetAssignment
+	CQDoc                    *kueuev1beta2.ClusterQueue
 	SplitLWSOwnerName        string
 	SplitLWSReplicaIndex     int
 	SplitLWSReplicaCount     int
@@ -429,8 +436,8 @@ type PreloadedScenarioInputs struct {
 	WorkflowsPath       string
 	ExecutionTimePath   string
 	ExecIndex           *schema.ExecutionTimeIndex
-	InfraEvents         []map[string]any
-	WorkflowEvents      []map[string]any
+	InfraEvents         []schema.InfraEvent
+	WorkflowEvents      []schema.WorkflowEvent
 	InfraEventEpochs    []float64
 	WorkflowEventEpochs []float64
 }
@@ -472,9 +479,9 @@ type ScenarioBundle struct {
 	TEndISO                         string
 	InfraEventCount                 int
 	WorkflowEventCount              int
-	Nodes                           []map[string]any
-	Namespaces                      []map[string]any
-	PrereqAndQueueDocs              []map[string]any
+	Nodes                           []*corev1.Node
+	Namespaces                      []*corev1.Namespace
+	PrereqAndQueueDocs              []runtime.Object
 	InitialPods                     []InitialPodSpec
 	ScheduledWorkflows              []ScheduledWorkflow
 	SkippedAlreadyAdmittedWorkflows [][3]string
@@ -494,9 +501,9 @@ type ScenarioBundle struct {
 	KueueConfiguration              *chamber.ParsedKueueConfiguration
 	MissingDurationWarnings         []string
 	ImputedDurationCount            int
-	AdmissionChecks                 map[string]map[string]any
-	MultiKueueConfigs               map[string]map[string]any
-	MultiKueueClusters              map[string]map[string]any
+	AdmissionChecks                 map[string]*kueuev1beta2.AdmissionCheck
+	MultiKueueConfigs               map[string]*kueuev1beta2.MultiKueueConfig
+	MultiKueueClusters              map[string]*kueuev1beta2.MultiKueueCluster
 }
 
 // InitialWorkloadPodsCount returns total initial pods across pre-admitted PodGroups and Deployments.
@@ -518,7 +525,7 @@ type MultiKueueOutageReport struct {
 	UnreachableWorkers    map[string]bool
 	WorkerOutageEpochs    map[string]float64
 	WorkerOutageIntervals map[string][]metrics.OutageInterval
-	CachedSnapshots       map[string]map[string]any
+	CachedSnapshots       map[string]*k8sclient.ClusterSnapshot
 }
 
 // ReplayResult captures the structured outcome of a single-cluster or MultiKueue replay.
@@ -532,8 +539,8 @@ type ReplayResult struct {
 	BootstrapLagSec         float64
 	HealthIssues            []string
 	CompensatedT0Pods       int
-	RetiredServingWorkloads []map[string]any
-	NodeCapacityTimeline    []map[string]any
+	RetiredServingWorkloads []kueuev1beta2.Workload
+	NodeCapacityTimeline    []k8sclient.NodeCapacityPoint
 	OutageReport            *MultiKueueOutageReport
 }
 

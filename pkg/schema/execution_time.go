@@ -16,11 +16,12 @@ package schema
 
 import (
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"sort"
 	"strings"
+
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 // LookupOptions supplies optional disambiguation hints for ExecutionTimeIndex lookups.
@@ -45,7 +46,7 @@ type WorkloadExecutionInfo struct {
 	PrebuiltWorkloadName         string
 	PriorityClassName            string
 	Priority                     *int
-	PodSetAssignments            []map[string]any
+	PodSetAssignments            []kueuev1beta2.PodSetAssignment
 	UnhealthyNodes               []string
 	CreationEpoch                *float64
 	FullDurationSec              *float64
@@ -234,74 +235,193 @@ func (idx *ExecutionTimeIndex) ResolveDurationSec(
 	return fallbackSec, false, nil
 }
 
-func applyExecutionPayloadMetadata(info *WorkloadExecutionInfo, pl map[string]any, strictTimestamps bool) error {
-	if v := asString(pl["ownerName"]); v != "" && info.OwnerName == "" {
-		info.OwnerName = v
+type executionTimeEvent struct {
+	Timestamp     string
+	EventType     string
+	ClusterName   string
+	WorkloadState string
+	Payload       executionTimePayload
+}
+
+type executionTimePayload struct {
+	WorkloadName              string
+	Namespace                 string
+	OwnerKind                 string
+	OwnerName                 string
+	LocalQueueName            string
+	ClusterQueueName          string
+	AssignedClusterName       string
+	MultiKueueOrigin          string
+	PrebuiltWorkloadName      string
+	MultiKueueOriginUID       string
+	PriorityClassName         string
+	Priority                  *int
+	CreationTime              string
+	AdmittedTime              string
+	EndTime                   string
+	ExecutionDurationSeconds  *float64
+	ExecutionDurationRaw      any
+	TrueDurationSeconds       *float64
+	MissingDurationMultiplier *float64
+	UnhealthyNodes            []string
+	PodSetAssignments         []kueuev1beta2.PodSetAssignment
+	InterruptionReason        string
+	HasPreempted              bool
+	PreemptedRaw              any
+	PreemptedExplicitFalse    bool
+}
+
+func isTruthy(v any) bool {
+	if v == nil {
+		return false
 	}
-	if v := asString(pl["ownerKind"]); v != "" && info.OwnerKind == "" {
-		info.OwnerKind = v
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return x != ""
+	default:
+		if f, ok := rawNumericToFloat(v); ok {
+			return f != 0
+		}
+		return true
 	}
-	if v := asString(pl["localQueueName"]); v != "" && info.LocalQueueName == "" {
-		info.LocalQueueName = v
+}
+
+func decodeExecutionTimeEvent(raw map[string]any) executionTimeEvent {
+	ev := executionTimeEvent{
+		Timestamp:     FormatScalar(raw["timestamp"]),
+		EventType:     FormatScalar(raw["eventType"]),
+		ClusterName:   FormatScalar(raw["clusterName"]),
+		WorkloadState: FormatScalar(raw["workloadState"]),
 	}
-	if v := asString(pl["clusterQueueName"]); v != "" && info.ClusterQueueName == "" {
-		info.ClusterQueueName = v
+	pl := AsMap(raw["payload"])
+	if pl == nil {
+		return ev
 	}
-	if assigned := strings.TrimSpace(asString(pl["assignedClusterName"])); assigned != "" {
+	p := executionTimePayload{
+		WorkloadName:         FormatScalar(pl["workloadName"]),
+		Namespace:            FormatScalar(pl["namespace"]),
+		OwnerKind:            FormatScalar(pl["ownerKind"]),
+		OwnerName:            FormatScalar(pl["ownerName"]),
+		LocalQueueName:       FormatScalar(pl["localQueueName"]),
+		ClusterQueueName:     FormatScalar(pl["clusterQueueName"]),
+		AssignedClusterName:  FormatScalar(pl["assignedClusterName"]),
+		MultiKueueOrigin:     FormatScalar(pl["multiKueueOrigin"]),
+		PrebuiltWorkloadName: FormatScalar(pl["prebuiltWorkloadName"]),
+		MultiKueueOriginUID:  FormatScalar(pl["multiKueueOriginUID"]),
+		PriorityClassName:    FormatScalar(pl["priorityClassName"]),
+		CreationTime:         FormatScalar(pl["creationTime"]),
+		AdmittedTime:         FormatScalar(pl["admittedTime"]),
+		EndTime:              FormatScalar(pl["endTime"]),
+		ExecutionDurationRaw: pl["executionDuration"],
+		InterruptionReason:   FormatScalar(pl["interruptionReason"]),
+	}
+	if pl["priority"] != nil {
+		if prio, ok := ParseInt(pl["priority"]); ok {
+			p.Priority = &prio
+		}
+	}
+	if pl["executionDurationSeconds"] != nil {
+		if f, ok := ParseFloat64(pl["executionDurationSeconds"]); ok {
+			p.ExecutionDurationSeconds = &f
+		}
+	}
+	if td, ok := ParseFloat64(pl["trueDurationSeconds"]); ok && td > 0 {
+		p.TrueDurationSeconds = &td
+	}
+	if mm, ok := ParseFloat64(pl["missingDurationMultiplier"]); ok && mm > 1.0 {
+		p.MissingDurationMultiplier = &mm
+	}
+	if unhealthyRaw := AsSlice(pl["unhealthyNodes"]); len(unhealthyRaw) > 0 {
+		p.UnhealthyNodes = make([]string, 0, len(unhealthyRaw))
+		for _, un := range unhealthyRaw {
+			if unS := strings.TrimSpace(FormatScalar(un)); unS != "" {
+				p.UnhealthyNodes = append(p.UnhealthyNodes, unS)
+			}
+		}
+	}
+	if psaRaw := AsSlice(pl["podSetAssignments"]); len(psaRaw) > 0 {
+		copied := make([]kueuev1beta2.PodSetAssignment, 0, len(psaRaw))
+		for _, item := range psaRaw {
+			if m := AsMap(item); m != nil {
+				if psa, err := MapToTyped[kueuev1beta2.PodSetAssignment](m); err == nil && psa != nil {
+					copied = append(copied, *psa)
+				}
+			}
+		}
+		p.PodSetAssignments = copied
+	}
+	if preemptedRaw, hasPreempted := pl["preempted"]; hasPreempted {
+		p.HasPreempted = true
+		p.PreemptedRaw = preemptedRaw
+		if b, ok := preemptedRaw.(bool); ok && !b {
+			p.PreemptedExplicitFalse = true
+		}
+	}
+	ev.Payload = p
+	return ev
+}
+
+func applyExecutionPayloadMetadata(info *WorkloadExecutionInfo, pl executionTimePayload, strictTimestamps bool) error {
+	if pl.OwnerName != "" && info.OwnerName == "" {
+		info.OwnerName = pl.OwnerName
+	}
+	if pl.OwnerKind != "" && info.OwnerKind == "" {
+		info.OwnerKind = pl.OwnerKind
+	}
+	if pl.LocalQueueName != "" && info.LocalQueueName == "" {
+		info.LocalQueueName = pl.LocalQueueName
+	}
+	if pl.ClusterQueueName != "" && info.ClusterQueueName == "" {
+		info.ClusterQueueName = pl.ClusterQueueName
+	}
+	if assigned := strings.TrimSpace(pl.AssignedClusterName); assigned != "" {
 		info.AssignedClusterName = assigned
 		if len(info.AssignedClusterHistory) == 0 || info.AssignedClusterHistory[len(info.AssignedClusterHistory)-1] != assigned {
 			info.AssignedClusterHistory = append(info.AssignedClusterHistory, assigned)
 		}
 	}
-	if v := asString(pl["multiKueueOrigin"]); v != "" && info.MultiKueueOrigin == "" {
-		info.MultiKueueOrigin = v
+	if pl.MultiKueueOrigin != "" && info.MultiKueueOrigin == "" {
+		info.MultiKueueOrigin = pl.MultiKueueOrigin
 	}
-	if v := strings.TrimSpace(asString(pl["prebuiltWorkloadName"])); v != "" && info.PrebuiltWorkloadName == "" {
+	if v := strings.TrimSpace(pl.PrebuiltWorkloadName); v != "" && info.PrebuiltWorkloadName == "" {
 		info.PrebuiltWorkloadName = v
 	}
-	if v := strings.TrimSpace(asString(pl["multiKueueOriginUID"])); v != "" && info.MultiKueueOriginUID == "" {
+	if v := strings.TrimSpace(pl.MultiKueueOriginUID); v != "" && info.MultiKueueOriginUID == "" {
 		info.MultiKueueOriginUID = v
 	}
-	if v := asString(pl["priorityClassName"]); v != "" && info.PriorityClassName == "" {
-		info.PriorityClassName = v
+	if pl.PriorityClassName != "" && info.PriorityClassName == "" {
+		info.PriorityClassName = pl.PriorityClassName
 	}
-	if pl["priority"] != nil && info.Priority == nil {
-		if prio, ok := asInt(pl["priority"]); ok {
-			info.Priority = &prio
+	if pl.Priority != nil && info.Priority == nil {
+		prio := *pl.Priority
+		info.Priority = &prio
+	}
+	if info.CreationEpoch == nil && pl.CreationTime != "" {
+		ct, hasCT, err := ParseRFC3339Epoch(pl.CreationTime, strictTimestamps)
+		if err != nil {
+			return fmt.Errorf("creationTime: %w", err)
+		}
+		if hasCT {
+			info.CreationEpoch = &ct
 		}
 	}
-	if info.CreationEpoch == nil {
-		if rawCT := asString(pl["creationTime"]); rawCT != "" {
-			ct, hasCT, err := ParseRFC3339Epoch(rawCT, strictTimestamps)
-			if err != nil {
-				return fmt.Errorf("creationTime: %w", err)
-			}
-			if hasCT {
-				info.CreationEpoch = &ct
-			}
-		}
-	}
-	if td, ok := asFloat(pl["trueDurationSeconds"]); ok && td > 0 {
+	if pl.TrueDurationSeconds != nil {
+		td := *pl.TrueDurationSeconds
 		info.TrueDurationSec = &td
 	}
-	if mm, ok := asFloat(pl["missingDurationMultiplier"]); ok && mm > 1.0 {
+	if pl.MissingDurationMultiplier != nil {
+		mm := *pl.MissingDurationMultiplier
 		info.MissingDurationMultiplier = &mm
 	}
-	if unhealthyRaw := AsSlice(pl["unhealthyNodes"]); len(unhealthyRaw) > 0 {
-		for _, un := range unhealthyRaw {
-			if unS := strings.TrimSpace(asString(un)); unS != "" && !slices.Contains(info.UnhealthyNodes, unS) {
-				info.UnhealthyNodes = append(info.UnhealthyNodes, unS)
-			}
+	for _, unS := range pl.UnhealthyNodes {
+		if !slices.Contains(info.UnhealthyNodes, unS) {
+			info.UnhealthyNodes = append(info.UnhealthyNodes, unS)
 		}
 	}
-	if psaRaw := AsSlice(pl["podSetAssignments"]); len(psaRaw) > 0 {
-		copied := make([]map[string]any, 0, len(psaRaw))
-		for _, item := range psaRaw {
-			if m := AsMap(item); m != nil {
-				copied = append(copied, maps.Clone(m))
-			}
-		}
-		info.PodSetAssignments = copied
+	if pl.PodSetAssignments != nil {
+		info.PodSetAssignments = pl.PodSetAssignments
 	}
 	return nil
 }
@@ -334,19 +454,20 @@ func insertWorkloadInOrder(bucket []*WorkloadExecutionInfo, item *WorkloadExecut
 // IndexExecutionTimes parses and indexes execution-time.json into an ExecutionTimeIndex.
 func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps bool) (*ExecutionTimeIndex, error) {
 	idx := newExecutionTimeIndex()
-	events, err := LoadJSONLEvents(executionTimePath, missingOK)
+	events, err := loadJSONLEvents(executionTimePath, missingOK)
 	if err != nil {
 		return nil, err
 	}
 	idx.TotalEvents = len(events)
 	infoOrder := make(map[*WorkloadExecutionInfo]int)
 
-	for evIdx, ev := range events {
-		evType := asString(ev["eventType"])
+	for evIdx, rawEv := range events {
+		ev := decodeExecutionTimeEvent(rawEv)
+		evType := ev.EventType
 		if strictTimestamps && !ContractExecutionEventTypes[evType] {
 			return nil, fmt.Errorf("%s event #%d: disallowed execution eventType %q", executionTimePath, evIdx, evType)
 		}
-		rawEvTs := asString(ev["timestamp"])
+		rawEvTs := ev.Timestamp
 		if strictTimestamps && strings.TrimSpace(rawEvTs) == "" {
 			return nil, fmt.Errorf("%s event #%d: missing required 'timestamp' field", executionTimePath, evIdx)
 		}
@@ -365,14 +486,14 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 			}
 		}
 
-		pl := AsMap(ev["payload"])
-		wlName := asString(pl["workloadName"])
-		ns := asString(pl["namespace"])
+		pl := ev.Payload
+		wlName := pl.WorkloadName
+		ns := pl.Namespace
 		if ns == "" {
 			ns = "default"
 		}
-		ownerKind := asString(pl["ownerKind"])
-		ownerName := asString(pl["ownerName"])
+		ownerKind := pl.OwnerKind
+		ownerName := pl.OwnerName
 
 		var info *WorkloadExecutionInfo
 		if wlName != "" {
@@ -395,8 +516,8 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 				Namespace:        ns,
 				OwnerKind:        ownerKind,
 				OwnerName:        ownerName,
-				LocalQueueName:   asString(pl["localQueueName"]),
-				ClusterQueueName: asString(pl["clusterQueueName"]),
+				LocalQueueName:   pl.LocalQueueName,
+				ClusterQueueName: pl.ClusterQueueName,
 			}
 		} else if wlName != "" && info.WorkloadName == "" {
 			info.WorkloadName = wlName
@@ -408,18 +529,16 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 
 		var durVal float64
 		hasDur := false
-		if pl["executionDurationSeconds"] != nil {
-			if f, ok := asFloat(pl["executionDurationSeconds"]); ok {
-				durVal, hasDur = f, true
-			}
+		if pl.ExecutionDurationSeconds != nil {
+			durVal, hasDur = *pl.ExecutionDurationSeconds, true
 		}
-		if !hasDur && pl["executionDuration"] != nil && asString(pl["executionDuration"]) != "" {
-			if f, ok, err := ParseDurationSeconds(pl["executionDuration"]); err == nil && ok {
+		if !hasDur && pl.ExecutionDurationRaw != nil {
+			if f, ok, err := ParseDurationSeconds(pl.ExecutionDurationRaw); err == nil && ok {
 				durVal, hasDur = f, true
 			}
 		}
 
-		admTsAny, hasAdmTsAny, err := ParseRFC3339Epoch(asString(pl["admittedTime"]), strictTimestamps)
+		admTsAny, hasAdmTsAny, err := ParseRFC3339Epoch(pl.AdmittedTime, strictTimestamps)
 		if err != nil {
 			return nil, fmt.Errorf("%s event #%d admittedTime: %w", executionTimePath, evIdx, err)
 		}
@@ -441,21 +560,16 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 			if hasDur && durVal >= 0 {
 				info.PartialDurationsSec = append(info.PartialDurationsSec, durVal)
 			}
-			intReason := strings.TrimSpace(asString(pl["interruptionReason"]))
-			preemptedRaw, hasPreempted := pl["preempted"]
-			preemptedExplicitFalse := false
-			if b, ok := preemptedRaw.(bool); ok && !b {
-				preemptedExplicitFalse = true
-			}
+			intReason := strings.TrimSpace(pl.InterruptionReason)
 			if intReason == "" {
-				if !preemptedExplicitFalse {
+				if !pl.PreemptedExplicitFalse {
 					intReason = "Preempted"
 				} else {
 					intReason = "Interrupted"
 				}
 			}
 			info.InterruptionReasons = append(info.InterruptionReasons, intReason)
-			endTs, hasEndTs, err := ParseRFC3339Epoch(asString(pl["endTime"]), strictTimestamps)
+			endTs, hasEndTs, err := ParseRFC3339Epoch(pl.EndTime, strictTimestamps)
 			if err != nil {
 				return nil, fmt.Errorf("%s event #%d endTime: %w", executionTimePath, evIdx, err)
 			}
@@ -474,7 +588,7 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 						info.TerminalEndEpoch = &v
 					}
 				}
-				if (hasPreempted && isTruthy(preemptedRaw)) || intReason == "Preempted" {
+				if (pl.HasPreempted && isTruthy(pl.PreemptedRaw)) || intReason == "Preempted" {
 					info.PreemptedEpochs = append(info.PreemptedEpochs, endTs)
 				}
 			}
@@ -484,7 +598,7 @@ func IndexExecutionTimes(executionTimePath string, missingOK, strictTimestamps b
 				v := durVal
 				info.FullDurationSec = &v
 			}
-			endTs, hasEndTs, err := ParseRFC3339Epoch(asString(pl["endTime"]), strictTimestamps)
+			endTs, hasEndTs, err := ParseRFC3339Epoch(pl.EndTime, strictTimestamps)
 			if err != nil {
 				return nil, fmt.Errorf("%s event #%d endTime: %w", executionTimePath, evIdx, err)
 			}

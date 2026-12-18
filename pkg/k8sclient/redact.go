@@ -295,17 +295,23 @@ func redactTextToStructuredOrString(text string, isSecPath bool) any {
 	}
 
 	if docs, err := ParseYAMLDocuments(stripped); err == nil && len(docs) > 0 {
-		redacted := make([]any, len(docs))
-		for i, d := range docs {
-			if !isSecPath && !isSecretShapedMap(d) && schema.AsString(d["kind"]) == "" && d["items"] == nil && isUnparseableSecretText(stripped) {
+		redacted := make([]any, 0, len(docs))
+		for _, u := range docs {
+			if u == nil || u.Object == nil {
+				continue
+			}
+			d := u.Object
+			if !isSecPath && !isSecretShapedMap(d) && u.GetKind() == "" && d["items"] == nil && isUnparseableSecretText(stripped) {
 				return redactedSecretPayload
 			}
-			redacted[i] = redactSecretMap(d, isSecPath)
+			redacted = append(redacted, redactSecretMap(d, isSecPath))
 		}
 		if len(redacted) == 1 {
 			return redacted[0]
 		}
-		return redacted
+		if len(redacted) > 1 {
+			return redacted
+		}
 	}
 
 	if isSecPath || isUnparseableSecretText(stripped) {

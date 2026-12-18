@@ -481,7 +481,7 @@ func TestUpstreamManifestsRenderKWOKNodes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseYAMLDocuments: %v", err)
 	}
-	if len(docs) != 2 || docs[0]["kind"] != "Node" || docs[1]["kind"] != "Node" {
+	if len(docs) != 2 || docs[0] == nil || docs[0].GetKind() != "Node" || docs[1] == nil || docs[1].GetKind() != "Node" {
 		t.Fatalf("expected 2 Node docs, got %d", len(docs))
 	}
 }

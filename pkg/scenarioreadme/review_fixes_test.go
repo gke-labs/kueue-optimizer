@@ -22,6 +22,10 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -296,17 +300,17 @@ func TestSystemNamespacesAndLabelSelectorMatching(t *testing.T) {
 	}
 	cases := []struct {
 		name string
-		sel  map[string]any
+		sel  *metav1.LabelSelector
 		want bool
 	}{
-		{"empty_matches_all", map[string]any{}, true},
-		{"matchLabels_hit", map[string]any{"matchLabels": map[string]any{"env": "prod"}}, true},
-		{"matchLabels_miss", map[string]any{"matchLabels": map[string]any{"env": "dev"}}, false},
-		{"expr_In_hit", map[string]any{"matchExpressions": []any{map[string]any{"key": "tier", "operator": "In", "values": []any{"gold", "silver"}}}}, true},
-		{"expr_NotIn_miss", map[string]any{"matchExpressions": []any{map[string]any{"key": "env", "operator": "NotIn", "values": []any{"prod"}}}}, false},
-		{"expr_Exists_hit", map[string]any{"matchExpressions": []any{map[string]any{"key": "tier", "operator": "Exists"}}}, true},
-		{"expr_DoesNotExist_hit", map[string]any{"matchExpressions": []any{map[string]any{"key": "exclude", "operator": "DoesNotExist"}}}, true},
-		{"invalid_operator_fails_closed", map[string]any{"matchExpressions": []any{map[string]any{"key": "env", "operator": "BogusOp", "values": []any{"prod"}}}}, false},
+		{"empty_matches_all", &metav1.LabelSelector{}, true},
+		{"matchLabels_hit", &metav1.LabelSelector{MatchLabels: map[string]string{"env": "prod"}}, true},
+		{"matchLabels_miss", &metav1.LabelSelector{MatchLabels: map[string]string{"env": "dev"}}, false},
+		{"expr_In_hit", &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "tier", Operator: metav1.LabelSelectorOpIn, Values: []string{"gold", "silver"}}}}, true},
+		{"expr_NotIn_miss", &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "env", Operator: metav1.LabelSelectorOpNotIn, Values: []string{"prod"}}}}, false},
+		{"expr_Exists_hit", &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "tier", Operator: metav1.LabelSelectorOpExists}}}, true},
+		{"expr_DoesNotExist_hit", &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "exclude", Operator: metav1.LabelSelectorOpDoesNotExist}}}, true},
+		{"invalid_operator_fails_closed", &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "env", Operator: "BogusOp", Values: []string{"prod"}}}}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -387,42 +391,42 @@ func TestBuildTargetWindowPlanNoSlowMotionAndP90Drain(t *testing.T) {
 }
 
 func TestExtractRGTotalsMultiFlavorLimitsNoOverwrite(t *testing.T) {
+	qtyPtr := func(s string) *resource.Quantity {
+		q := resource.MustParse(s)
+		return &q
+	}
 	// Single-flavor CQ keeps plain value without flavor prefix.
-	single := ExtractRGTotals(map[string]any{
-		"resourceGroups": []any{map[string]any{
-			"flavors": []any{map[string]any{
-				"name": "f1",
-				"resources": []any{
-					map[string]any{"name": "cpu", "nominalQuota": "16", "borrowingLimit": "8", "lendingLimit": "4"},
-				},
-			}},
+	single := ExtractRGTotals([]kueuev1beta2.ResourceGroup{{
+		Flavors: []kueuev1beta2.FlavorQuotas{{
+			Name: "f1",
+			Resources: []kueuev1beta2.ResourceQuota{
+				{Name: "cpu", NominalQuota: resource.MustParse("16"), BorrowingLimit: qtyPtr("8"), LendingLimit: qtyPtr("4")},
+			},
 		}},
-	})
+	}})
 	if single.BorrowLimits["cpu"] != "8" || single.LendLimits["cpu"] != "4" {
 		t.Fatalf("unexpected single-flavor limits: borrow=%v lend=%v", single.BorrowLimits, single.LendLimits)
 	}
 
 	// Multi-flavor CQ preserves per-flavor limits instead of overwriting previous flavor.
-	multi := ExtractRGTotals(map[string]any{
-		"resourceGroups": []any{map[string]any{
-			"flavors": []any{
-				map[string]any{
-					"name": "flavor-a",
-					"resources": []any{
-						map[string]any{"name": "cpu", "nominalQuota": "16", "borrowingLimit": "10", "lendingLimit": "5"},
-						map[string]any{"name": "google.com/tpu", "nominalQuota": "4", "borrowingLimit": "2"},
-					},
-				},
-				map[string]any{
-					"name": "flavor-b",
-					"resources": []any{
-						map[string]any{"name": "cpu", "nominalQuota": "32", "borrowingLimit": "20", "lendingLimit": "15"},
-						map[string]any{"name": "google.com/tpu", "nominalQuota": "8"},
-					},
+	multi := ExtractRGTotals([]kueuev1beta2.ResourceGroup{{
+		Flavors: []kueuev1beta2.FlavorQuotas{
+			{
+				Name: "flavor-a",
+				Resources: []kueuev1beta2.ResourceQuota{
+					{Name: "cpu", NominalQuota: resource.MustParse("16"), BorrowingLimit: qtyPtr("10"), LendingLimit: qtyPtr("5")},
+					{Name: "google.com/tpu", NominalQuota: resource.MustParse("4"), BorrowingLimit: qtyPtr("2")},
 				},
 			},
-		}},
-	})
+			{
+				Name: "flavor-b",
+				Resources: []kueuev1beta2.ResourceQuota{
+					{Name: "cpu", NominalQuota: resource.MustParse("32"), BorrowingLimit: qtyPtr("20"), LendingLimit: qtyPtr("15")},
+					{Name: "google.com/tpu", NominalQuota: resource.MustParse("8")},
+				},
+			},
+		},
+	}})
 	if got := multi.BorrowLimits["cpu"]; got != "flavor-a:10, flavor-b:20" {
 		t.Errorf("multi-flavor cpu BorrowLimits = %q, want %q", got, "flavor-a:10, flavor-b:20")
 	}
@@ -896,11 +900,11 @@ func TestPass6ScenarioReadmeFixes(t *testing.T) {
 func TestPass7ScenarioReadmeFixes(t *testing.T) {
 	// 1. (#21) parsePodGroupTotalCount rejects zero, negative, and non-integer values.
 	for _, raw := range []string{"", "0", "-1", "-42", "abc"} {
-		if got := parsePodGroupTotalCount(map[string]any{"kueue.x-k8s.io/pod-group-total-count": raw}, nil); got != nil {
+		if got := parsePodGroupTotalCount(map[string]string{"kueue.x-k8s.io/pod-group-total-count": raw}, nil); got != nil {
 			t.Errorf("parsePodGroupTotalCount(%q) = %d, want nil", raw, *got)
 		}
 	}
-	if got := parsePodGroupTotalCount(map[string]any{"kueue.x-k8s.io/pod-group-total-count": "2"}, nil); got == nil || *got != 2 {
+	if got := parsePodGroupTotalCount(map[string]string{"kueue.x-k8s.io/pod-group-total-count": "2"}, nil); got == nil || *got != 2 {
 		t.Errorf("parsePodGroupTotalCount(\"2\") = %v, want 2", got)
 	}
 
@@ -1019,15 +1023,15 @@ func TestPass7ScenarioReadmeFixes(t *testing.T) {
 func TestPass9AggregatedPodLifetimeSamplesCapped(t *testing.T) {
 	const hugeCount = 1_000_000_000
 	delEp := 142.0
-	stats := collectInitialPodStats([]schema.InitialPodEntry{
+	stats := collectInitialPodStats([]schema.ScrapedPodEntry{
 		{
 			Namespace:   "infra-pods",
 			PodName:     "unmanaged-pods-node-0",
 			DeleteEpoch: &delEp,
-			Payload: map[string]any{
-				"aggregatedPodCount": hugeCount,
-				"placement":          "node-0",
-				"resourceRequest":    map[string]any{"cpu": "4"},
+			Payload: &schema.ScrapedPodPayload{
+				AggregatedPodCount: hugeCount,
+				Placement:          "node-0",
+				ResourceRequest:    schema.FlexStringMap{"cpu": "4"},
 			},
 		},
 	}, 100.0)

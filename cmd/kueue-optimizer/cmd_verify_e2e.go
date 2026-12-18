@@ -171,23 +171,26 @@ func verifyE2EST02(logPath, scrapeDir string) (string, error) {
 		return "", fmt.Errorf("expected 0 evictions in st02, matched=%v value=%d", ok, evictions)
 	}
 
-	infra, err := schema.LoadJSONLEvents(filepath.Join(scrapeDir, "infra.json"), false)
+	infra, err := schema.LoadInfraEvents(filepath.Join(scrapeDir, "infra.json"), false)
 	if err != nil {
 		return "", fmt.Errorf("st02 infra.json: %w", err)
 	}
-	wfs, err := schema.LoadJSONLEvents(filepath.Join(scrapeDir, "workflows.json"), false)
+	wfs, err := schema.LoadWorkflowEvents(filepath.Join(scrapeDir, "workflows.json"), false)
 	if err != nil {
 		return "", fmt.Errorf("st02 workflows.json: %w", err)
 	}
-	execs, err := schema.LoadJSONLEvents(filepath.Join(scrapeDir, "execution-time.json"), false)
+	execIdx, err := schema.IndexExecutionTimes(filepath.Join(scrapeDir, "execution-time.json"), false, false)
 	if err != nil {
 		return "", fmt.Errorf("st02 execution-time.json: %w", err)
 	}
 
 	nodeCount, hasClusterQueue := 0, false
 	for _, ev := range infra {
-		kind := schema.AsString(schema.AsMap(ev["payload"])["kind"])
-		if kind == "Node" && schema.AsString(ev["eventType"]) == "New" {
+		if ev.Payload == nil {
+			continue
+		}
+		kind := ev.Payload.GetKind()
+		if kind == "Node" && ev.EventType == "New" {
 			nodeCount++
 		}
 		if kind == "ClusterQueue" {
@@ -203,7 +206,7 @@ func verifyE2EST02(logPath, scrapeDir string) (string, error) {
 
 	hasJobSet := false
 	for _, ev := range wfs {
-		if schema.AsString(schema.AsMap(ev["payload"])["objectKind"]) == "JobSet" {
+		if ev.HasPayload && ev.Payload.ObjectKind == "JobSet" {
 			hasJobSet = true
 			break
 		}
@@ -212,12 +215,7 @@ func verifyE2EST02(logPath, scrapeDir string) (string, error) {
 		return "", fmt.Errorf("expected scraped JobSets")
 	}
 
-	fullExecCount := 0
-	for _, ev := range execs {
-		if schema.AsString(ev["eventType"]) == "FullExecution" {
-			fullExecCount++
-		}
-	}
+	fullExecCount := execIdx.FullEvents
 	if fullExecCount < 8 {
 		return "", fmt.Errorf("expected >=8 FullExecution entries, got %d", fullExecCount)
 	}
@@ -242,6 +240,25 @@ func runVerifyE2EST96(ctx context.Context, args []string, stdout, stderr io.Writ
 	)
 }
 
+func countScenarioEvents(fname, fullPath string) (int, error) {
+	switch fname {
+	case "infra.json":
+		evs, err := schema.LoadInfraEvents(fullPath, false)
+		return len(evs), err
+	case "workflows.json":
+		evs, err := schema.LoadWorkflowEvents(fullPath, false)
+		return len(evs), err
+	case "execution-time.json":
+		idx, err := schema.IndexExecutionTimes(fullPath, false, false)
+		if err != nil {
+			return 0, err
+		}
+		return idx.TotalEvents, nil
+	default:
+		return 0, fmt.Errorf("unsupported scenario file %q", fname)
+	}
+}
+
 func verifyE2EST96(logPath, scrapeDir, dictFile string) (string, error) {
 	rawLog, err := os.ReadFile(logPath)
 	if err != nil {
@@ -254,11 +271,11 @@ func verifyE2EST96(logPath, scrapeDir, dictFile string) (string, error) {
 
 	for _, fname := range []string{"infra.json", "workflows.json", "execution-time.json"} {
 		fullPath := filepath.Join(scrapeDir, fname)
-		events, err := schema.LoadJSONLEvents(fullPath, false)
+		eventCount, err := countScenarioEvents(fname, fullPath)
 		if err != nil {
 			return "", fmt.Errorf("validate %s: %w", fname, err)
 		}
-		if len(events) == 0 {
+		if eventCount == 0 {
 			return "", fmt.Errorf("expected non-empty %s", fname)
 		}
 		rawBytes, err := os.ReadFile(fullPath)

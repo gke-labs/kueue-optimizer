@@ -23,6 +23,11 @@ import (
 	"strconv"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -32,16 +37,17 @@ const MaxSynthesizedT0PodsPerWorkload = 100000
 
 func bootstrapInitialDeployment(
 	cand *admittedInitialCandidate,
-	candPods []schema.InitialPodEntry,
+	candPods []schema.ScrapedPodEntry,
 	lqName, cqName string,
 	pi *parsedInfra,
 	remNodeAlloc map[string]map[string]float64,
 	opts initialBuildOptions,
 ) (InitialDeploymentBootstrap, error) {
-	depSpecRaw := asMap(cand.RawObj["spec"])
 	desiredReplicas := 1
-	if depSpecRaw != nil && depSpecRaw["replicas"] != nil {
-		desiredReplicas = max(0, asInt(depSpecRaw["replicas"], 1))
+	if t0HasObject(cand.RawObj) {
+		if depSpecRaw := schema.AsMap(cand.RawObj.Object["spec"]); depSpecRaw != nil && depSpecRaw["replicas"] != nil {
+			desiredReplicas = max(0, schema.ParseIntOr(depSpecRaw["replicas"], 1))
+		}
 	}
 	var kAdmitted int
 	if cand.ReadyReplicas != nil {
@@ -59,11 +65,9 @@ func bootstrapInitialDeployment(
 	}
 
 	psGroupsDep := extractWorkflowPodSetTemplates(cand.RawObj, "Deployment")
-	if len(psGroupsDep) == 0 && desiredReplicas == 0 && len(cand.RawObj) > 0 {
-		rawDepOne := copyStringAnyMap(cand.RawObj)
-		spCopy := copyStringAnyMap(depSpecRaw)
-		spCopy["replicas"] = 1
-		rawDepOne["spec"] = spCopy
+	if len(psGroupsDep) == 0 && desiredReplicas == 0 && t0HasObject(cand.RawObj) {
+		rawDepOne := copyUnstructured(cand.RawObj)
+		schema.EnsureMap(rawDepOne.Object, "spec")["replicas"] = int64(1)
 		psGroupsDep = extractWorkflowPodSetTemplates(rawDepOne, "Deployment")
 	}
 	depPerPodReqs := map[string]string{"cpu": "1", "memory": "1Gi"}
@@ -74,7 +78,7 @@ func bootstrapInitialDeployment(
 	}
 
 	cqDocDep := pi.CQs[cqName]
-	var scrapedPSAs []map[string]any
+	var scrapedPSAs []kueuev1beta2.PodSetAssignment
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments
 	}
@@ -83,7 +87,7 @@ func bootstrapInitialDeployment(
 	var depPlacements []string
 	usedDepNodes := map[string]bool{}
 	for i := 0; i < min(kAdmitted, len(candPods)); i++ {
-		plc := asString(candPods[i].Payload["placement"])
+		plc := t0PodPlacement(candPods[i].Payload)
 		depPlacements = append(depPlacements, plc)
 		if plc != "" {
 			usedDepNodes[plc] = true
@@ -97,30 +101,47 @@ func bootstrapInitialDeployment(
 		depPlacements = append(depPlacements, chosenNode)
 	}
 
-	depManifest := prepareDeploymentManifest(
+	depUnstructured := prepareDeploymentManifest(
 		cand.RawObj, lqName, opts.PauseImageOverride, opts.OverrideWorkloadNamespace,
 		opts.Speedup, opts.MinPodDurationSec, opts.PreserveMultiKueue,
 	)
-	depMeta := ensureMap(depManifest, "metadata")
-	depLabels := copyStringAnyMap(asMap(depMeta["labels"]))
-	appliedDepName := asString(depMeta["name"])
+	depManifest, err := schema.FromUnstructured[appsv1.Deployment](depUnstructured)
+	if err != nil {
+		return InitialDeploymentBootstrap{}, fmt.Errorf("decode Deployment %s/%s: %w", cand.Namespace, cand.Name, err)
+	}
+	if depManifest == nil {
+		depManifest = &appsv1.Deployment{}
+	}
+	depManifest.TypeMeta = metav1.TypeMeta{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+	}
+	depLabels := copyStringMap(depManifest.Labels)
+	appliedDepName := depManifest.Name
 	if appliedDepName == "" {
 		appliedDepName = cand.Name
 	}
 
-	rawAnnsDep := asMap(asMap(cand.RawObj["metadata"])["annotations"])
+	rawAnnsDep := t0MetaScalarMap(cand.RawObj, "annotations")
 	pcNameDep, prioValDep, err := resolveCandidatePriority(cand, pi, depLabels, rawAnnsDep)
 	if err != nil {
 		return InitialDeploymentBootstrap{}, err
 	}
 	origAgeDep := computeInitialAgeSec(cand, opts.EffectiveStartEpoch, opts.Speedup)
 
-	flavorsCopy := make(map[string]map[string]any, len(pi.FlavorsByName))
+	flavorsCopy := make(map[string]*kueuev1beta2.ResourceFlavor, len(pi.FlavorsByName))
 	maps.Copy(flavorsCopy, pi.FlavorsByName)
-	toposCopy := make(map[string]map[string]any, len(pi.Topologies))
+	toposCopy := make(map[string]*kueuev1beta2.Topology, len(pi.Topologies))
 	maps.Copy(toposCopy, pi.Topologies)
-	nodesCopy := make(map[string]map[string]any, len(pi.Nodes))
+	nodesCopy := make(map[string]*corev1.Node, len(pi.Nodes))
 	maps.Copy(nodesCopy, pi.Nodes)
+	var scrapedPSAsCopy []kueuev1beta2.PodSetAssignment
+	if len(scrapedPSAs) > 0 {
+		scrapedPSAsCopy = make([]kueuev1beta2.PodSetAssignment, len(scrapedPSAs))
+		for i := range scrapedPSAs {
+			scrapedPSAsCopy[i] = *scrapedPSAs[i].DeepCopy()
+		}
+	}
 
 	return InitialDeploymentBootstrap{
 		Namespace:                cand.Namespace,
@@ -130,7 +151,7 @@ func bootstrapInitialDeployment(
 		ClusterQueueName:         cqName,
 		DesiredReplicas:          desiredReplicas,
 		AdmittedReplicas:         kAdmitted,
-		Paused:                   asBool(asMap(depManifest["spec"])["paused"]),
+		Paused:                   depManifest.Spec.Paused,
 		OriginalAgeSec:           origAgeDep,
 		Placements:               depPlacements,
 		PerPodRequests:           depPerPodReqs,
@@ -142,20 +163,20 @@ func bootstrapInitialDeployment(
 		FlavorsByName:            flavorsCopy,
 		TopologiesByName:         toposCopy,
 		NodesByName:              nodesCopy,
-		ScrapedPodSetAssignments: append([]map[string]any(nil), scrapedPSAs...),
+		ScrapedPodSetAssignments: scrapedPSAsCopy,
 		IncarnationIndex:         cand.IncarnationIndex,
 	}, nil
 }
 
 func synthesizeMissingT0Pods(
 	cand *admittedInitialCandidate,
-	candPods []schema.InitialPodEntry,
+	candPods []schema.ScrapedPodEntry,
 	lqName, cqName string,
 	pi *parsedInfra,
 	remNodeAlloc map[string]map[string]float64,
 	opts initialBuildOptions,
-) ([]schema.InitialPodEntry, error) {
-	outPods := append([]schema.InitialPodEntry(nil), candPods...)
+) ([]schema.ScrapedPodEntry, error) {
+	outPods := append([]schema.ScrapedPodEntry(nil), candPods...)
 	var psGroups []workflowPodSetTemplateGroup
 
 	if cand.FromWorkflowsJSON && lqName != "" && cqName != "" {
@@ -182,7 +203,7 @@ func synthesizeMissingT0Pods(
 				}
 			}
 			if len(psGroups) == 1 && len(cand.MemberObjs) > 0 {
-				pgTotStr := strings.TrimSpace(getPodMetaAnnotationOrLabel(asMap(cand.MemberObjs[0]["metadata"]), "kueue.x-k8s.io/pod-group-total-count"))
+				pgTotStr := strings.TrimSpace(getPodMetaAnnotationOrLabel(cand.MemberObjs[0], "kueue.x-k8s.io/pod-group-total-count"))
 				if pgTotStr != "" {
 					pgTot, err := strconv.Atoi(pgTotStr)
 					if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(pgTotStr, "-") {
@@ -193,7 +214,7 @@ func synthesizeMissingT0Pods(
 					}
 				}
 			}
-		} else if len(cand.RawObj) > 0 {
+		} else if t0HasObject(cand.RawObj) {
 			psGroups = extractWorkflowPodSetTemplates(cand.RawObj, cand.Kind)
 		}
 	}
@@ -213,7 +234,7 @@ func synthesizeMissingT0Pods(
 	}
 
 	cqDocTmp := pi.CQs[cqName]
-	var scrapedPSAs []map[string]any
+	var scrapedPSAs []kueuev1beta2.PodSetAssignment
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments
 	}
@@ -227,58 +248,62 @@ func synthesizeMissingT0Pods(
 		allowedTADomains[lvlKey][val] = true
 	}
 	for _, sPSA := range scrapedPSAs {
-		taObj := asMap(sPSA["topologyAssignment"])
+		taObj := sPSA.TopologyAssignment
 		if taObj == nil {
 			continue
 		}
-		var taLevels []string
-		for _, lv := range asSlice(taObj["levels"]) {
-			taLevels = append(taLevels, asString(lv))
-		}
-		for _, slItem := range asSlice(taObj["slices"]) {
-			slObj := asMap(slItem)
-			if slObj == nil {
-				continue
-			}
-			for lIdx, lvItem := range asSlice(slObj["valuesPerLevel"]) {
+		taLevels := taObj.Levels
+		for _, slObj := range taObj.Slices {
+			for lIdx, lvObj := range slObj.ValuesPerLevel {
 				if lIdx >= len(taLevels) {
 					break
 				}
-				lvObj := asMap(lvItem)
-				if lvObj == nil {
-					continue
-				}
 				lvlKey := taLevels[lIdx]
-				if lvObj["universal"] != nil {
-					addTADomain(lvlKey, asString(lvObj["universal"]))
+				if lvObj.Universal != nil {
+					addTADomain(lvlKey, *lvObj.Universal)
 				}
-				if indiv := asMap(lvObj["individual"]); indiv != nil {
-					pfx := asString(indiv["prefix"])
-					sfx := asString(indiv["suffix"])
-					for _, rt := range asSlice(indiv["roots"]) {
-						addTADomain(lvlKey, pfx+asString(rt)+sfx)
+				if lvObj.Individual != nil {
+					pfx := ""
+					if lvObj.Individual.Prefix != nil {
+						pfx = *lvObj.Individual.Prefix
+					}
+					sfx := ""
+					if lvObj.Individual.Suffix != nil {
+						sfx = *lvObj.Individual.Suffix
+					}
+					for _, rt := range lvObj.Individual.Roots {
+						addTADomain(lvlKey, pfx+rt+sfx)
 					}
 				}
 			}
 		}
 	}
 
-	wfTrue, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(cand.RawObj)
+	var wfTrue, wfMult *float64
+	if t0HasObject(cand.RawObj) {
+		wfTrue, wfMult = schema.ExtractWorkflowTrueDurationAndMultiplier(cand.RawObj.Object)
+	}
 	synthDelEp, err := resolveT0PodEndEpoch(cand, nil, opts, wfTrue, wfMult, "full_duration", true)
 	if err != nil {
 		return nil, err
 	}
 
 	// Two-pass allocation: exact profile matches first, then unmatched linked pods.
-	unmatched := append([]schema.InitialPodEntry(nil), outPods...)
+	unmatched := append([]schema.ScrapedPodEntry(nil), outPods...)
 	groupHave := make([]int, len(psGroups))
 	groupMatchedReqs := make([]map[string]string, len(psGroups))
+	podReqMap := func(pl *schema.ScrapedPodPayload) map[string]string {
+		if pl == nil {
+			return nil
+		}
+		return pl.ResourceRequest
+	}
 
 	for gI, grp := range psGroups {
 		profGrp := canonicalResourceProfileKeyStr(grp.Reqs)
-		var still []schema.InitialPodEntry
+		var still []schema.ScrapedPodEntry
 		for _, ptEx := range unmatched {
-			if groupHave[gI] < grp.Count && canonicalResourceProfileKey(asMap(ptEx.Payload["resourceRequest"])) == profGrp {
+			if groupHave[gI] < grp.Count && canonicalResourceProfileKeyStr(podReqMap(ptEx.Payload)) == profGrp {
 				groupHave[gI]++
 			} else {
 				still = append(still, ptEx)
@@ -292,14 +317,14 @@ func synthesizeMissingT0Pods(
 		}
 		accelGrp := canonicalAccelProfileKeyStr(grp.Reqs)
 		sort.SliceStable(unmatched, func(i, j int) bool {
-			piMatchPS := asString(unmatched[i].Payload["podSetName"]) == grp.PodSetName
-			pjMatchPS := asString(unmatched[j].Payload["podSetName"]) == grp.PodSetName
+			piMatchPS := unmatched[i].Payload != nil && unmatched[i].Payload.PodSetName == grp.PodSetName
+			pjMatchPS := unmatched[j].Payload != nil && unmatched[j].Payload.PodSetName == grp.PodSetName
 			if piMatchPS != pjMatchPS {
 				return piMatchPS
 			}
 			if accelGrp != "" {
-				piAcc := canonicalAccelProfileKey(asMap(unmatched[i].Payload["resourceRequest"])) == accelGrp
-				pjAcc := canonicalAccelProfileKey(asMap(unmatched[j].Payload["resourceRequest"])) == accelGrp
+				piAcc := canonicalAccelProfileKeyStr(podReqMap(unmatched[i].Payload)) == accelGrp
+				pjAcc := canonicalAccelProfileKeyStr(podReqMap(unmatched[j].Payload)) == accelGrp
 				if piAcc != pjAcc {
 					return piAcc
 				}
@@ -319,7 +344,7 @@ func synthesizeMissingT0Pods(
 	synthIdx := len(outPods)
 	usedCandNodes := map[string]bool{}
 	for _, ptC := range outPods {
-		if plc := asString(ptC.Payload["placement"]); plc != "" {
+		if plc := t0PodPlacement(ptC.Payload); plc != "" {
 			usedCandNodes[plc] = true
 		}
 	}
@@ -341,19 +366,19 @@ func synthesizeMissingT0Pods(
 			}
 			synthPName := schema.SanitizeK8sName(cand.Name+"-"+grp.PodSetName+"-"+strconv.Itoa(synthIdx), MaxK8sNameLen)
 			synthIdx++
-			outPods = append(outPods, schema.InitialPodEntry{
+			outPods = append(outPods, schema.ScrapedPodEntry{
 				Namespace: cand.Namespace,
 				PodName:   synthPName,
 				EvEpoch:   opts.T0Epoch,
-				Payload: map[string]any{
-					"apiVersion":      "v1",
-					"kind":            "Pod",
-					"name":            synthPName,
-					"namespace":       cand.Namespace,
-					"placement":       chosenNode,
-					"resourceRequest": strMapToAnyMap(effReqs),
-					"podSetName":      grp.PodSetName,
-					"isTAS":           grp.IsTAS,
+				Payload: &schema.ScrapedPodPayload{
+					APIVersion:      "v1",
+					Kind:            "Pod",
+					Name:            synthPName,
+					Namespace:       cand.Namespace,
+					Placement:       chosenNode,
+					ResourceRequest: schema.FlexStringMap(copyStringMap(effReqs)),
+					PodSetName:      grp.PodSetName,
+					IsTAS:           grp.IsTAS,
 				},
 				DeleteEpoch: synthDelEp,
 			})

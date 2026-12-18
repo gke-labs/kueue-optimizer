@@ -89,7 +89,7 @@ func TestDeployMultiKueueFederationSharedBuildDirAndCleanup(t *testing.T) {
 		m.dockerRunner = fakeDocker
 		m.out = &bytes.Buffer{}
 		m.errOut = &bytes.Buffer{}
-		m.deployChamberHook = func(_ context.Context, _ []map[string]any, _ bool) error {
+		m.deployChamberHook = func(_ context.Context, _ []*corev1.Node, _ bool) error {
 			if !strings.HasPrefix(m.effectiveKueueImage(), "kueue-optimizer-multikueue-local:") {
 				return fmt.Errorf("expected shared local tag on %s, got %q", m.ChamberNamespace, m.effectiveKueueImage())
 			}
@@ -178,7 +178,7 @@ func TestDeployMultiKueueFederationParentCancelReturnsErr(t *testing.T) {
 	started := make(chan struct{}, 3)
 	for _, m := range fed.AllManagers() {
 		mgr := m
-		mgr.deployChamberHook = func(dCtx context.Context, _ []map[string]any, _ bool) error {
+		mgr.deployChamberHook = func(dCtx context.Context, _ []*corev1.Node, _ bool) error {
 			started <- struct{}{}
 			<-dCtx.Done()
 			return mgr.checkCancelled(dCtx, "during test wait")
@@ -218,14 +218,14 @@ func TestDeployMultiKueueFederationSiblingFailureFiltersSecondaryCancel(t *testi
 		m.out = &bytes.Buffer{}
 		m.errOut = &bytes.Buffer{}
 	}
-	fed.Manager.deployChamberHook = func(_ context.Context, _ []map[string]any, _ bool) error {
+	fed.Manager.deployChamberHook = func(_ context.Context, _ []*corev1.Node, _ bool) error {
 		// Wait until at least one worker is running so it observes sibling cancellation.
 		<-siblingStarted
 		return rootErr
 	}
 	for _, ow := range fed.OrderedWorkers() {
 		wm := ow.Manager
-		wm.deployChamberHook = func(dCtx context.Context, _ []map[string]any, _ bool) error {
+		wm.deployChamberHook = func(dCtx context.Context, _ []*corev1.Node, _ bool) error {
 			select {
 			case siblingStarted <- struct{}{}:
 			default:
@@ -395,7 +395,7 @@ func TestCleanupChamberKueueResourcesPropagatesDeleteErrorsAndIgnores404(t *test
 			return
 		}
 		// Empty list responses so waits complete immediately.
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "List", "items": []any{}})
 	}))
 	defer srv.Close()
 
@@ -445,7 +445,7 @@ func TestCleanupChamberKueueResourcesPropagatesDeleteErrorsAndIgnores404(t *test
 			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","code":404}`))
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "List", "items": []any{}})
 	}))
 	defer srv404.Close()
 
@@ -581,7 +581,7 @@ func TestDeadlineBoundedPollLoopsDoNotOvershoot(t *testing.T) {
 
 	// 1. WaitCollectionEmpty must not overshoot its 200ms timeout.
 	start := time.Now()
-	ok := WaitCollectionEmpty(context.Background(), cc, "/api/v1/pods", nil, 200*time.Millisecond, "", "slow-chamber")
+	ok := WaitCollectionEmpty(context.Background(), cc, k8sclient.PodsV1GVR, "", nil, 200*time.Millisecond, "", "slow-chamber")
 	elapsed := time.Since(start)
 	if ok {
 		t.Errorf("expected WaitCollectionEmpty=false against hanging server")

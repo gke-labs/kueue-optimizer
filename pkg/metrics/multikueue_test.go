@@ -24,6 +24,12 @@ import (
 	"sync/atomic"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -78,13 +84,13 @@ func TestCollectMultiKueuePreSetErrorAndOfflineFallback(t *testing.T) {
 				ChamberNamespace: "mk-w1",
 				PrometheusURL:    "http://127.0.0.1:19091",
 				PrometheusError:  "pre-detected error", // #24: must NOT construct PrometheusClient!
-				Snapshot:         map[string]any{"nodes": []any{makeNode("n1", "4", "8Gi", iso(90), "")}},
+				Snapshot:         &k8sclient.ClusterSnapshot{Nodes: []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)}},
 			},
 			{
 				ClusterName:      "worker-02",
 				ChamberNamespace: "mk-w2",
 				PrometheusURL:    "http://127.0.0.1:19092",
-				Snapshot:         map[string]any{"nodes": []any{makeNode("n2", "4", "8Gi", iso(90), "")}},
+				Snapshot:         &k8sclient.ClusterSnapshot{Nodes: []corev1.Node{makeNode("n2", "4", "8Gi", 90, 0)}},
 			},
 		},
 		StartEpoch:         100,
@@ -211,21 +217,19 @@ func TestMultiKueueReportJSONSchemaSynthesisAndRendering(t *testing.T) {
 	//   management-local workload excluded, missing-snapshot worker excluded with warning.
 	// - JSON output schema keys asserted by e2e-kind.yml.
 	mgrWL1 := makeWorkload("wl-gc-done", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(200)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 200, "Succeeded", ""),
 		},
-		nil,
-		map[string]any{"clusterName": "worker-01"},
+		func(w *kueuev1beta2.Workload) { w.Status.ClusterName = strPtr("worker-01") },
 	)
 	mgrLocalWL := makeWorkload("wl-local", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(200)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 200, "Succeeded", ""),
 		},
-		nil, nil,
 	)
 
 	bundle := &MultiKueueMetricsBundle{
@@ -237,8 +241,8 @@ func TestMultiKueueReportJSONSchemaSynthesisAndRendering(t *testing.T) {
 			Name:            "manager",
 			Namespace:       "mk-mgr",
 			PrometheusError: "manager prom unavailable",
-			Snapshot: map[string]any{
-				"workloads": []any{mgrWL1, mgrLocalWL},
+			Snapshot: &k8sclient.ClusterSnapshot{
+				Workloads: []kueuev1beta2.Workload{mgrWL1, mgrLocalWL},
 			},
 		},
 		Workers: map[string]*ChamberMetricsPayload{
@@ -271,10 +275,10 @@ func TestMultiKueueReportJSONSchemaSynthesisAndRendering(t *testing.T) {
 					"kueue_execution_time_seconds_sum":   {{Metric: map[string]string{"priority_class": "high"}, Value: &SamplePair{201, "100"}}},
 					"kueue_execution_time_seconds_count": {{Metric: map[string]string{"priority_class": "high"}, Value: &SamplePair{201, "1"}}},
 				},
-				Snapshot: map[string]any{
-					"nodes":     []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-					"workloads": []any{}, // GC'd on worker-01 -> recovered from manager!
-					"pods":      []any{},
+				Snapshot: &k8sclient.ClusterSnapshot{
+					Nodes:     []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+					Workloads: []kueuev1beta2.Workload{}, // GC'd on worker-01 -> recovered from manager!
+					Pods:      []corev1.Pod{},
 				},
 			},
 			"worker-02": {
@@ -362,19 +366,19 @@ func TestMultiKueueReportJSONSchemaSynthesisAndRendering(t *testing.T) {
 
 func TestMultiKueueManagerlessRankStaleReconAndTimelineParity(t *testing.T) {
 	// #24 managerless multikueue-origin dedup: finished online worker (rank 3) beats stale offline copy (rank 0).
-	mkLabels := map[string]any{"kueue.x-k8s.io/multikueue-origin": "multikueue"}
+	mkLabels := map[string]string{"kueue.x-k8s.io/multikueue-origin": "multikueue"}
 	w1StaleWL := makeWorkload("wl-failover", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		map[string]any{"labels": mkLabels}, nil,
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
+		func(w *kueuev1beta2.Workload) { w.Labels = mkLabels },
 	)
 	w2DoneWL := makeWorkload("wl-failover", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(200)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 200, "Succeeded", ""),
 		},
-		map[string]any{"labels": mkLabels}, nil,
+		func(w *kueuev1beta2.Workload) { w.Labels = mkLabels },
 	)
 	bundle := &MultiKueueMetricsBundle{
 		StartEpoch:     100,
@@ -385,16 +389,25 @@ func TestMultiKueueManagerlessRankStaleReconAndTimelineParity(t *testing.T) {
 			"worker-01": {
 				Name:      "worker-01",
 				Namespace: "mk-w1",
-				Snapshot: map[string]any{
-					"capturedAtEpoch": 150.0,
-					"nodes":           []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-					"workloads":       []any{w1StaleWL},
-					"pods": []any{
+				Snapshot: &k8sclient.ClusterSnapshot{
+					CapturedAtEpoch: 150.0,
+					Nodes:           []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+					Workloads:       []kueuev1beta2.Workload{w1StaleWL},
+					Pods: []corev1.Pod{
 						// Stale infra-pod must be stripped on offline worker!
-						map[string]any{
-							"metadata": map[string]any{"name": "infra-stale", "namespace": "infra-pods"},
-							"spec":     map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "4"}}}}},
-							"status":   map[string]any{"phase": "Running", "startTime": iso(100)},
+						{
+							ObjectMeta: metav1.ObjectMeta{Name: "infra-stale", Namespace: "infra-pods"},
+							Spec: corev1.PodSpec{
+								Containers: []corev1.Container{
+									{
+										Name: "c",
+										Resources: corev1.ResourceRequirements{
+											Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")},
+										},
+									},
+								},
+							},
+							Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: epochTimePtr(100)},
 						},
 					},
 				},
@@ -402,27 +415,27 @@ func TestMultiKueueManagerlessRankStaleReconAndTimelineParity(t *testing.T) {
 			"worker-02": {
 				Name:      "worker-02",
 				Namespace: "mk-w2",
-				Snapshot: map[string]any{
-					"capturedAtEpoch": 200.0,
-					"nodeCapacityTimeline": []any{
-						map[string]any{"epoch": 100.0, "capacity": map[string]any{"cpu": 4.0}},
+				Snapshot: &k8sclient.ClusterSnapshot{
+					CapturedAtEpoch: 200.0,
+					NodeCapacityTimeline: []k8sclient.NodeCapacityPoint{
+						{Epoch: 100.0, Capacity: map[string]float64{"cpu": 4.0}},
 					},
-					"nodes":     []any{makeNode("n2", "4", "8Gi", iso(90), "")},
-					"workloads": []any{w2DoneWL},
-					"pods":      []any{},
+					Nodes:     []corev1.Node{makeNode("n2", "4", "8Gi", 90, 0)},
+					Workloads: []kueuev1beta2.Workload{w2DoneWL},
+					Pods:      []corev1.Pod{},
 				},
 			},
 			"worker-03": {
 				// Valid 0-node scale-to-zero worker with pending workload: parity between fleetSnap and AggregateFleetSaturation.
 				Name:      "worker-03",
 				Namespace: "mk-w3",
-				Snapshot: map[string]any{
-					"capturedAtEpoch": 200.0,
-					"nodes":           []any{},
-					"workloads": []any{
-						makeWorkload("wl-pend", "ai-lab", []any{makePodSet("main", 1, "2", nil, nil)}, nil, nil, nil),
+				Snapshot: &k8sclient.ClusterSnapshot{
+					CapturedAtEpoch: 200.0,
+					Nodes:           []corev1.Node{},
+					Workloads: []kueuev1beta2.Workload{
+						makeWorkload("wl-pend", "ai-lab", []kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)}, nil),
 					},
-					"pods": []any{},
+					Pods: []corev1.Pod{},
 				},
 			},
 		},

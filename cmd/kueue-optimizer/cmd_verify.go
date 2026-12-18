@@ -24,7 +24,6 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const verifyRootUsage = `kueue-optimizer verify — Offline manifest and E2E verification checks
@@ -133,7 +132,7 @@ func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName stri
 		return fmt.Errorf("expected >= 20 rendered YAML docs from %s, got %d", targetName, len(docs))
 	}
 	for i, doc := range docs {
-		if strings.TrimSpace(schema.AsString(doc["apiVersion"])) == "" || strings.TrimSpace(schema.AsString(doc["kind"])) == "" {
+		if doc == nil || strings.TrimSpace(doc.GetAPIVersion()) == "" || strings.TrimSpace(doc.GetKind()) == "" {
 			return fmt.Errorf("malformed manifest document #%d in %s: missing apiVersion or kind", i+1, targetName)
 		}
 	}
@@ -240,7 +239,7 @@ func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stder
 		fmt.Fprintf(stderr, "ERROR: parse %s: %v\n", copyPodPath, err)
 		return 1
 	}
-	if len(cpDocs) != 1 || cpDocs[0]["kind"] != "Pod" {
+	if len(cpDocs) != 1 || cpDocs[0] == nil || cpDocs[0].GetKind() != "Pod" {
 		fmt.Fprintf(stderr, "ERROR: expected %s to contain exactly 1 Pod document, got %d\n", copyPodPath, len(cpDocs))
 		return 1
 	}

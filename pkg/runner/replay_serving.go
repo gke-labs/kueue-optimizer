@@ -16,13 +16,14 @@ package runner
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -42,42 +43,44 @@ func (s *singleClusterReplayState) isKnownStandalonePodWLName(nsVal, wlName stri
 	return false
 }
 
-func isCurrentlyAdmittedServingWL(wlDoc map[string]any) bool {
-	stObj := asMap(wlDoc["status"])
-	conds := asSlice(stObj["conditions"])
-	for _, rawC := range conds {
-		c := asMap(rawC)
-		if c == nil {
-			continue
-		}
-		ct := asString(c["type"])
-		if (ct == "Evicted" || ct == "Preempted") && asString(c["status"]) == "True" {
+func isCurrentlyAdmittedServingWL(wl *kueuev1beta2.Workload) bool {
+	if wl == nil {
+		return false
+	}
+	for i := range wl.Status.Conditions {
+		c := &wl.Status.Conditions[i]
+		if (c.Type == kueuev1beta2.WorkloadEvicted || c.Type == kueuev1beta2.WorkloadPreempted) && c.Status == metav1.ConditionTrue {
 			return false
 		}
 	}
-	if asString(asMap(stObj["admission"])["clusterQueue"]) != "" {
+	if wl.Status.Admission != nil && wl.Status.Admission.ClusterQueue != "" {
 		return true
 	}
-	return schema.HasConditionTrue(wlDoc, "Admitted")
+	return schema.HasMetaConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadAdmitted)
 }
 
-func ownerPodName(wlDoc map[string]any) string {
-	if names := schema.OwnerRefNames(wlDoc, "Pod"); len(names) > 0 {
-		return names[0]
+func ownerPodName(wl *kueuev1beta2.Workload) string {
+	if wl == nil {
+		return ""
+	}
+	for _, ref := range wl.OwnerReferences {
+		if ref.Kind == "Pod" && ref.Name != "" {
+			return ref.Name
+		}
 	}
 	return ""
 }
 
-func hasServingMarker(ann map[string]any) bool {
+func hasServingMarker(ann map[string]string) bool {
 	if ann == nil {
 		return false
 	}
-	return strings.EqualFold(asString(ann["kueue-optimizer.gke.io/long-running-pod"]), "true") ||
-		strings.EqualFold(asString(ann["kueue.x-k8s.io/pod-suspending-parent"]), "deployment")
+	return strings.EqualFold(ann["kueue-optimizer.gke.io/long-running-pod"], "true") ||
+		strings.EqualFold(ann["kueue.x-k8s.io/pod-suspending-parent"], "deployment")
 }
 
-func (s *singleClusterReplayState) matchDeployForServingWL(nsVal string, wlDoc map[string]any) string {
-	podRef := ownerPodName(wlDoc)
+func (s *singleClusterReplayState) matchDeployForServingWL(nsVal string, wl *kueuev1beta2.Workload) string {
+	podRef := ownerPodName(wl)
 	if podRef == "" {
 		return ""
 	}
@@ -92,32 +95,31 @@ func (s *singleClusterReplayState) matchDeployForServingWL(nsVal string, wlDoc m
 
 func (s *singleClusterReplayState) classifyServingWorkloadDoc(
 	nsVal string,
-	wlDoc map[string]any,
-	ownerPodAnn map[string]any,
+	wl *kueuev1beta2.Workload,
+	ownerPodAnn map[string]string,
 	hasOwnerPodAnn bool,
 ) (bool, string) {
-	wlName := asString(asMap(wlDoc["metadata"])["name"])
+	if wl == nil {
+		return false, ""
+	}
+	wlName := wl.Name
 	wk := [2]string{nsVal, wlName}
 	if cached, ok := s.servingClassByWL[wk]; ok {
 		return cached.IsServing, cached.DeploymentName
 	}
 
-	wmAnn := asMap(asMap(wlDoc["metadata"])["annotations"])
-	srvMarker := hasServingMarker(wmAnn)
-	for _, rawPS := range asSlice(asMap(wlDoc["spec"])["podSets"]) {
-		if ps := asMap(rawPS); ps != nil {
-			psAnn := asMap(asMap(asMap(ps["template"])["metadata"])["annotations"])
-			srvMarker = srvMarker || hasServingMarker(psAnn)
-		}
+	srvMarker := hasServingMarker(wl.Annotations)
+	for i := range wl.Spec.PodSets {
+		srvMarker = srvMarker || hasServingMarker(wl.Spec.PodSets[i].Template.Annotations)
 	}
 
-	oPod := ownerPodName(wlDoc)
+	oPod := ownerPodName(wl)
 	isKnownStandalone := s.isKnownStandalonePod(nsVal, oPod)
 	var result *servingClass
 	if hasOwnerPodAnn {
-		depAnn := strings.TrimSpace(asString(ownerPodAnn["kueue-optimizer.gke.io/deployment-name"]))
+		depAnn := strings.TrimSpace(ownerPodAnn["kueue-optimizer.gke.io/deployment-name"])
 		srvMarker = srvMarker || hasServingMarker(ownerPodAnn)
-		hasFinitePodExec := strings.TrimSpace(asString(ownerPodAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"])) != ""
+		hasFinitePodExec := strings.TrimSpace(ownerPodAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"]) != ""
 		if depAnn != "" {
 			result = &servingClass{IsServing: true, DeploymentName: depAnn}
 		} else if (hasFinitePodExec || isKnownStandalone) && !srvMarker {
@@ -127,7 +129,7 @@ func (s *singleClusterReplayState) classifyServingWorkloadDoc(
 		result = &servingClass{IsServing: false}
 	}
 	if result == nil {
-		if depN := s.matchDeployForServingWL(nsVal, wlDoc); depN != "" {
+		if depN := s.matchDeployForServingWL(nsVal, wl); depN != "" {
 			result = &servingClass{IsServing: true, DeploymentName: depN}
 		} else {
 			result = &servingClass{IsServing: srvMarker}
@@ -182,17 +184,17 @@ func (s *singleClusterReplayState) nonServingFinishedKeys(keys map[[2]string]boo
 func (s *singleClusterReplayState) syncServingWorkloads(
 	ctx context.Context,
 	markDeletedDeploy *[2]string,
-	workloadsOverride []map[string]any,
+	workloadsOverride []*kueuev1beta2.Workload,
 	targetNamespaces []string,
 ) {
 	if len(s.knownDeployNamesByNS) == 0 {
 		return
 	}
-	nowSync := time.Now().UTC()
-	nowISO := nowSync.Format(time.RFC3339)
-	curWLs := make(map[[2]string]map[string]any)
+	nowSync := time.Now().UTC().Truncate(time.Second)
+	nowTime := metav1.NewTime(nowSync)
+	curWLs := make(map[[2]string]*kueuev1beta2.Workload)
 	curDepTotalCounts := make(map[[2]string]int)
-	ownerGoneTS := make(map[[2]string]string)
+	ownerGoneTS := make(map[[2]string]metav1.Time)
 	nodeFailedWLKeys := make(map[[2]string]bool)
 	queryAllOK := true
 
@@ -219,9 +221,9 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 		}
 	}
 
-	var wlsByNS map[string][]map[string]any
+	var wlsByNS map[string][]*kueuev1beta2.Workload
 	if workloadsOverride != nil {
-		wlsByNS = make(map[string][]map[string]any, len(nsScope))
+		wlsByNS = make(map[string][]*kueuev1beta2.Workload, len(nsScope))
 		for _, nsQ := range nsScope {
 			wlsByNS[nsQ] = nil
 		}
@@ -229,9 +231,9 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			if wOv == nil {
 				continue
 			}
-			wOvNS := asString(asMap(wOv["metadata"])["namespace"])
+			wOvNS := wOv.Namespace
 			if wOvNS == "" {
-				wOvNS = "default"
+				wOvNS = schema.DefaultNamespace
 			}
 			if _, ok := wlsByNS[wOvNS]; ok {
 				wlsByNS[wOvNS] = append(wlsByNS[wOvNS], wOv)
@@ -240,33 +242,46 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 	}
 
 	for _, nsQ := range nsScope {
-		var wlItems []map[string]any
+		var wlItems []*kueuev1beta2.Workload
 		if wlsByNS != nil {
 			wlItems = wlsByNS[nsQ]
 		} else {
-			items, err := s.client.ListItems(ctx, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", nsQ), k8sclient.DefaultRequestOptions())
+			if s.client == nil || s.client.Kueue() == nil {
+				queryAllOK = false
+				continue
+			}
+			reqCtx, cancel := withDefaultClientTimeout(ctx)
+			wlList, err := s.client.Kueue().KueueV1beta2().Workloads(nsQ).List(reqCtx, metav1.ListOptions{})
+			cancel()
 			if err != nil {
 				queryAllOK = false
 				continue
 			}
-			wlItems = items
+			if wlList != nil {
+				wlItems = make([]*kueuev1beta2.Workload, len(wlList.Items))
+				for i := range wlList.Items {
+					wlItems[i] = &wlList.Items[i]
+				}
+			}
 		}
 
-		needsOwnerPod := func(wDoc map[string]any) bool {
-			wMeta := asMap(wDoc["metadata"])
-			wNS := asString(wMeta["namespace"])
+		needsOwnerPod := func(w *kueuev1beta2.Workload) bool {
+			if w == nil {
+				return false
+			}
+			wNS := w.Namespace
 			if wNS == "" {
 				wNS = nsQ
 			}
-			wKey := [2]string{wNS, asString(wMeta["name"])}
-			if ownerPodName(wDoc) == "" {
+			wKey := [2]string{wNS, w.Name}
+			if ownerPodName(w) == "" {
 				return false
 			}
 			_, classified := s.servingClassByWL[wKey]
 			return !classified && !s.ownerPodMissingWLs[wKey]
 		}
 
-		var podAnnByName map[string]map[string]any
+		var podAnnByName map[string]map[string]string
 		needListPods := false
 		for _, w := range wlItems {
 			if needsOwnerPod(w) {
@@ -274,28 +289,32 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 				break
 			}
 		}
-		if needListPods {
-			if pods, err := s.client.ListItems(ctx, fmt.Sprintf("/api/v1/namespaces/%s/pods", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
-				podAnnByName = make(map[string]map[string]any, len(pods))
-				for _, pIt := range pods {
-					pMeta := asMap(pIt["metadata"])
-					pN := asString(pMeta["name"])
-					if pN == "" {
+		if needListPods && s.client != nil && s.client.Clientset() != nil {
+			podCtx, podCancel := withDefaultClientTimeout(ctx)
+			podList, err := s.client.Clientset().CoreV1().Pods(nsQ).List(podCtx, metav1.ListOptions{})
+			podCancel()
+			if err == nil && podList != nil {
+				podAnnByName = make(map[string]map[string]string, len(podList.Items))
+				for i := range podList.Items {
+					pIt := &podList.Items[i]
+					if pIt.Name == "" {
 						continue
 					}
-					podAnnByName[pN] = copyStringAnyMap(asMap(pMeta["annotations"]))
-					pReason := asString(asMap(pIt["status"])["reason"])
+					podAnnByName[pIt.Name] = copyStringMap(pIt.Annotations)
+					pReason := pIt.Status.Reason
 					if pReason == "NodeFailure" || pReason == "NodeDeleted" || pReason == "TaintManagerEviction" {
-						s.nodeFailedPodKeys[[2]string{nsQ, pN}] = true
+						s.nodeFailedPodKeys[[2]string{nsQ, pIt.Name}] = true
 					}
 				}
 			}
 		}
 
 		for _, wlIt := range wlItems {
-			wm := asMap(wlIt["metadata"])
-			wn := asString(wm["name"])
-			actualNS := asString(wm["namespace"])
+			if wlIt == nil {
+				continue
+			}
+			wn := wlIt.Name
+			actualNS := wlIt.Namespace
 			if actualNS == "" {
 				actualNS = nsQ
 			}
@@ -304,7 +323,7 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			}
 			wk := [2]string{actualNS, wn}
 			oPodN := ownerPodName(wlIt)
-			var oPodAnn map[string]any
+			var oPodAnn map[string]string
 			hasOPodAnn := false
 			if podAnnByName != nil && needsOwnerPod(wlIt) {
 				if ann, ok := podAnnByName[oPodN]; ok {
@@ -323,21 +342,19 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			if _, retired := s.retiredServingWorkloads[wk]; retired {
 				continue
 			}
-			stObj := asMap(wlIt["status"])
-			conds := asSlice(stObj["conditions"])
-			var finTrueC map[string]any
-			for _, rawC := range conds {
-				if c := asMap(rawC); c != nil && asString(c["type"]) == "Finished" && asString(c["status"]) == "True" {
+			var finTrueC *metav1.Condition
+			for ci := range wlIt.Status.Conditions {
+				c := &wlIt.Status.Conditions[ci]
+				if c.Type == kueuev1beta2.WorkloadFinished && c.Status == metav1.ConditionTrue {
 					finTrueC = c
 					break
 				}
 			}
-			var ownerGoneC, podFailedFinC map[string]any
+			var ownerGoneC, podFailedFinC *metav1.Condition
 			if finTrueC != nil {
-				reason := asString(finTrueC["reason"])
-				if reason == "OwnerNotFound" {
+				if finTrueC.Reason == "OwnerNotFound" {
 					ownerGoneC = finTrueC
-				} else if reason != "" && reason != "Succeeded" {
+				} else if finTrueC.Reason != "" && finTrueC.Reason != "Succeeded" {
 					podFailedFinC = finTrueC
 				}
 			}
@@ -347,48 +364,42 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			wasEvOrPre := false
 			isPreemptedTrue := false
 			hasAdmittedTrue := false
-			for _, rawC := range conds {
-				c := asMap(rawC)
-				if c == nil || asString(c["status"]) != "True" {
+			for ci := range wlIt.Status.Conditions {
+				c := &wlIt.Status.Conditions[ci]
+				if c.Status != metav1.ConditionTrue {
 					continue
 				}
-				ct := asString(c["type"])
-				if ct == "Evicted" || ct == "Preempted" {
+				if c.Type == kueuev1beta2.WorkloadEvicted || c.Type == kueuev1beta2.WorkloadPreempted {
 					wasEvOrPre = true
 				}
-				if ct == "Preempted" {
+				if c.Type == kueuev1beta2.WorkloadPreempted {
 					isPreemptedTrue = true
 				}
-				if ct == "Admitted" {
+				if c.Type == kueuev1beta2.WorkloadAdmitted {
 					hasAdmittedTrue = true
 				}
 			}
-			accumPastSec := 0.0
-			if rawAcc := stObj["accumulatedPastExecutionTimeSeconds"]; rawAcc != nil {
-				if v, ok := rawAcc.(float64); ok {
-					accumPastSec = v
-				} else if v, ok := asIntExact(rawAcc); ok {
-					accumPastSec = float64(v)
-				}
+			var accumPastSec int32
+			if wlIt.Status.AccumulatedPastExecutionTimeSeconds != nil {
+				accumPastSec = *wlIt.Status.AccumulatedPastExecutionTimeSeconds
 			}
-			hasAdmHist := asString(asMap(stObj["admission"])["clusterQueue"]) != "" || accumPastSec > 0 || hasAdmittedTrue
+			hasAdmHist := (wlIt.Status.Admission != nil && wlIt.Status.Admission.ClusterQueue != "") || accumPastSec > 0 || hasAdmittedTrue
 
 			terminalFinC := ownerGoneC
 			if terminalFinC == nil {
 				terminalFinC = podFailedFinC
 			}
 			if terminalFinC != nil {
-				retTSStr := asString(terminalFinC["lastTransitionTime"])
-				if retTSStr == "" {
-					retTSStr = nowISO
+				retTime := terminalFinC.LastTransitionTime
+				if retTime.IsZero() {
+					retTime = nowTime
 				}
-				ownerGoneTS[wk] = retTSStr
+				ownerGoneTS[wk] = retTime
 				if prev, exists := s.liveServingWLs[wk]; exists {
 					if wasEvOrPre || podFailedFinC != nil {
-						mergedDoc := shallowCopyWorkloadDoc(wlIt)
-						prevAdm := asMap(asMap(prev.Doc["status"])["admission"])
-						if len(prevAdm) > 0 && len(asMap(asMap(mergedDoc["status"])["admission"])) == 0 {
-							ensureMap(mergedDoc, "status")["admission"] = prevAdm
+						mergedDoc := wlIt.DeepCopy()
+						if prev.Doc != nil && prev.Doc.Status.Admission != nil && mergedDoc.Status.Admission == nil {
+							mergedDoc.Status.Admission = prev.Doc.Status.Admission.DeepCopy()
 						}
 						nextDep := depN
 						if nextDep == "" {
@@ -397,27 +408,22 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 						s.liveServingWLs[wk] = liveServingEntry{DeploymentName: nextDep, Doc: mergedDoc}
 					}
 				} else if hasAdmHist || isPreemptedTrue {
-					seedDoc := shallowCopyWorkloadDoc(wlIt)
+					seedDoc := wlIt.DeepCopy()
 					if !wasEvOrPre && accumPastSec > 0 && !hasAdmittedTrue {
-						retEp, ok, _ := schema.ParseRFC3339Epoch(retTSStr, false)
-						if !ok {
-							retEp = float64(nowSync.UnixNano()) / 1e9
-						}
-						estAdmISO := time.Unix(0, int64((retEp-accumPastSec)*1e9)).UTC().Format(time.RFC3339)
-						stM := ensureMap(seedDoc, "status")
-						var sConds []any
-						for _, rawC := range asSlice(stM["conditions"]) {
-							if c := asMap(rawC); c == nil || asString(c["type"]) != "Admitted" {
-								sConds = append(sConds, rawC)
+						estAdm := metav1.NewTime(retTime.Time.Add(-time.Duration(accumPastSec) * time.Second).UTC().Truncate(time.Second))
+						sConds := make([]metav1.Condition, 0, len(seedDoc.Status.Conditions)+1)
+						for _, c := range seedDoc.Status.Conditions {
+							if c.Type != kueuev1beta2.WorkloadAdmitted {
+								sConds = append(sConds, c)
 							}
 						}
-						sConds = append(sConds, map[string]any{
-							"type":               "Admitted",
-							"status":             "True",
-							"reason":             "Admitted",
-							"lastTransitionTime": estAdmISO,
+						sConds = append(sConds, metav1.Condition{
+							Type:               kueuev1beta2.WorkloadAdmitted,
+							Status:             metav1.ConditionTrue,
+							Reason:             "Admitted",
+							LastTransitionTime: estAdm,
 						})
-						stM["conditions"] = sConds
+						seedDoc.Status.Conditions = sConds
 					}
 					s.liveServingWLs[wk] = liveServingEntry{DeploymentName: depN, Doc: seedDoc}
 				}
@@ -430,10 +436,9 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			}
 			if prev, exists := s.liveServingWLs[wk]; exists {
 				if isCurrentlyAdmittedServingWL(wlIt) || wasEvOrPre {
-					mergedDoc := shallowCopyWorkloadDoc(wlIt)
-					prevAdm := asMap(asMap(prev.Doc["status"])["admission"])
-					if len(prevAdm) > 0 && len(asMap(asMap(mergedDoc["status"])["admission"])) == 0 {
-						ensureMap(mergedDoc, "status")["admission"] = prevAdm
+					mergedDoc := wlIt.DeepCopy()
+					if prev.Doc != nil && prev.Doc.Status.Admission != nil && mergedDoc.Status.Admission == nil {
+						mergedDoc.Status.Admission = prev.Doc.Status.Admission.DeepCopy()
 					}
 					nextDep := depN
 					if nextDep == "" {
@@ -472,27 +477,23 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			continue
 		}
 		delete(s.liveServingWLs, wk)
-		retireISO := ownerGoneTS[wk]
-		if retireISO == "" {
-			retireISO = nowISO
+		retireTime := ownerGoneTS[wk]
+		if retireTime.IsZero() {
+			retireTime = nowTime
 		}
-		docCp := shallowCopyWorkloadDoc(entry.Doc)
-		stBlk := ensureMap(docCp, "status")
-		conds := asSlice(stBlk["conditions"])
+		docCp := entry.Doc.DeepCopy()
 		wasEvOrPre := false
-		var existingNonOwnerFin map[string]any
-		for _, rawC := range conds {
-			c := asMap(rawC)
-			if c == nil || asString(c["status"]) != "True" {
+		var existingNonOwnerFin *metav1.Condition
+		for ci := range docCp.Status.Conditions {
+			c := &docCp.Status.Conditions[ci]
+			if c.Status != metav1.ConditionTrue {
 				continue
 			}
-			ct := asString(c["type"])
-			if ct == "Evicted" || ct == "Preempted" {
+			if c.Type == kueuev1beta2.WorkloadEvicted || c.Type == kueuev1beta2.WorkloadPreempted {
 				wasEvOrPre = true
 			}
-			if ct == "Finished" && existingNonOwnerFin == nil {
-				r := asString(c["reason"])
-				if r != "" && r != "OwnerNotFound" && r != "Succeeded" {
+			if c.Type == kueuev1beta2.WorkloadFinished && existingNonOwnerFin == nil {
+				if c.Reason != "" && c.Reason != "OwnerNotFound" && c.Reason != "Succeeded" {
 					existingNonOwnerFin = c
 				}
 			}
@@ -508,63 +509,63 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 		}
 		isMarkedDeleted := markDeletedDeploy != nil && *markDeletedDeploy == depKey
 
-		stripFinished := func(cs []any) []any {
-			out := make([]any, 0, len(cs)+1)
-			for _, rawC := range cs {
-				if c := asMap(rawC); c == nil || asString(c["type"]) != "Finished" {
-					out = append(out, rawC)
+		stripFinished := func(cs []metav1.Condition) []metav1.Condition {
+			out := make([]metav1.Condition, 0, len(cs)+1)
+			for _, c := range cs {
+				if c.Type != kueuev1beta2.WorkloadFinished {
+					out = append(out, c)
 				}
 			}
 			return out
 		}
 
 		if wasEvOrPre {
-			stBlk["conditions"] = stripFinished(conds)
-			s.retiredServingWorkloads[wk] = docCp
+			docCp.Status.Conditions = stripFinished(docCp.Status.Conditions)
+			s.retiredServingWorkloads[wk] = *docCp
 		} else if isMarkedDeleted || (s.expectedCleanRetirements[depKey] > 0 && wasEligible) {
 			if !isMarkedDeleted && s.expectedCleanRetirements[depKey] > 0 {
 				s.expectedCleanRetirements[depKey]--
 			}
-			nextC := stripFinished(conds)
-			nextC = append(nextC, map[string]any{
-				"type":               "Finished",
-				"status":             "True",
-				"reason":             "Succeeded",
-				"message":            "Serving Deployment replica cleanly retired",
-				"lastTransitionTime": retireISO,
-				"observedGeneration": 1,
+			nextC := stripFinished(docCp.Status.Conditions)
+			nextC = append(nextC, metav1.Condition{
+				Type:               kueuev1beta2.WorkloadFinished,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Succeeded",
+				Message:            "Serving Deployment replica cleanly retired",
+				LastTransitionTime: retireTime,
+				ObservedGeneration: 1,
 			})
-			stBlk["conditions"] = nextC
-			s.retiredServingWorkloads[wk] = docCp
+			docCp.Status.Conditions = nextC
+			s.retiredServingWorkloads[wk] = *docCp
 		} else if isNodeFailedRet {
 			if existingNonOwnerFin == nil {
-				nextC := stripFinished(conds)
-				nextC = append(nextC, map[string]any{
-					"type":               "Finished",
-					"status":             "True",
-					"reason":             "PodFailed",
-					"message":            "Serving Deployment replica failed due to node failure or taint eviction",
-					"lastTransitionTime": retireISO,
-					"observedGeneration": 1,
+				nextC := stripFinished(docCp.Status.Conditions)
+				nextC = append(nextC, metav1.Condition{
+					Type:               kueuev1beta2.WorkloadFinished,
+					Status:             metav1.ConditionTrue,
+					Reason:             "PodFailed",
+					Message:            "Serving Deployment replica failed due to node failure or taint eviction",
+					LastTransitionTime: retireTime,
+					ObservedGeneration: 1,
 				})
-				stBlk["conditions"] = nextC
+				docCp.Status.Conditions = nextC
 			}
-			s.retiredServingWorkloads[wk] = docCp
+			s.retiredServingWorkloads[wk] = *docCp
 		} else {
 			// Workload disappeared without a clean retirement or node-failure marker.
 			// Record honest GarbageCollected status without fabricating a fake Preempted eviction
 			// or rewriting the Admitted condition with a bogus reason.
-			nextC := stripFinished(conds)
-			nextC = append(nextC, map[string]any{
-				"type":               "Finished",
-				"status":             "True",
-				"reason":             "GarbageCollected",
-				"message":            "Serving Deployment replica workload disappeared prior to completion",
-				"lastTransitionTime": retireISO,
-				"observedGeneration": 1,
+			nextC := stripFinished(docCp.Status.Conditions)
+			nextC = append(nextC, metav1.Condition{
+				Type:               kueuev1beta2.WorkloadFinished,
+				Status:             metav1.ConditionTrue,
+				Reason:             "GarbageCollected",
+				Message:            "Serving Deployment replica workload disappeared prior to completion",
+				LastTransitionTime: retireTime,
+				ObservedGeneration: 1,
 			})
-			stBlk["conditions"] = nextC
-			s.retiredServingWorkloads[wk] = docCp
+			docCp.Status.Conditions = nextC
+			s.retiredServingWorkloads[wk] = *docCp
 		}
 	}
 

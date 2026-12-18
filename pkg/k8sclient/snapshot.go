@@ -15,121 +15,251 @@
 package k8sclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-var (
-	WorkloadV1Beta2GVR              = k8sschema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloads"}
-	WorkloadV1Beta1GVR              = k8sschema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta1", Resource: "workloads"}
-	ClusterQueueV1Beta2GVR          = k8sschema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "clusterqueues"}
-	WorkloadPriorityClassV1Beta2GVR = k8sschema.GroupVersionResource{Group: "kueue.x-k8s.io", Version: "v1beta2", Resource: "workloadpriorityclasses"}
-	JobSetV1Alpha2GVR               = k8sschema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
-)
-
-// TypedClusterSnapshot holds typed Kubernetes and Kueue cluster state for metrics & saturation analysis.
-type TypedClusterSnapshot struct {
-	CapturedAtEpoch      float64
-	Nodes                []corev1.Node
-	Pods                 []corev1.Pod
-	Workloads            []kueuev1beta2.Workload
-	PriorityClasses      map[string]int32
-	NodeCapacityTimeline []map[string]any
+// NodeCapacityPoint records aggregate cluster capacity at a given Unix epoch second.
+type NodeCapacityPoint struct {
+	Epoch    float64            `json:"epoch"`
+	Capacity map[string]float64 `json:"capacity"`
 }
 
-// DecodeTypedClusterSnapshot converts a JSON-compatible snapshot map into a TypedClusterSnapshot.
-func DecodeTypedClusterSnapshot(raw map[string]any) *TypedClusterSnapshot {
-	if len(raw) == 0 {
-		return nil
+// Clone returns a copy of p with a cloned Capacity map.
+func (p NodeCapacityPoint) Clone() NodeCapacityPoint {
+	return NodeCapacityPoint{
+		Epoch:    p.Epoch,
+		Capacity: maps.Clone(p.Capacity),
 	}
-	snap := &TypedClusterSnapshot{
-		PriorityClasses: make(map[string]int32),
-	}
-	if ep, ok := schema.AsFloat64(raw["capturedAtEpoch"]); ok {
-		snap.CapturedAtEpoch = ep
-	}
-	for _, m := range schema.SliceOfMaps(raw["nodes"]) {
-		var n corev1.Node
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &n); err == nil {
-			snap.Nodes = append(snap.Nodes, n)
-		} else if b, merr := json.Marshal(m); merr == nil {
-			if json.Unmarshal(b, &n) == nil {
-				snap.Nodes = append(snap.Nodes, n)
-			}
-		}
-	}
-	for _, m := range schema.SliceOfMaps(raw["pods"]) {
-		var p corev1.Pod
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &p); err == nil {
-			snap.Pods = append(snap.Pods, p)
-		} else if b, merr := json.Marshal(m); merr == nil {
-			if json.Unmarshal(b, &p) == nil {
-				snap.Pods = append(snap.Pods, p)
-			}
-		}
-	}
-	for _, m := range schema.SliceOfMaps(raw["workloads"]) {
-		var wl kueuev1beta2.Workload
-		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &wl); err == nil {
-			snap.Workloads = append(snap.Workloads, wl)
-		} else if b, merr := json.Marshal(m); merr == nil {
-			if json.Unmarshal(b, &wl) == nil {
-				snap.Workloads = append(snap.Workloads, wl)
-			}
-		}
-	}
-	if pcs := schema.AsMap(raw["priorityClasses"]); pcs != nil {
-		for k, v := range pcs {
-			if iv, ok := schema.AsInt64(v); ok {
-				snap.PriorityClasses[k] = int32(iv)
-			}
-		}
-	}
-	if tl := schema.SliceOfMaps(raw["nodeCapacityTimeline"]); len(tl) > 0 {
-		snap.NodeCapacityTimeline = tl
-	}
-	return snap
 }
 
-func typedToUnstructuredMap(obj any) map[string]any {
-	if u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj); err == nil {
-		return u
+func isJSONNullOrEmpty(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseJSONFiniteFloat(raw json.RawMessage) (float64, bool) {
+	if isJSONNullOrEmpty(raw) {
+		return 0, false
 	}
-	b, err := json.Marshal(obj)
-	if err != nil {
+	var f float64
+	if json.Unmarshal(raw, &f) == nil {
+		return f, !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+		return parsed, err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0)
+	}
+	return 0, false
+}
+
+// UnmarshalJSON decodes a NodeCapacityPoint, accepting numeric or string "epoch" values
+// and reading resource entries from "capacity" (or fallback "allocatable") as finite positive
+// numbers (preserved verbatim) or Kubernetes quantity strings (converted via schema.ParseK8sQuantity),
+// skipping "ephemeral-storage" and null entries.
+func (p *NodeCapacityPoint) UnmarshalJSON(data []byte) error {
+	if isJSONNullOrEmpty(data) {
 		return nil
 	}
-	var m map[string]any
-	if json.Unmarshal(b, &m) != nil {
+	var raw struct {
+		Epoch       json.RawMessage `json:"epoch"`
+		Capacity    json.RawMessage `json:"capacity"`
+		Allocatable json.RawMessage `json:"allocatable"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	ep, ok := parseJSONFiniteFloat(raw.Epoch)
+	if !ok {
+		return errors.New("node capacity point missing valid finite epoch")
+	}
+
+	capRaw := raw.Capacity
+	if isJSONNullOrEmpty(capRaw) {
+		capRaw = raw.Allocatable
+	}
+	outCap := make(map[string]float64)
+	if !isJSONNullOrEmpty(capRaw) {
+		var entries map[string]json.RawMessage
+		if json.Unmarshal(capRaw, &entries) == nil {
+			for rk, rv := range entries {
+				if rk == string(corev1.ResourceEphemeralStorage) || isJSONNullOrEmpty(rv) {
+					continue
+				}
+				var val float64
+				var num float64
+				if json.Unmarshal(rv, &num) == nil {
+					val = num
+				} else {
+					var s string
+					if json.Unmarshal(rv, &s) == nil {
+						val = schema.ParseK8sQuantity(s, rk)
+					}
+				}
+				if !math.IsNaN(val) && !math.IsInf(val, 0) && val > 0.0 {
+					outCap[rk] = val
+				}
+			}
+		}
+	}
+
+	*p = NodeCapacityPoint{
+		Epoch:    ep,
+		Capacity: outCap,
+	}
+	return nil
+}
+
+// ClusterSnapshot holds typed Kubernetes and Kueue cluster state for metrics and saturation analysis.
+type ClusterSnapshot struct {
+	CapturedAtEpoch          float64                 `json:"capturedAtEpoch"`
+	Nodes                    []corev1.Node           `json:"nodes"`
+	Pods                     []corev1.Pod            `json:"pods"`
+	Workloads                []kueuev1beta2.Workload `json:"workloads"`
+	PriorityClasses          map[string]int32        `json:"priorityClasses,omitempty"`
+	NodeCapacityTimeline     []NodeCapacityPoint     `json:"nodeCapacityTimeline,omitempty"`
+	LegacyPriorityClassNames map[[2]string]string    `json:"-"`
+}
+
+// UnmarshalJSON decodes a ClusterSnapshot, populating LegacyPriorityClassNames from any
+// legacy v1beta1 spec.priorityClassName fields on raw workload objects and skipping null or
+// malformed-epoch entries in nodeCapacityTimeline.
+func (s *ClusterSnapshot) UnmarshalJSON(data []byte) error {
+	if isJSONNullOrEmpty(data) {
 		return nil
 	}
-	return m
+	type snapshotAlias struct {
+		CapturedAtEpoch      float64                 `json:"capturedAtEpoch"`
+		Nodes                []corev1.Node           `json:"nodes"`
+		Pods                 []corev1.Pod            `json:"pods"`
+		Workloads            []kueuev1beta2.Workload `json:"workloads"`
+		PriorityClasses      map[string]int32        `json:"priorityClasses,omitempty"`
+		NodeCapacityTimeline []json.RawMessage       `json:"nodeCapacityTimeline,omitempty"`
+	}
+	var aux snapshotAlias
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+
+	var legacy map[[2]string]string
+	var rawWorkloads struct {
+		Workloads []json.RawMessage `json:"workloads"`
+	}
+	if json.Unmarshal(data, &rawWorkloads) == nil && len(rawWorkloads.Workloads) > 0 {
+		type legacyWorkloadProbe struct {
+			Metadata struct {
+				Name      string `json:"name"`
+				Namespace string `json:"namespace"`
+			} `json:"metadata"`
+			Spec struct {
+				PriorityClassName string `json:"priorityClassName"`
+			} `json:"spec"`
+		}
+		for _, rw := range rawWorkloads.Workloads {
+			if isJSONNullOrEmpty(rw) {
+				continue
+			}
+			var probe legacyWorkloadProbe
+			if json.Unmarshal(rw, &probe) != nil {
+				continue
+			}
+			if pcName := strings.TrimSpace(probe.Spec.PriorityClassName); pcName != "" {
+				if legacy == nil {
+					legacy = make(map[[2]string]string)
+				}
+				ns := probe.Metadata.Namespace
+				if ns == "" {
+					ns = schema.DefaultNamespace
+				}
+				legacy[[2]string{ns, probe.Metadata.Name}] = pcName
+			}
+		}
+	}
+
+	var timeline []NodeCapacityPoint
+	if len(aux.NodeCapacityTimeline) > 0 {
+		timeline = make([]NodeCapacityPoint, 0, len(aux.NodeCapacityTimeline))
+		for _, rawPt := range aux.NodeCapacityTimeline {
+			if isJSONNullOrEmpty(rawPt) {
+				continue
+			}
+			var pt NodeCapacityPoint
+			if json.Unmarshal(rawPt, &pt) == nil {
+				timeline = append(timeline, pt)
+			}
+		}
+		if len(timeline) == 0 {
+			timeline = nil
+		}
+	}
+
+	priorityClasses := aux.PriorityClasses
+	if priorityClasses == nil {
+		priorityClasses = make(map[string]int32)
+	}
+
+	*s = ClusterSnapshot{
+		CapturedAtEpoch:          aux.CapturedAtEpoch,
+		Nodes:                    aux.Nodes,
+		Pods:                     aux.Pods,
+		Workloads:                aux.Workloads,
+		PriorityClasses:          priorityClasses,
+		NodeCapacityTimeline:     timeline,
+		LegacyPriorityClassNames: legacy,
+	}
+	return nil
+}
+
+// UnmarshalClusterSnapshot decodes a JSON cluster snapshot after verifying that the top-level
+// value is a non-null JSON object containing at least "nodes" or "workloads".
+func UnmarshalClusterSnapshot(data []byte) (*ClusterSnapshot, error) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil, err
+	}
+	if probe == nil {
+		return nil, errors.New("cluster snapshot JSON must be an object, got null")
+	}
+	_, hasNodes := probe["nodes"]
+	_, hasWorkloads := probe["workloads"]
+	if !hasNodes && !hasWorkloads {
+		return nil, errors.New(`cluster snapshot JSON must contain "nodes" or "workloads"`)
+	}
+	var snap ClusterSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
 }
 
 // CaptureClusterSaturationSnapshot captures exact Node capacities, Kueue Workloads
-// (falling back from v1beta2 to v1beta1 on 404), Pod phases, and WorkloadPriorityClass values.
-// Returns nil on any non-200 or error.
+// (falling back from v1beta2 to v1beta1 only on HTTP 404), Pod phases, and WorkloadPriorityClass
+// values. Returns nil on any error.
 func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 	ctx context.Context,
 	evalEpoch float64,
 	fastFail bool,
 	timeout time.Duration,
-	retiredServing []map[string]any,
-	nodeTimeline []map[string]any,
-) map[string]any {
+	retiredServing []kueuev1beta2.Workload,
+	nodeTimeline []NodeCapacityPoint,
+) *ClusterSnapshot {
 	snap, err := c.CaptureClusterSaturationSnapshotWithError(ctx, evalEpoch, fastFail, timeout, retiredServing, nodeTimeline)
 	if err != nil {
 		return nil
@@ -139,15 +269,15 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshot(
 
 // CaptureClusterSaturationSnapshotWithError captures exact Node capacities, Kueue Workloads
 // (falling back from v1beta2 to v1beta1 only on HTTP 404), Pod phases, and WorkloadPriorityClass
-// numeric values using client-go typed & dynamic clients, returning any error.
+// numeric values using typed client-go, Kueue, and dynamic clients, returning any error.
 func (c *ChamberClient) CaptureClusterSaturationSnapshotWithError(
 	ctx context.Context,
 	evalEpoch float64,
 	fastFail bool,
 	timeout time.Duration,
-	retiredServing []map[string]any,
-	nodeTimeline []map[string]any,
-) (map[string]any, error) {
+	retiredServing []kueuev1beta2.Workload,
+	nodeTimeline []NodeCapacityPoint,
+) (*ClusterSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -166,100 +296,99 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshotWithError(
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
-	var nodes []map[string]any
-	var workloads []map[string]any
-	var pods []map[string]any
-	priorityClasses := map[string]int32{}
-
 	if fastFail {
-		opts := FastFailRequestOptions(timeout)
-		var err error
-		nodes, err = c.ListItems(reqCtx, "/api/v1/nodes", opts)
-		if err != nil {
-			return nil, fmt.Errorf("list nodes for saturation snapshot: %w", err)
+		reqCtx = WithFastFail(reqCtx)
+	}
+
+	nodeList, err := c.clientset.CoreV1().Nodes().List(reqCtx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list nodes for saturation snapshot: %w", err)
+	}
+	nodes := nodeList.Items
+	if nodes == nil {
+		nodes = []corev1.Node{}
+	}
+	for i := range nodes {
+		if nodes[i].APIVersion == "" {
+			nodes[i].APIVersion = corev1.SchemeGroupVersion.String()
 		}
-		workloads, err = c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/workloads", opts)
-		if err != nil {
-			if !IsStatusNotFound(err) {
-				return nil, fmt.Errorf("list v1beta2 workloads for saturation snapshot: %w", err)
-			}
-			workloads, err = c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta1/workloads", opts)
-			if err != nil {
-				return nil, fmt.Errorf("list v1beta1 workloads for saturation snapshot: %w", err)
-			}
+		if nodes[i].Kind == "" {
+			nodes[i].Kind = "Node"
 		}
-		pods, err = c.ListItems(reqCtx, "/api/v1/pods", opts)
-		if err != nil {
-			return nil, fmt.Errorf("list pods for saturation snapshot: %w", err)
+	}
+
+	var workloads []kueuev1beta2.Workload
+	var legacyPriorityClassNames map[[2]string]string
+	wlList, err := c.kueue.KueueV1beta2().Workloads(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("list v1beta2 workloads for saturation snapshot: %w", err)
 		}
-		if wpcItems, wpcErr := c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses", opts); wpcErr == nil {
-			for _, wpc := range wpcItems {
-				if name := schema.MetaName(wpc); name != "" {
-					if val, ok := schema.AsInt64(wpc["value"]); ok {
-						priorityClasses[name] = int32(val)
+		uList, fbErr := c.dynamic.Resource(WorkloadV1Beta1GVR).List(reqCtx, metav1.ListOptions{})
+		if fbErr != nil {
+			return nil, fmt.Errorf("list v1beta1 workloads for saturation snapshot: %w", fbErr)
+		}
+		if uList == nil || len(uList.Items) == 0 {
+			workloads = []kueuev1beta2.Workload{}
+		} else {
+			workloads = make([]kueuev1beta2.Workload, 0, len(uList.Items))
+			for i := range uList.Items {
+				item := &uList.Items[i]
+				decoded, decErr := schema.FromUnstructured[kueuev1beta2.Workload](item)
+				if decErr != nil {
+					return nil, fmt.Errorf("decode v1beta1 workload %q for saturation snapshot: %w", item.GetName(), decErr)
+				}
+				if decoded == nil {
+					continue
+				}
+				if pcName, found, _ := unstructured.NestedString(item.Object, "spec", "priorityClassName"); found {
+					if trimmed := strings.TrimSpace(pcName); trimmed != "" {
+						if legacyPriorityClassNames == nil {
+							legacyPriorityClassNames = make(map[[2]string]string)
+						}
+						legacyPriorityClassNames[workloadObjectKey(*decoded)] = trimmed
 					}
 				}
+				workloads = append(workloads, *decoded)
 			}
 		}
 	} else {
-		nodeList, err := c.clientset.CoreV1().Nodes().List(reqCtx, metav1.ListOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("list nodes for saturation snapshot: %w", err)
+		workloads = wlList.Items
+		if workloads == nil {
+			workloads = []kueuev1beta2.Workload{}
 		}
-		nodes = make([]map[string]any, 0, len(nodeList.Items))
-		for i := range nodeList.Items {
-			n := nodeList.Items[i]
-			if n.APIVersion == "" {
-				n.APIVersion = "v1"
-			}
-			if n.Kind == "" {
-				n.Kind = "Node"
-			}
-			if m := typedToUnstructuredMap(&n); m != nil {
-				nodes = append(nodes, m)
-			}
+	}
+	for i := range workloads {
+		if workloads[i].APIVersion == "" {
+			workloads[i].APIVersion = kueuev1beta2.SchemeGroupVersion.String()
 		}
+		if workloads[i].Kind == "" {
+			workloads[i].Kind = "Workload"
+		}
+	}
 
-		wlList, err := c.dynamic.Resource(WorkloadV1Beta2GVR).List(reqCtx, metav1.ListOptions{})
-		if err != nil {
-			if !apierrors.IsNotFound(err) {
-				return nil, fmt.Errorf("list v1beta2 workloads for saturation snapshot: %w", err)
-			}
-			wlList, err = c.dynamic.Resource(WorkloadV1Beta1GVR).List(reqCtx, metav1.ListOptions{})
-			if err != nil {
-				return nil, fmt.Errorf("list v1beta1 workloads for saturation snapshot: %w", err)
-			}
+	podList, err := c.clientset.CoreV1().Pods(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list pods for saturation snapshot: %w", err)
+	}
+	pods := podList.Items
+	if pods == nil {
+		pods = []corev1.Pod{}
+	}
+	for i := range pods {
+		if pods[i].APIVersion == "" {
+			pods[i].APIVersion = corev1.SchemeGroupVersion.String()
 		}
-		workloads = unstructuredListToMaps(wlList)
+		if pods[i].Kind == "" {
+			pods[i].Kind = "Pod"
+		}
+	}
 
-		podList, err := c.clientset.CoreV1().Pods(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
-		if err != nil {
-			return nil, fmt.Errorf("list pods for saturation snapshot: %w", err)
-		}
-		pods = make([]map[string]any, 0, len(podList.Items))
-		for i := range podList.Items {
-			p := podList.Items[i]
-			if p.APIVersion == "" {
-				p.APIVersion = "v1"
-			}
-			if p.Kind == "" {
-				p.Kind = "Pod"
-			}
-			if m := typedToUnstructuredMap(&p); m != nil {
-				pods = append(pods, m)
-			}
-		}
-
-		if wpcList, wpcErr := c.dynamic.Resource(WorkloadPriorityClassV1Beta2GVR).List(reqCtx, metav1.ListOptions{}); wpcErr == nil && wpcList != nil {
-			for i := range wpcList.Items {
-				name := wpcList.Items[i].GetName()
-				if name == "" {
-					continue
-				}
-				if val, ok := schema.AsInt64(wpcList.Items[i].Object["value"]); ok {
-					priorityClasses[name] = int32(val)
-				}
+	priorityClasses := make(map[string]int32)
+	if wpcList, wpcErr := c.kueue.KueueV1beta2().WorkloadPriorityClasses().List(reqCtx, metav1.ListOptions{}); wpcErr == nil && wpcList != nil {
+		for i := range wpcList.Items {
+			if name := wpcList.Items[i].Name; name != "" {
+				priorityClasses[name] = wpcList.Items[i].Value
 			}
 		}
 	}
@@ -268,70 +397,46 @@ func (c *ChamberClient) CaptureClusterSaturationSnapshotWithError(
 		workloads = mergeRetiredServingWorkloads(workloads, retiredServing)
 	}
 
-	snapshot := map[string]any{
-		"capturedAtEpoch": evalEpoch,
-		"nodes":           nodes,
-		"workloads":       workloads,
-		"pods":            pods,
-	}
-	if len(priorityClasses) > 0 {
-		pcMap := make(map[string]any, len(priorityClasses))
-		for k, v := range priorityClasses {
-			pcMap[k] = int64(v)
-		}
-		snapshot["priorityClasses"] = pcMap
-	}
+	var timelineCopy []NodeCapacityPoint
 	if len(nodeTimeline) > 1 {
-		timelineCopy := make([]map[string]any, len(nodeTimeline))
+		timelineCopy = make([]NodeCapacityPoint, len(nodeTimeline))
 		for i, entry := range nodeTimeline {
-			timelineCopy[i] = maps.Clone(entry)
+			timelineCopy[i] = entry.Clone()
 		}
-		snapshot["nodeCapacityTimeline"] = timelineCopy
 	}
-	return snapshot, nil
+
+	return &ClusterSnapshot{
+		CapturedAtEpoch:          evalEpoch,
+		Nodes:                    nodes,
+		Pods:                     pods,
+		Workloads:                workloads,
+		PriorityClasses:          priorityClasses,
+		NodeCapacityTimeline:     timelineCopy,
+		LegacyPriorityClassNames: legacyPriorityClassNames,
+	}, nil
 }
 
-func unstructuredListToMaps(list *unstructured.UnstructuredList) []map[string]any {
-	if list == nil || len(list.Items) == 0 {
-		return []map[string]any{}
-	}
-	out := make([]map[string]any, 0, len(list.Items))
-	for i := range list.Items {
-		if list.Items[i].Object != nil {
-			out = append(out, list.Items[i].Object)
-		}
-	}
-	return out
-}
-
-func mergeRetiredServingWorkloads(live, retired []map[string]any) []map[string]any {
-	retiredByKey := make(map[[2]string]map[string]any, len(retired))
-	for _, rw := range retired {
-		if rw == nil {
-			continue
-		}
-		retiredByKey[workloadObjectKey(rw)] = rw
+func mergeRetiredServingWorkloads(live, retired []kueuev1beta2.Workload) []kueuev1beta2.Workload {
+	retiredByKey := make(map[[2]string]kueuev1beta2.Workload, len(retired))
+	for i := range retired {
+		retiredByKey[workloadObjectKey(retired[i])] = retired[i]
 	}
 	if len(retiredByKey) == 0 {
 		return live
 	}
 
-	merged := make([]map[string]any, 0, len(live)+len(retiredByKey))
+	merged := make([]kueuev1beta2.Workload, 0, len(live)+len(retiredByKey))
 	replaced := make(map[[2]string]struct{}, len(retiredByKey))
-	for _, w := range live {
-		if w == nil {
-			continue
-		}
-		wk := workloadObjectKey(w)
+	for i := range live {
+		wk := workloadObjectKey(live[i])
 		if rw, ok := retiredByKey[wk]; ok {
-			if isPreGCOwnerNotFound(w) {
+			replaced[wk] = struct{}{}
+			if isPreGCOwnerNotFound(live[i]) {
 				merged = append(merged, rw)
-				replaced[wk] = struct{}{}
 				continue
 			}
-			replaced[wk] = struct{}{}
 		}
-		merged = append(merged, w)
+		merged = append(merged, live[i])
 	}
 	for _, key := range sortedPairKeysMap(retiredByKey) {
 		if _, done := replaced[key]; !done {
@@ -341,15 +446,23 @@ func mergeRetiredServingWorkloads(live, retired []map[string]any) []map[string]a
 	return merged
 }
 
-func workloadObjectKey(w map[string]any) [2]string {
-	ns := schema.MetaNamespace(w)
+func workloadObjectKey(w kueuev1beta2.Workload) [2]string {
+	ns := w.Namespace
 	if ns == "" {
-		ns = "default"
+		ns = schema.DefaultNamespace
 	}
-	return [2]string{ns, schema.MetaName(w)}
+	return [2]string{ns, w.Name}
 }
 
-func isPreGCOwnerNotFound(w map[string]any) bool {
-	cm := schema.GetCondition(w, "Finished")
-	return cm != nil && schema.AsString(cm["status"]) == "True" && schema.AsString(cm["reason"]) == "OwnerNotFound"
+func isPreGCOwnerNotFound(w kueuev1beta2.Workload) bool {
+	if !schema.HasMetaConditionStatus(w.Status.Conditions, "Finished", metav1.ConditionTrue) {
+		return false
+	}
+	for i := len(w.Status.Conditions) - 1; i >= 0; i-- {
+		cond := w.Status.Conditions[i]
+		if cond.Type == "Finished" {
+			return cond.Status == metav1.ConditionTrue && cond.Reason == "OwnerNotFound"
+		}
+	}
+	return false
 }

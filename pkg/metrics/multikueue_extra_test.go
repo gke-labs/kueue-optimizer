@@ -23,6 +23,11 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -30,33 +35,29 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 	// 1. reconcileWorkerWorkloadWithManager:
 	// (a) Manager terminal (Finished/Evicted/Preempted) overrides worker copy.
 	wAdm := makeWorkload("wl-1", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		nil, nil,
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
 	)
 	mFin := makeWorkload("wl-1", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(180)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 180, "Succeeded", ""),
 		},
-		nil, map[string]any{"clusterName": "worker-01"},
+		func(w *kueuev1beta2.Workload) { w.Status.ClusterName = strPtr("worker-01") },
 	)
-	wAdmTyped := decodeTypedWorkload(wAdm)
-	mFinTyped := decodeTypedWorkload(mFin)
-	if got := reconcileTypedWorkerWorkloadWithManager(wAdmTyped, mFinTyped, false); !hasTypedConditionTrue(got.Status.Conditions, "Finished") {
+	if got := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mFin, false); !hasTypedConditionTrue(got.Status.Conditions, "Finished") {
 		t.Errorf("manager terminal Finished must override worker copy")
 	}
 
 	// (b) Test #21: Stale worker with Admitted=True on worker ONLY (manager lacks Admitted=True)
 	// must still be marked stale-interrupted (Admitted=False, Evicted=True, WorkerOfflineStaleSnapshot).
 	mNoAdm := makeWorkload("wl-2", "ai-lab",
-		[]any{makePodSet("main", 1, "4", nil, nil)},
-		[]any{map[string]any{"type": "QuotaReserved", "status": "True"}},
-		nil, map[string]any{"clusterName": "worker-01"},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", nil, nil)},
+		[]metav1.Condition{makeCond("QuotaReserved", metav1.ConditionTrue, 0, "", "")},
+		func(w *kueuev1beta2.Workload) { w.Status.ClusterName = strPtr("worker-01") },
 	)
-	mNoAdmTyped := decodeTypedWorkload(mNoAdm)
-	staleRec := reconcileTypedWorkerWorkloadWithManager(wAdmTyped, mNoAdmTyped, true)
+	staleRec := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mNoAdm, true)
 	if hasTypedConditionTrue(staleRec.Status.Conditions, "Admitted") || !hasTypedConditionTrue(staleRec.Status.Conditions, "Evicted") {
 		t.Fatalf("stale worker with Admitted=True on worker only must be marked Admitted=False, Evicted=True: %+v", staleRec.Status)
 	}
@@ -64,18 +65,18 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 		t.Errorf("expected reason WorkerOfflineStaleSnapshot, got %+v", cEv)
 	}
 	// Original manager workload must not be mutated in place.
-	if hasTypedConditionTrue(mNoAdmTyped.Status.Conditions, "Evicted") {
+	if hasTypedConditionTrue(mNoAdm.Status.Conditions, "Evicted") {
 		t.Errorf("markTypedWorkloadStaleInterrupted mutated input workload in place")
 	}
 
 	// (c) Stale worker with neither admitted returns manager copy unchanged.
-	wPend := makeWorkload("wl-3", "ai-lab", []any{makePodSet("main", 1, "2", nil, nil)}, nil, nil, nil)
-	if got := reconcileTypedWorkerWorkloadWithManager(decodeTypedWorkload(wPend), mNoAdmTyped, true); hasTypedConditionTrue(got.Status.Conditions, "Evicted") {
+	wPend := makeWorkload("wl-3", "ai-lab", []kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)}, nil)
+	if got := reconcileTypedWorkerWorkloadWithManager(&wPend, &mNoAdm, true); hasTypedConditionTrue(got.Status.Conditions, "Evicted") {
 		t.Errorf("stale worker with unadmitted workload must not be marked Evicted")
 	}
 
 	// (d) Healthy (non-stale) worker with non-terminal manager prefers live worker copy.
-	if got := reconcileTypedWorkerWorkloadWithManager(wAdmTyped, mNoAdmTyped, false); !hasTypedConditionTrue(got.Status.Conditions, "Admitted") {
+	if got := reconcileTypedWorkerWorkloadWithManager(&wAdm, &mNoAdm, false); !hasTypedConditionTrue(got.Status.Conditions, "Admitted") {
 		t.Errorf("non-stale worker should prefer live worker copy")
 	}
 
@@ -88,17 +89,22 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 		Manager: &ChamberMetricsPayload{
 			Name:      "manager",
 			Namespace: "mk-mgr",
-			Snapshot:  map[string]any{"workloads": []any{mNoAdm}},
+			Snapshot:  &k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{mNoAdm}},
 		},
 		Workers: map[string]*ChamberMetricsPayload{
 			"worker-01": {
 				Name:      "worker-01",
 				Namespace: "mk-w1",
-				Snapshot: map[string]any{
-					"capturedAtEpoch": 150.0,
-					"nodes":           []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-					"workloads":       []any{makeWorkload("wl-2", "ai-lab", []any{makePodSet("main", 1, "4", nil, nil)}, []any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}}, nil, nil)},
-					"pods":            []any{},
+				Snapshot: &k8sclient.ClusterSnapshot{
+					CapturedAtEpoch: 150.0,
+					Nodes:           []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+					Workloads: []kueuev1beta2.Workload{
+						makeWorkload("wl-2", "ai-lab",
+							[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", nil, nil)},
+							[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
+						),
+					},
+					Pods: []corev1.Pod{},
 				},
 			},
 		},
@@ -126,12 +132,14 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 	if isStale, capAt := workerSnapshotStaleness(nilPayloadBundle, "worker-01", nil); isStale || capAt != nil {
 		t.Errorf("workerSnapshotStaleness(nil payload) = (%v, %v), want (false, nil)", isStale, capAt)
 	}
-	// Stale flag in snapshot & capturedAt inside closed outage window.
+	// Stale flag on payload & capturedAt inside closed outage window.
 	upAt := 180.0
 	staleBundle := &MultiKueueMetricsBundle{
 		EndEpoch: 200,
 		Workers: map[string]*ChamberMetricsPayload{
-			"worker-01": {Snapshot: map[string]any{"capturedAtEpoch": 150.0, "snapshotIsStale": true}},
+			"worker-01": {Snapshot: &k8sclient.ClusterSnapshot{CapturedAtEpoch: 150.0}},
+			"worker-02": {Snapshot: &k8sclient.ClusterSnapshot{CapturedAtEpoch: 200.0}, SnapshotIsStale: true},
+			"worker-03": {Snapshot: &k8sclient.ClusterSnapshot{}},
 		},
 	}
 	isStale, capAt := workerSnapshotStaleness(staleBundle, "worker-01", map[string][]OutageInterval{
@@ -139,6 +147,12 @@ func TestMultiKueueStaleWorkerReconciliationAndNilSafety(t *testing.T) {
 	})
 	if !isStale || capAt == nil || *capAt != 150.0 {
 		t.Errorf("expected stale snapshot with capturedAt=150, got (%v, %v)", isStale, capAt)
+	}
+	if isStale2, capAt2 := workerSnapshotStaleness(staleBundle, "worker-02", nil); !isStale2 || capAt2 == nil || *capAt2 != 200.0 {
+		t.Errorf("expected payload.SnapshotIsStale to mark snapshot stale with capturedAt=200, got (%v, %v)", isStale2, capAt2)
+	}
+	if isStale3, capAt3 := workerSnapshotStaleness(staleBundle, "worker-03", nil); isStale3 || capAt3 != nil {
+		t.Errorf("expected zero CapturedAtEpoch treated as unset (false, nil), got (%v, %v)", isStale3, capAt3)
 	}
 
 	nilFleet := AggregateFleetSaturation(nil)
@@ -214,19 +228,19 @@ func TestMultiKueueHelpersManagerMetricsAndRunReportEndToEnd(t *testing.T) {
 	// 5. RunMultiKueueReport end-to-end: manager quota (2b), manager evictions (4b),
 	// PreCollectedSnapshots[schema.ManagerSnapshotKey] fallback, auto-scaled step note, and JSON write.
 	mgrWL := makeWorkload("wl-mk", "ai-lab",
-		[]any{makePodSet("main", 1, "4", map[string]any{AnnPodExecTime: "100"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(200)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "4", map[string]string{AnnPodExecTime: "100"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 200, "Succeeded", ""),
 		},
-		nil, map[string]any{"clusterName": "worker-01"},
+		func(w *kueuev1beta2.Workload) { w.Status.ClusterName = strPtr("worker-01") },
 	)
-	mgrPreSnap := map[string]any{"workloads": []any{mgrWL}}
-	w1Snap := map[string]any{
-		"capturedAtEpoch": 200.0,
-		"nodes":           []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-		"workloads":       []any{},
-		"pods":            []any{},
+	mgrPreSnap := &k8sclient.ClusterSnapshot{Workloads: []kueuev1beta2.Workload{mgrWL}}
+	w1Snap := &k8sclient.ClusterSnapshot{
+		CapturedAtEpoch: 200.0,
+		Nodes:           []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+		Workloads:       []kueuev1beta2.Workload{},
+		Pods:            []corev1.Pod{},
 	}
 
 	mgrHistEnd := []Series{
@@ -276,7 +290,7 @@ func TestMultiKueueHelpersManagerMetricsAndRunReportEndToEnd(t *testing.T) {
 		EndEpoch:      200,
 		QueryEndEpoch: &qEnd,
 		Step:          1.0,
-		PreCollectedSnapshots: map[string]map[string]any{
+		PreCollectedSnapshots: map[string]*k8sclient.ClusterSnapshot{
 			schema.ManagerSnapshotKey: mgrPreSnap,
 		},
 		PromClientFactory: promFactory,

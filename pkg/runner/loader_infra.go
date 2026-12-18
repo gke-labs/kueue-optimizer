@@ -20,6 +20,15 @@ import (
 	"sort"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -32,37 +41,37 @@ type podUpdateKey struct {
 
 type podUpdateSample struct {
 	Epoch   float64
-	Payload map[string]any
+	Payload *schema.ScrapedPodPayload
 }
 
 type podIncarnationMut struct {
 	Namespace   string
 	PodName     string
 	StartEpoch  float64
-	Payload     map[string]any
+	Payload     *schema.ScrapedPodPayload
 	DeleteEpoch *float64
 	SchedEpoch  *float64
 }
 
 type parsedInfra struct {
-	Nodes                    map[string]map[string]any
-	Namespaces               map[string]map[string]any
-	RuntimeClassesByName     map[string]map[string]any
-	Topologies               map[string]map[string]any
-	FlavorsByName            map[string]map[string]any
-	CohortsByName            map[string]map[string]any
-	PriorityClassesByName    map[string]map[string]any // WorkloadPriorityClass
-	K8sPriorityClasses       map[string]map[string]any // scheduling.k8s.io/v1 PriorityClass
-	CQs                      map[string]map[string]any
-	LQsByKey                 map[schema.NamespaceNameKey]map[string]any
-	AdmissionChecksByName    map[string]map[string]any
-	MultiKueueConfigsByName  map[string]map[string]any
-	MultiKueueClustersByName map[string]map[string]any
+	Nodes                    map[string]*corev1.Node
+	Namespaces               map[string]*corev1.Namespace
+	RuntimeClassesByName     map[string]*nodev1.RuntimeClass
+	Topologies               map[string]*kueuev1beta2.Topology
+	FlavorsByName            map[string]*kueuev1beta2.ResourceFlavor
+	CohortsByName            map[string]*kueuev1beta2.Cohort
+	PriorityClassesByName    map[string]*kueuev1beta2.WorkloadPriorityClass // WorkloadPriorityClass
+	K8sPriorityClasses       map[string]*schedulingv1.PriorityClass         // scheduling.k8s.io/v1 PriorityClass
+	CQs                      map[string]*kueuev1beta2.ClusterQueue
+	LQsByKey                 map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue
+	AdmissionChecksByName    map[string]*kueuev1beta2.AdmissionCheck
+	MultiKueueConfigsByName  map[string]*kueuev1beta2.MultiKueueConfig
+	MultiKueueClustersByName map[string]*kueuev1beta2.MultiKueueCluster
 	PostT0CQNames            map[string]bool
 	PostT0LQKeys             map[schema.NamespaceNameKey]bool
-	PodNewEvents             map[schema.NamespaceNameKey]schema.InitialPodEvent
+	PodNewEvents             map[schema.NamespaceNameKey]schema.ScrapedPodEvent
 	PodDeleteEpochs          map[schema.NamespaceNameKey]float64
-	PodIncarnations          []schema.InitialPodEntry
+	PodIncarnations          []schema.ScrapedPodEntry
 	PodUpdateHistory         map[podUpdateKey][]podUpdateSample
 	ScheduledInfraEvents     []ScheduledInfraEvent
 	KueueConfiguration       *chamber.ParsedKueueConfiguration
@@ -82,45 +91,41 @@ type parseInfraOptions struct {
 	AdmissionCheckPolicy            *chamber.ExtensionAdmissionCheckPolicy
 }
 
-func aggregatedPodCount(pl map[string]any) (int, bool) {
-	if pl == nil {
+func aggregatedPodCount(pl *schema.ScrapedPodPayload) (int, bool) {
+	if pl == nil || pl.AggregatedPodCount <= 0 {
 		return 0, false
 	}
-	iv, ok := schema.AsInt(pl["aggregatedPodCount"])
-	if !ok || iv <= 0 {
-		return 0, false
-	}
-	return iv, true
+	return int(pl.AggregatedPodCount), true
 }
 
-func isAggregatedUnmanagedPodPayload(pl map[string]any) bool {
+func isAggregatedUnmanagedPodPayload(pl *schema.ScrapedPodPayload) bool {
 	_, ok := aggregatedPodCount(pl)
 	return ok
 }
 
 func parseInfraResources(
-	infraEvents []map[string]any,
+	infraEvents []schema.InfraEvent,
 	infraEventEpochs []float64,
 	infFile string,
 	opts parseInfraOptions,
 ) (*parsedInfra, error) {
-	nodes := map[string]map[string]any{}
+	nodes := map[string]*corev1.Node{}
 	nodeIdxByName := map[string]int{}
 	var scheduledInfraEvents []ScheduledInfraEvent
 	infraSeq := 0
 
-	namespaces := map[string]map[string]any{}
-	runtimeClassesByName := map[string]map[string]any{}
-	k8sPriorityClasses := map[string]map[string]any{}
-	topologies := map[string]map[string]any{}
-	flavorsByName := map[string]map[string]any{}
-	cohortsByName := map[string]map[string]any{}
-	priorityClassesByName := map[string]map[string]any{}
-	cqs := map[string]map[string]any{}
-	lqsByKey := map[schema.NamespaceNameKey]map[string]any{}
-	admissionChecksByName := map[string]map[string]any{}
-	multiKueueConfigsByName := map[string]map[string]any{}
-	multiKueueClustersByName := map[string]map[string]any{}
+	namespaces := map[string]*corev1.Namespace{}
+	runtimeClassesByName := map[string]*nodev1.RuntimeClass{}
+	k8sPriorityClasses := map[string]*schedulingv1.PriorityClass{}
+	topologies := map[string]*kueuev1beta2.Topology{}
+	flavorsByName := map[string]*kueuev1beta2.ResourceFlavor{}
+	cohortsByName := map[string]*kueuev1beta2.Cohort{}
+	priorityClassesByName := map[string]*kueuev1beta2.WorkloadPriorityClass{}
+	cqs := map[string]*kueuev1beta2.ClusterQueue{}
+	lqsByKey := map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue{}
+	admissionChecksByName := map[string]*kueuev1beta2.AdmissionCheck{}
+	multiKueueConfigsByName := map[string]*kueuev1beta2.MultiKueueConfig{}
+	multiKueueClustersByName := map[string]*kueuev1beta2.MultiKueueCluster{}
 
 	multikueueACNames := map[string]bool{}
 	preservedExtACNames := map[string]bool{}
@@ -131,7 +136,7 @@ func parseInfraResources(
 
 	postT0CQNames := map[string]bool{}
 	postT0LQKeys := map[schema.NamespaceNameKey]bool{}
-	podNewEvents := map[schema.NamespaceNameKey]schema.InitialPodEvent{}
+	podNewEvents := map[schema.NamespaceNameKey]schema.ScrapedPodEvent{}
 	podDeleteEpochs := map[schema.NamespaceNameKey]float64{}
 	var podIncarnationsMut []*podIncarnationMut
 	activePodIncByKey := map[schema.NamespaceNameKey]*podIncarnationMut{}
@@ -150,18 +155,11 @@ func parseInfraResources(
 		infraPodsNS = schema.DefaultInfraPodsNamespace
 	}
 
-	simpleClusterScopedMaps := map[string]map[string]map[string]any{
-		"RuntimeClass":          runtimeClassesByName,
-		"ResourceFlavor":        flavorsByName,
-		"Cohort":                cohortsByName,
-		"WorkloadPriorityClass": priorityClassesByName,
-	}
-
 	effSpeedup := max(1e-6, opts.Speedup)
 	enqueuePostT0Infra := func(
 		evEpoch float64,
 		evTS, evType, objKind, objName, objNS string,
-		doc map[string]any,
+		doc *unstructured.Unstructured,
 		readySt string,
 		notReady, noExec, explicitCap, explicitLabels bool,
 	) {
@@ -188,7 +186,7 @@ func parseInfraResources(
 	}
 
 	for idx, ev := range infraEvents {
-		evType := asString(ev["eventType"])
+		evType := ev.EventType
 		if !schema.ContractEventTypes[evType] {
 			return nil, fmt.Errorf(
 				"%s event #%d: disallowed infra eventType %q; allowed: %v.",
@@ -196,14 +194,14 @@ func parseInfraResources(
 			)
 		}
 		evEpoch := infraEventEpochs[idx]
-		evTSStr := asString(ev["timestamp"])
+		evTSStr := ev.Timestamp
 		inInitialWindow := evEpoch <= (windowAnchor + opts.InitialWindowSec + 1e-6)
-		pl := asMap(ev["payload"])
-		if pl == nil {
+		pl := ev.Payload
+		if pl == nil || pl.Object == nil {
 			return nil, fmt.Errorf("%s event #%d: missing or non-object 'payload'.", infFile, idx)
 		}
-		apiVer := asString(pl["apiVersion"])
-		kind := asString(pl["kind"])
+		apiVer := pl.GetAPIVersion()
+		kind := pl.GetKind()
 		if !AllowedInfraGVKs[GVK{APIVersion: apiVer, Kind: kind}] {
 			return nil, fmt.Errorf(
 				"%s event #%d: disallowed infra (apiVersion, kind)=(%q, %q).",
@@ -211,9 +209,15 @@ func parseInfraResources(
 			)
 		}
 
+		enqueueClusterScoped := func(objKind string) func(string, *unstructured.Unstructured) {
+			return func(name string, doc *unstructured.Unstructured) {
+				enqueuePostT0Infra(evEpoch, evTSStr, evType, objKind, name, "", doc, "", false, false, false, true)
+			}
+		}
+
 		switch kind {
 		case "Node":
-			nName, err := schema.ValidateDNSSubdomain(asString(asMap(pl["metadata"])["name"]), fmt.Sprintf("%s event #%d Node metadata.name", infFile, idx))
+			nName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d Node metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
@@ -222,52 +226,87 @@ func parseInfraResources(
 				nIdx = len(nodeIdxByName)
 				nodeIdxByName[nName] = nIdx
 			}
+			var rawNode *corev1.Node
+			if evType != "Deleted" || !inInitialWindow {
+				rawNode, err = decodeInfraObject[corev1.Node](pl, apiVer, "Node")
+				if err != nil {
+					return nil, fmt.Errorf("%s event #%d: decode Node: %w", infFile, idx, err)
+				}
+			}
 			if inInitialWindow {
 				if evType == "Deleted" {
 					delete(nodes, nName)
 				} else {
-					nodes[nName] = PrepareNodeManifest(pl, nIdx)
+					prepNode := PrepareNodeManifest(rawNode, nIdx)
+					if prepNode != nil {
+						ensureTypeMeta(prepNode, apiVer, "Node")
+					}
+					nodes[nName] = prepNode
 				}
 			} else {
-				readySt := ExtractNodeReadyStatus(pl)
-				notReady, noExec := IsNodePayloadUnhealthy(pl)
-				var prepNode map[string]any
+				readySt := ExtractNodeReadyStatus(rawNode)
+				notReady, noExec := IsNodePayloadUnhealthy(rawNode)
+				var prepNodeDoc *unstructured.Unstructured
 				if evType != "Deleted" {
-					prepNode = PrepareNodeManifest(pl, nIdx)
+					prepNode := PrepareNodeManifest(rawNode, nIdx)
+					if prepNode != nil {
+						ensureTypeMeta(prepNode, apiVer, "Node")
+						prepNodeDoc, err = schema.ObjectToUnstructuredForSSA(prepNode, true)
+						if err != nil {
+							return nil, fmt.Errorf("%s event #%d: encode Node: %w", infFile, idx, err)
+						}
+					}
 				}
-				rawSt := asMap(pl["status"])
-				explicitCap := evType != "Deleted" && rawSt != nil && (len(asMap(rawSt["allocatable"])) > 0 || len(asMap(rawSt["capacity"])) > 0)
-				rawNMeta := asMap(pl["metadata"])
-				explicitLabels := evType != "Deleted" && rawNMeta != nil && asMap(rawNMeta["labels"]) != nil
-				enqueuePostT0Infra(evEpoch, evTSStr, evType, "Node", nName, "", prepNode, readySt, notReady, noExec, explicitCap, explicitLabels)
+				explicitCap := evType != "Deleted" && (len(rawNode.Status.Allocatable) > 0 || len(rawNode.Status.Capacity) > 0)
+				rawLabels, hasLabels, _ := unstructured.NestedMap(pl.Object, "metadata", "labels")
+				explicitLabels := evType != "Deleted" && hasLabels && rawLabels != nil
+				enqueuePostT0Infra(evEpoch, evTSStr, evType, "Node", nName, "", prepNodeDoc, readySt, notReady, noExec, explicitCap, explicitLabels)
 			}
 
 		case "Namespace":
-			nsName, err := schema.ValidateDNSLabel(schema.MetaName(pl), fmt.Sprintf("%s event #%d Namespace metadata.name", infFile, idx))
+			nsName, err := schema.ValidateDNSLabel(pl.GetName(), fmt.Sprintf("%s event #%d Namespace metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
 			if !schema.SystemNamespaces[nsName] {
-				upsertOrEnqueueInfraDoc(inInitialWindow, evType, namespaces, nsName,
-					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
-					func(doc map[string]any) {
+				if err := upsertOrEnqueueInfraDoc(inInitialWindow, evType, namespaces, nsName,
+					func() *unstructured.Unstructured { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+					func(doc *unstructured.Unstructured) (*corev1.Namespace, error) {
+						decoded, err := decodeInfraObject[corev1.Namespace](doc, apiVer, "Namespace")
+						if err != nil {
+							return nil, fmt.Errorf("%s event #%d: decode Namespace: %w", infFile, idx, err)
+						}
+						return decoded, nil
+					},
+					func(doc *unstructured.Unstructured) {
 						enqueuePostT0Infra(evEpoch, evTSStr, evType, "Namespace", nsName, "", doc, "", false, false, false, true)
 					},
-				)
+				); err != nil {
+					return nil, err
+				}
 			}
 
 		case "PriorityClass":
-			pcName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d PriorityClass metadata.name", infFile, idx))
+			pcName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d PriorityClass metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
 			if pcName != "system-cluster-critical" && pcName != "system-node-critical" {
-				upsertOrEnqueueInfraDoc(inInitialWindow, evType, k8sPriorityClasses, pcName,
-					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
-					func(doc map[string]any) {
+				if err := upsertOrEnqueueInfraDoc(inInitialWindow, evType, k8sPriorityClasses, pcName,
+					func() *unstructured.Unstructured { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+					func(doc *unstructured.Unstructured) (*schedulingv1.PriorityClass, error) {
+						decoded, err := decodeInfraObject[schedulingv1.PriorityClass](doc, apiVer, "PriorityClass")
+						if err != nil {
+							return nil, fmt.Errorf("%s event #%d: decode PriorityClass: %w", infFile, idx, err)
+						}
+						return decoded, nil
+					},
+					func(doc *unstructured.Unstructured) {
 						enqueuePostT0Infra(evEpoch, evTSStr, evType, "PriorityClass", pcName, "", doc, "", false, false, false, true)
 					},
-				)
+				); err != nil {
+					return nil, err
+				}
 			}
 
 		case "Configuration":
@@ -275,14 +314,14 @@ func parseInfraResources(
 				if evType == "Deleted" {
 					kueueCfg = nil
 				} else {
-					parsed, err := chamber.ParseKueueConfigurationPayload(pl, fmt.Sprintf("%s event #%d Configuration", infFile, idx))
+					parsed, err := chamber.ParseKueueConfigurationPayload(pl.Object, fmt.Sprintf("%s event #%d Configuration", infFile, idx))
 					if err != nil {
 						return nil, err
 					}
 					kueueCfg = parsed
 				}
 			} else if evType != "Deleted" {
-				parsedLate, err := chamber.ParseKueueConfigurationPayload(pl, fmt.Sprintf("%s event #%d Configuration", infFile, idx))
+				parsedLate, err := chamber.ParseKueueConfigurationPayload(pl.Object, fmt.Sprintf("%s event #%d Configuration", infFile, idx))
 				if err != nil {
 					return nil, err
 				}
@@ -292,51 +331,76 @@ func parseInfraResources(
 			}
 
 		case "Topology":
-			objName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d Topology metadata.name", infFile, idx))
-			if err != nil {
+			if err := handleClusterScopedInfra(inInitialWindow, evType, infFile, idx, apiVer, "Topology", pl, topologies, false, enqueueClusterScoped("Topology")); err != nil {
 				return nil, err
 			}
-			upsertOrEnqueueInfraDoc(inInitialWindow, evType, topologies, objName,
-				func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
-				func(doc map[string]any) {
-					enqueuePostT0Infra(evEpoch, evTSStr, evType, "Topology", objName, "", doc, "", false, false, false, true)
-				},
-			)
 
-		case "RuntimeClass", "ResourceFlavor", "Cohort", "WorkloadPriorityClass":
-			objName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
+		case "RuntimeClass":
+			if err := handleClusterScopedInfra(inInitialWindow, evType, infFile, idx, apiVer, "RuntimeClass", pl, runtimeClassesByName, false, enqueueClusterScoped("RuntimeClass")); err != nil {
+				return nil, err
+			}
+
+		case "ResourceFlavor":
+			if err := handleClusterScopedInfra(inInitialWindow, evType, infFile, idx, apiVer, "ResourceFlavor", pl, flavorsByName, false, enqueueClusterScoped("ResourceFlavor")); err != nil {
+				return nil, err
+			}
+
+		case "WorkloadPriorityClass":
+			if err := handleClusterScopedInfra(inInitialWindow, evType, infFile, idx, apiVer, "WorkloadPriorityClass", pl, priorityClassesByName, false, enqueueClusterScoped("WorkloadPriorityClass")); err != nil {
+				return nil, err
+			}
+
+		case "Cohort":
+			objName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d Cohort metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
-			upsertOrEnqueueInfraDoc(inInitialWindow, evType, simpleClusterScopedMaps[kind], objName,
-				func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
-				func(doc map[string]any) {
-					enqueuePostT0Infra(evEpoch, evTSStr, evType, kind, objName, "", doc, "", false, false, false, true)
+			if err := upsertOrEnqueueInfraDoc(inInitialWindow, evType, cohortsByName, objName,
+				func() *unstructured.Unstructured { return prepareKueueOrNSDoc(pl, "", "", false, false, nil) },
+				func(doc *unstructured.Unstructured) (*kueuev1beta2.Cohort, error) {
+					decoded, err := decodeCohortObject(doc, apiVer)
+					if err != nil {
+						return nil, fmt.Errorf("%s event #%d: decode Cohort: %w", infFile, idx, err)
+					}
+					return decoded, nil
 				},
-			)
+				func(doc *unstructured.Unstructured) {
+					enqueuePostT0Infra(evEpoch, evTSStr, evType, "Cohort", objName, "", doc, "", false, false, false, true)
+				},
+			); err != nil {
+				return nil, err
+			}
 
 		case "ClusterQueue":
-			cqName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d ClusterQueue metadata.name", infFile, idx))
+			cqName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d ClusterQueue metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
-			upsertOrEnqueueInfraDoc(inInitialWindow, evType, cqs, cqName,
-				func() map[string]any {
+			if err := upsertOrEnqueueInfraDoc(inInitialWindow, evType, cqs, cqName,
+				func() *unstructured.Unstructured {
 					return prepareKueueOrNSDoc(pl, "", opts.OverrideQueueingStrategy, opts.OverrideCQFairSharingPreemption, preserveCQChecksPass1, nil)
 				},
-				func(doc map[string]any) {
+				func(doc *unstructured.Unstructured) (*kueuev1beta2.ClusterQueue, error) {
+					decoded, err := decodeClusterQueueObject(doc, apiVer)
+					if err != nil {
+						return nil, fmt.Errorf("%s event #%d: decode ClusterQueue: %w", infFile, idx, err)
+					}
+					return decoded, nil
+				},
+				func(doc *unstructured.Unstructured) {
 					postT0CQNames[cqName] = true
 					enqueuePostT0Infra(evEpoch, evTSStr, evType, "ClusterQueue", cqName, "", doc, "", false, false, false, true)
 				},
-			)
+			); err != nil {
+				return nil, err
+			}
 
 		case "LocalQueue":
-			meta := asMap(pl["metadata"])
-			lqName, err := schema.ValidateDNSSubdomain(asString(meta["name"]), fmt.Sprintf("%s event #%d LocalQueue metadata.name", infFile, idx))
+			lqName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d LocalQueue metadata.name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
-			rawLQNS := asString(meta["namespace"])
+			rawLQNS := pl.GetNamespace()
 			if rawLQNS == "" {
 				rawLQNS = "default"
 			}
@@ -349,23 +413,33 @@ func parseInfraResources(
 				lqNS = opts.OverrideWorkloadNamespace
 			}
 			key := schema.NamespaceNameKey{Namespace: lqNS, Name: lqName}
-			upsertOrEnqueueInfraDoc(inInitialWindow, evType, lqsByKey, key,
-				func() map[string]any {
+			if err := upsertOrEnqueueInfraDoc(inInitialWindow, evType, lqsByKey, key,
+				func() *unstructured.Unstructured {
 					return prepareKueueOrNSDoc(pl, opts.OverrideWorkloadNamespace, "", false, false, nil)
 				},
-				func(doc map[string]any) {
+				func(doc *unstructured.Unstructured) (*kueuev1beta2.LocalQueue, error) {
+					decoded, err := decodeInfraObject[kueuev1beta2.LocalQueue](doc, apiVer, "LocalQueue")
+					if err != nil {
+						return nil, fmt.Errorf("%s event #%d: decode LocalQueue: %w", infFile, idx, err)
+					}
+					return decoded, nil
+				},
+				func(doc *unstructured.Unstructured) {
 					postT0LQKeys[key] = true
 					enqueuePostT0Infra(evEpoch, evTSStr, evType, "LocalQueue", lqName, lqNS, doc, "", false, false, false, true)
 				},
-			)
+			); err != nil {
+				return nil, err
+			}
 
 		case "AdmissionCheck":
 			if keepMKCRs || extPolicy.IsActive() {
-				acName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d AdmissionCheck metadata.name", infFile, idx))
+				acName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d AdmissionCheck metadata.name", infFile, idx))
 				if err != nil {
 					return nil, err
 				}
-				ctrlName := strings.TrimSpace(asString(asMap(pl["spec"])["controllerName"]))
+				rawCtrl, _, _ := unstructured.NestedString(pl.Object, "spec", "controllerName")
+				ctrlName := strings.TrimSpace(rawCtrl)
 				var isMKAC, isExtAC bool
 				if evType != "Deleted" {
 					isMKAC = keepMKCRs && ctrlName == MultiKueueControllerName
@@ -388,45 +462,59 @@ func parseInfraResources(
 					delete(multikueueACNames, acName)
 					delete(preservedExtACNames, acName)
 				}
-				upsertOrEnqueueInfraDoc(inInitialWindow, evType, admissionChecksByName, acName,
-					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, true, nil) },
-					func(doc map[string]any) {
+				if err := upsertOrEnqueueInfraDoc(inInitialWindow, evType, admissionChecksByName, acName,
+					func() *unstructured.Unstructured { return prepareKueueOrNSDoc(pl, "", "", false, true, nil) },
+					func(doc *unstructured.Unstructured) (*kueuev1beta2.AdmissionCheck, error) {
+						decoded, err := decodeInfraObject[kueuev1beta2.AdmissionCheck](doc, apiVer, "AdmissionCheck")
+						if err != nil {
+							return nil, fmt.Errorf("%s event #%d: decode AdmissionCheck: %w", infFile, idx, err)
+						}
+						return decoded, nil
+					},
+					func(doc *unstructured.Unstructured) {
 						enqueuePostT0Infra(evEpoch, evTSStr, evType, "AdmissionCheck", acName, "", doc, "", false, false, false, true)
 					},
-				)
-			}
-
-		case "MultiKueueConfig", "MultiKueueCluster":
-			if keepMKCRs {
-				mkName, err := schema.ValidateDNSSubdomain(schema.MetaName(pl), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
-				if err != nil {
+				); err != nil {
 					return nil, err
 				}
-				targetMap := multiKueueClustersByName
-				if kind == "MultiKueueConfig" {
-					targetMap = multiKueueConfigsByName
+			}
+
+		case "MultiKueueConfig":
+			if keepMKCRs {
+				if err := handleClusterScopedInfra(inInitialWindow, evType, infFile, idx, apiVer, "MultiKueueConfig", pl, multiKueueConfigsByName, true, enqueueClusterScoped("MultiKueueConfig")); err != nil {
+					return nil, err
 				}
-				upsertOrEnqueueInfraDoc(inInitialWindow, evType, targetMap, mkName,
-					func() map[string]any { return prepareKueueOrNSDoc(pl, "", "", false, true, nil) },
-					func(doc map[string]any) {
-						enqueuePostT0Infra(evEpoch, evTSStr, evType, kind, mkName, "", doc, "", false, false, false, true)
-					},
-				)
+			}
+
+		case "MultiKueueCluster":
+			if keepMKCRs {
+				if err := handleClusterScopedInfra(inInitialWindow, evType, infFile, idx, apiVer, "MultiKueueCluster", pl, multiKueueClustersByName, true, enqueueClusterScoped("MultiKueueCluster")); err != nil {
+					return nil, err
+				}
 			}
 
 		case "Pod":
-			pMeta := asMap(pl["metadata"])
-			rawPName := asString(pl["name"])
+			podPL, ok := ev.ScrapedPod()
+			if !ok || podPL == nil {
+				return nil, fmt.Errorf("%s event #%d: missing or non-object Pod 'payload'.", infFile, idx)
+			}
+			rawPName := podPL.Name
+			if rawPName == "" && podPL.Metadata != nil {
+				rawPName = podPL.Metadata.Name
+			}
 			if rawPName == "" {
-				rawPName = asString(pMeta["name"])
+				rawPName = pl.GetName()
 			}
 			pName, err := schema.ValidateDNSSubdomain(rawPName, fmt.Sprintf("%s event #%d Pod name", infFile, idx))
 			if err != nil {
 				return nil, err
 			}
-			rawPNS := asString(pl["namespace"])
+			rawPNS := podPL.Namespace
+			if rawPNS == "" && podPL.Metadata != nil {
+				rawPNS = podPL.Metadata.Namespace
+			}
 			if rawPNS == "" {
-				rawPNS = asString(pMeta["namespace"])
+				rawPNS = pl.GetNamespace()
 			}
 			if rawPNS == "" {
 				rawPNS = "default"
@@ -435,23 +523,23 @@ func parseInfraResources(
 			if err != nil {
 				return nil, err
 			}
-			if plc := asString(pl["placement"]); plc != "" {
-				if _, err := schema.ValidateDNSSubdomain(plc, fmt.Sprintf("%s event #%d Pod placement", infFile, idx)); err != nil {
+			if podPL.Placement != "" {
+				if _, err := schema.ValidateDNSSubdomain(podPL.Placement, fmt.Sprintf("%s event #%d Pod placement", infFile, idx)); err != nil {
 					return nil, err
 				}
 			}
-			schedTS, err := parseOptionalEventEpoch(pl["schedulingTime"], infFile, idx, "Pod schedulingTime")
+			schedTS, err := parseOptionalEventEpoch(podPL.SchedulingTime, infFile, idx, "Pod schedulingTime")
 			if err != nil {
 				return nil, err
 			}
-			if _, err := parseOptionalEventEpoch(pl["firstNoticeTime"], infFile, idx, "Pod firstNoticeTime"); err != nil {
+			if _, err := parseOptionalEventEpoch(podPL.FirstNoticeTime, infFile, idx, "Pod firstNoticeTime"); err != nil {
 				return nil, err
 			}
-			delTS, err := parseOptionalEventEpoch(pl["deletionTime"], infFile, idx, "Pod deletionTime")
+			delTS, err := parseOptionalEventEpoch(podPL.DeletionTime, infFile, idx, "Pod deletionTime")
 			if err != nil {
 				return nil, err
 			}
-			isAgg := isAggregatedUnmanagedPodPayload(pl)
+			isAgg := isAggregatedUnmanagedPodPayload(podPL)
 			preserveRawPodNS := isAgg ||
 				schema.CoreSystemNamespaces[rawPNS] ||
 				rawPNS == infraPodsNS ||
@@ -464,7 +552,7 @@ func parseInfraResources(
 			switch evType {
 			case "New":
 				if _, exists := podNewEvents[pKey]; !exists {
-					podNewEvents[pKey] = schema.InitialPodEvent{Epoch: evEpoch, Payload: pl}
+					podNewEvents[pKey] = schema.ScrapedPodEvent{Epoch: evEpoch, Payload: podPL}
 				}
 				curInc := activePodIncByKey[pKey]
 				if curInc != nil && curInc.SchedEpoch != nil && schedTS != nil && *schedTS > *curInc.SchedEpoch+0.5 {
@@ -477,7 +565,7 @@ func parseInfraResources(
 						Namespace:  pNS,
 						PodName:    pName,
 						StartEpoch: evEpoch,
-						Payload:    pl,
+						Payload:    podPL,
 						SchedEpoch: schedTS,
 					}
 					podIncarnationsMut = append(podIncarnationsMut, newInc)
@@ -486,16 +574,16 @@ func parseInfraResources(
 			case "Update":
 				if curInc := activePodIncByKey[pKey]; curInc != nil {
 					uk := podUpdateKey{Namespace: pNS, PodName: pName, StartEpoch: curInc.StartEpoch}
-					podUpdateHistory[uk] = append(podUpdateHistory[uk], podUpdateSample{Epoch: evEpoch, Payload: pl})
+					podUpdateHistory[uk] = append(podUpdateHistory[uk], podUpdateSample{Epoch: evEpoch, Payload: podPL})
 				} else {
 					if _, exists := podNewEvents[pKey]; !exists {
-						podNewEvents[pKey] = schema.InitialPodEvent{Epoch: evEpoch, Payload: pl}
+						podNewEvents[pKey] = schema.ScrapedPodEvent{Epoch: evEpoch, Payload: podPL}
 					}
 					newInc := &podIncarnationMut{
 						Namespace:  pNS,
 						PodName:    pName,
 						StartEpoch: evEpoch,
-						Payload:    pl,
+						Payload:    podPL,
 						SchedEpoch: schedTS,
 					}
 					podIncarnationsMut = append(podIncarnationsMut, newInc)
@@ -533,11 +621,21 @@ func parseInfraResources(
 		}
 		for i := range scheduledInfraEvents {
 			ie := &scheduledInfraEvents[i]
-			if ie.ObjectKind == "ClusterQueue" && len(ie.Manifest) > 0 {
-				FilterCQAdmissionChecks(ie.Manifest, allowedACNames)
-				if len(extPolicy.AttachRules) > 0 {
-					AttachCQAdmissionChecks(ie.Manifest, extPolicy.AttachRules)
+			if ie.ObjectKind == "ClusterQueue" && ie.Manifest != nil && len(ie.Manifest.Object) > 0 {
+				cqAPIVer := firstNonEmpty(ie.Manifest.GetAPIVersion(), kueuev1beta2.SchemeGroupVersion.String())
+				cqDoc, err := decodeClusterQueueObject(ie.Manifest, cqAPIVer)
+				if err != nil {
+					return nil, fmt.Errorf("%s post-t0 ClusterQueue %q: decode: %w", infFile, ie.Name, err)
 				}
+				FilterCQAdmissionChecks(cqDoc, allowedACNames)
+				if len(extPolicy.AttachRules) > 0 {
+					AttachCQAdmissionChecks(cqDoc, extPolicy.AttachRules)
+				}
+				updated, err := schema.ObjectToUnstructuredForSSA(cqDoc, false)
+				if err != nil {
+					return nil, fmt.Errorf("%s post-t0 ClusterQueue %q: encode: %w", infFile, ie.Name, err)
+				}
+				ie.Manifest = updated
 			}
 		}
 	}
@@ -549,9 +647,9 @@ func parseInfraResources(
 		return scheduledInfraEvents[i].Seq < scheduledInfraEvents[j].Seq
 	})
 
-	podIncarnations := make([]schema.InitialPodEntry, 0, len(podIncarnationsMut))
+	podIncarnations := make([]schema.ScrapedPodEntry, 0, len(podIncarnationsMut))
 	for _, inc := range podIncarnationsMut {
-		podIncarnations = append(podIncarnations, schema.InitialPodEntry{
+		podIncarnations = append(podIncarnations, schema.ScrapedPodEntry{
 			Namespace:   inc.Namespace,
 			PodName:     inc.PodName,
 			EvEpoch:     inc.StartEpoch,
@@ -585,25 +683,127 @@ func parseInfraResources(
 	}, nil
 }
 
-func upsertOrEnqueueInfraDoc[K comparable](
+func ensureTypeMeta(obj runtime.Object, defaultAPIVersion, defaultKind string) {
+	if obj == nil {
+		return
+	}
+	acc := obj.GetObjectKind()
+	gvk := acc.GroupVersionKind()
+	if gvk.Version == "" && defaultAPIVersion != "" {
+		if gv, err := k8sschema.ParseGroupVersion(defaultAPIVersion); err == nil {
+			gvk.Group = gv.Group
+			gvk.Version = gv.Version
+		}
+	}
+	if gvk.Kind == "" {
+		gvk.Kind = defaultKind
+	}
+	acc.SetGroupVersionKind(gvk)
+}
+
+func decodeInfraObject[T any, PT interface {
+	*T
+	runtime.Object
+}](u *unstructured.Unstructured, defaultAPIVersion, defaultKind string) (PT, error) {
+	obj, err := schema.FromUnstructured[T](u)
+	if err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		obj = new(T)
+	}
+	ensureTypeMeta(PT(obj), defaultAPIVersion, defaultKind)
+	return PT(obj), nil
+}
+
+func decodeCohortObject(u *unstructured.Unstructured, apiVer string) (*kueuev1beta2.Cohort, error) {
+	ch, err := decodeInfraObject[kueuev1beta2.Cohort](u, apiVer, "Cohort")
+	if err != nil {
+		return nil, err
+	}
+	if ch.Spec.ParentName == "" && u != nil && u.Object != nil {
+		if legacy, ok, _ := unstructured.NestedString(u.Object, "spec", "parent"); ok && legacy != "" {
+			ch.Spec.ParentName = kueuev1beta2.CohortReference(legacy)
+		}
+	}
+	return ch, nil
+}
+
+func decodeClusterQueueObject(u *unstructured.Unstructured, apiVer string) (*kueuev1beta2.ClusterQueue, error) {
+	cq, err := decodeInfraObject[kueuev1beta2.ClusterQueue](u, apiVer, "ClusterQueue")
+	if err != nil {
+		return nil, err
+	}
+	if u != nil && u.Object != nil {
+		if cq.Spec.CohortName == "" {
+			if legacy, ok, _ := unstructured.NestedString(u.Object, "spec", "cohort"); ok && legacy != "" {
+				cq.Spec.CohortName = kueuev1beta2.CohortReference(legacy)
+			}
+		}
+		if cq.Spec.NamespaceSelector == nil {
+			if nsSel, ok, _ := unstructured.NestedMap(u.Object, "spec", "namespaceSelector"); ok && nsSel != nil {
+				cq.Spec.NamespaceSelector = &metav1.LabelSelector{}
+			}
+		}
+	}
+	return cq, nil
+}
+
+func handleClusterScopedInfra[T any, PT interface {
+	*T
+	runtime.Object
+}](
+	inInitialWindow bool,
+	evType, infFile string,
+	idx int,
+	apiVer, kind string,
+	pl *unstructured.Unstructured,
+	target map[string]PT,
+	preserveMK bool,
+	onPostT0 func(name string, doc *unstructured.Unstructured),
+) error {
+	objName, err := schema.ValidateDNSSubdomain(pl.GetName(), fmt.Sprintf("%s event #%d %s metadata.name", infFile, idx, kind))
+	if err != nil {
+		return err
+	}
+	return upsertOrEnqueueInfraDoc(inInitialWindow, evType, target, objName,
+		func() *unstructured.Unstructured { return prepareKueueOrNSDoc(pl, "", "", false, preserveMK, nil) },
+		func(doc *unstructured.Unstructured) (PT, error) {
+			decoded, err := decodeInfraObject[T, PT](doc, apiVer, kind)
+			if err != nil {
+				return nil, fmt.Errorf("%s event #%d: decode %s: %w", infFile, idx, kind, err)
+			}
+			return decoded, nil
+		},
+		func(doc *unstructured.Unstructured) { onPostT0(objName, doc) },
+	)
+}
+
+func upsertOrEnqueueInfraDoc[K comparable, V any](
 	inInitialWindow bool,
 	evType string,
-	target map[K]map[string]any,
+	target map[K]V,
 	key K,
-	buildDoc func() map[string]any,
-	onPostT0 func(doc map[string]any),
-) {
+	buildDoc func() *unstructured.Unstructured,
+	decode func(*unstructured.Unstructured) (V, error),
+	onPostT0 func(doc *unstructured.Unstructured),
+) error {
 	if inInitialWindow {
 		if evType == "Deleted" {
 			delete(target, key)
-		} else {
-			target[key] = buildDoc()
+			return nil
 		}
-		return
+		val, err := decode(buildDoc())
+		if err != nil {
+			return err
+		}
+		target[key] = val
+		return nil
 	}
-	var doc map[string]any
+	var doc *unstructured.Unstructured
 	if evType != "Deleted" {
 		doc = buildDoc()
 	}
 	onPostT0(doc)
+	return nil
 }

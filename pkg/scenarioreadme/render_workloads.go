@@ -305,8 +305,10 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 
 	for _, lqK := range orderedLQKeys {
 		subset := wfsByLQ[lqK]
-		lqObj := a.LQsByKey[lqK]
-		targetCQRaw := strings.TrimSpace(schema.AsString(schema.AsMap(lqObj["spec"])["clusterQueue"]))
+		targetCQRaw := ""
+		if lqObj := a.LQsByKey[lqK]; lqObj != nil {
+			targetCQRaw = strings.TrimSpace(string(lqObj.Spec.ClusterQueue))
+		}
 		targetCQDisp := "*(undeclared)*"
 		if targetCQRaw != "" {
 			targetCQDisp = fmt.Sprintf("`%s`", targetCQRaw)
@@ -374,8 +376,10 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			if len(subset) == 0 {
 				continue
 			}
-			lqObj := a.LQsByKey[lqK]
-			targetCQRaw := strings.TrimSpace(schema.AsString(schema.AsMap(lqObj["spec"])["clusterQueue"]))
+			targetCQRaw := ""
+			if lqObj := a.LQsByKey[lqK]; lqObj != nil {
+				targetCQRaw = strings.TrimSpace(string(lqObj.Spec.ClusterQueue))
+			}
 			targetCQHTML := "<i>(undeclared)</i>"
 			if targetCQRaw != "" {
 				targetCQHTML = fmt.Sprintf("<code>%s</code>", targetCQRaw)

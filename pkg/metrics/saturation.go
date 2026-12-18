@@ -17,7 +17,6 @@ package metrics
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -200,16 +199,11 @@ func loadOrFetchClusterSnapshotWithError(
 	chamberNamespace string,
 	kubeconfigPath string,
 	rootDir string,
-) (map[string]any, error) {
+) (*k8sclient.ClusterSnapshot, error) {
 	if strings.TrimSpace(snapshotJSONPath) != "" {
 		if raw, err := os.ReadFile(snapshotJSONPath); err == nil {
-			var data map[string]any
-			if err := json.Unmarshal(raw, &data); err == nil && data != nil {
-				_, hasNodes := data["nodes"]
-				_, hasWorkloads := data["workloads"]
-				if hasNodes || hasWorkloads {
-					return data, nil
-				}
+			if snap, err := k8sclient.UnmarshalClusterSnapshot(raw); err == nil && snap != nil {
+				return snap, nil
 			}
 		}
 	}
@@ -251,7 +245,7 @@ func loadOrFetchClusterSnapshotWithError(
 // FetchClusterSnapshotFromClientWithError fetches nodes, Kueue workloads (falling back
 // v1beta2 -> v1beta1 only on HTTP 404), and pods from an existing *k8sclient.ChamberClient.
 // Any context cancellation or non-404 API error is returned rather than producing a partial snapshot.
-func FetchClusterSnapshotFromClientWithError(ctx context.Context, client *k8sclient.ChamberClient) (map[string]any, error) {
+func FetchClusterSnapshotFromClientWithError(ctx context.Context, client *k8sclient.ChamberClient) (*k8sclient.ClusterSnapshot, error) {
 	if client == nil {
 		return nil, errors.New("chamber client must not be nil")
 	}
@@ -264,79 +258,54 @@ func FetchClusterSnapshotFromClientWithError(ctx context.Context, client *k8scli
 	return client.CaptureClusterSaturationSnapshotWithError(ctx, 0, true, 15*time.Second, nil, nil)
 }
 
-func parseCapacityMapping(rawCap map[string]any) map[string]float64 {
-	out := make(map[string]float64)
-	for rk, rv := range rawCap {
-		if rk == "ephemeral-storage" || rv == nil {
-			continue
-		}
-		var val float64
-		if num, ok := schema.AsFloat64(rv); ok {
-			val = num
-		} else {
-			val = schema.ParseK8sQuantity(rv, rk)
-		}
-		if isFiniteFloat(val) && val > 0.0 {
-			out[rk] = val
-		}
-	}
-	return out
-}
-
 func integrateTypedClusterCapacity(
 	nodes []corev1.Node,
 	startEpoch, endEpoch float64,
-	nodeTimeline []map[string]any,
+	nodeTimeline []k8sclient.NodeCapacityPoint,
 ) (map[string]float64, map[string]float64) {
 	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
 	if !ok {
 		return map[string]float64{}, map[string]float64{}
 	}
 
-	type timelinePoint struct {
-		epoch float64
-		cap   map[string]float64
-	}
-	var parsedTimeline []timelinePoint
+	parsedTimeline := make([]k8sclient.NodeCapacityPoint, 0, len(nodeTimeline))
 	for _, entry := range nodeTimeline {
-		if entry == nil {
+		if !isFiniteFloat(entry.Epoch) {
 			continue
 		}
-		ep, ok := parseFloatAny(entry["epoch"])
-		if !ok {
-			continue
+		filtered := make(map[string]float64, len(entry.Capacity))
+		for rk, val := range entry.Capacity {
+			if rk == string(corev1.ResourceEphemeralStorage) || !isFiniteFloat(val) || val <= 0.0 {
+				continue
+			}
+			filtered[rk] = val
 		}
-		rawCapVal := entry["capacity"]
-		if rawCapVal == nil {
-			rawCapVal = entry["allocatable"]
-		}
-		rawCap := schema.AsMap(rawCapVal)
-		parsedTimeline = append(parsedTimeline, timelinePoint{
-			epoch: ep,
-			cap:   parseCapacityMapping(rawCap),
+		parsedTimeline = append(parsedTimeline, k8sclient.NodeCapacityPoint{
+			Epoch:    entry.Epoch,
+			Capacity: filtered,
 		})
 	}
 
 	capResSec := make(map[string]float64)
 	if len(parsedTimeline) > 0 {
-		slices.SortStableFunc(parsedTimeline, func(a, b timelinePoint) int {
-			return cmp.Compare(a.epoch, b.epoch)
+		slices.SortStableFunc(parsedTimeline, func(a, b k8sclient.NodeCapacityPoint) int {
+			return cmp.Compare(a.Epoch, b.Epoch)
 		})
 		curCap := map[string]float64{}
 		idx := 0
-		for idx < len(parsedTimeline) && parsedTimeline[idx].epoch <= startEpoch {
-			curCap = parsedTimeline[idx].cap
+		for idx < len(parsedTimeline) && parsedTimeline[idx].Epoch <= startEpoch {
+			curCap = parsedTimeline[idx].Capacity
 			idx++
 		}
-		if idx == 0 && parsedTimeline[0].epoch <= startEpoch+1e-3 {
+		if idx == 0 && parsedTimeline[0].Epoch <= startEpoch+1e-3 {
 			// Compensate for 3-decimal --start-epoch CLI formatting rounding down by up to 0.5ms.
-			curCap = parsedTimeline[0].cap
+			curCap = parsedTimeline[0].Capacity
 			idx = 1
 		}
 		prevT := startEpoch
-		for idx < len(parsedTimeline) && parsedTimeline[idx].epoch < endEpoch {
-			nextT := parsedTimeline[idx].epoch
-			nextCap := parsedTimeline[idx].cap
+		for idx < len(parsedTimeline) && parsedTimeline[idx].Epoch < endEpoch {
+			nextT := parsedTimeline[idx].Epoch
+			nextCap := parsedTimeline[idx].Capacity
 			if dt := math.Max(0.0, nextT-prevT); dt > 0.0 {
 				for rk, rv := range curCap {
 					capResSec[rk] += rv * dt
@@ -618,39 +587,28 @@ func FormatSaturationReport(
 	return rows, subtitle
 }
 
-func computeTypedSaturationComponents(
-	typedSnap *k8sclient.TypedClusterSnapshot,
-	startEpoch, endEpoch float64,
-) *SaturationComponents {
-	if typedSnap == nil {
+// ComputeSaturationComponents computes raw (CapResSec, AvgCap, Acc) for a single cluster snapshot.
+func ComputeSaturationComponents(snapshot *k8sclient.ClusterSnapshot, startEpoch, endEpoch float64) *SaturationComponents {
+	if snapshot == nil {
 		return nil
 	}
 	if _, ok := validEvalWindow(startEpoch, endEpoch); !ok {
 		return nil
 	}
-	if len(typedSnap.Nodes) == 0 && len(typedSnap.NodeCapacityTimeline) == 0 {
+	if len(snapshot.Nodes) == 0 && len(snapshot.NodeCapacityTimeline) == 0 {
 		return nil
 	}
-	capResSec, avgCap := integrateTypedClusterCapacity(typedSnap.Nodes, startEpoch, endEpoch, typedSnap.NodeCapacityTimeline)
+	capResSec, avgCap := integrateTypedClusterCapacity(snapshot.Nodes, startEpoch, endEpoch, snapshot.NodeCapacityTimeline)
 	if len(capResSec) == 0 {
 		return nil
 	}
-	podsByWLKey, podsByPodName, infraPods := partitionAndIndexTypedPods(typedSnap.Pods)
+	podsByWLKey, podsByPodName, infraPods := partitionAndIndexTypedPods(snapshot.Pods)
 	acc := NewSaturationAccumulator()
-	accumulateTypedKueueWorkloads(acc, typedSnap.Workloads, podsByWLKey, podsByPodName, startEpoch, endEpoch)
+	accumulateTypedKueueWorkloads(acc, snapshot.Workloads, podsByWLKey, podsByPodName, startEpoch, endEpoch)
 	accumulateTypedInfraPods(acc, infraPods, startEpoch, endEpoch)
 	return &SaturationComponents{
 		CapResSec: capResSec,
 		AvgCap:    avgCap,
 		Acc:       acc,
 	}
-}
-
-// ComputeSaturationComponents computes raw (CapResSec, AvgCap, Acc) for a single cluster snapshot.
-func ComputeSaturationComponents(snapshot map[string]any, startEpoch, endEpoch float64) *SaturationComponents {
-	if snapshot == nil {
-		return nil
-	}
-	typedSnap := k8sclient.DecodeTypedClusterSnapshot(snapshot)
-	return computeTypedSaturationComponents(typedSnap, startEpoch, endEpoch)
 }

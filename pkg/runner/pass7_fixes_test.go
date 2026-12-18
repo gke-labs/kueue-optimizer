@@ -28,7 +28,16 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -79,20 +88,20 @@ func TestPass7RunParallelAndObserveProgressCancel(t *testing.T) {
 
 func TestPass7PodGroupCandidateTemplatesAndPriority(t *testing.T) {
 	pi := &parsedInfra{
-		PriorityClassesByName: map[string]map[string]any{
-			"wpc-member": {"value": 300},
-			"wpc-ann":    {"value": 450},
+		PriorityClassesByName: map[string]*kueuev1beta2.WorkloadPriorityClass{
+			"wpc-member": {Value: 300},
+			"wpc-ann":    {Value: 450},
 		},
-		K8sPriorityClasses: map[string]map[string]any{
-			"k8s-hi": {"value": 800},
+		K8sPriorityClasses: map[string]*schedulingv1.PriorityClass{
+			"k8s-hi": {Value: 800},
 		},
 	}
 	pgK8s := &admittedInitialCandidate{
 		Namespace: "default",
 		Kind:      "PodGroup",
 		Name:      "pg-a",
-		MemberObjs: []map[string]any{
-			{
+		MemberObjs: []*unstructured.Unstructured{
+			{Object: map[string]any{
 				"apiVersion": "v1",
 				"kind":       "Pod",
 				"metadata":   map[string]any{"name": "pg-a-0"},
@@ -101,29 +110,29 @@ func TestPass7PodGroupCandidateTemplatesAndPriority(t *testing.T) {
 					"tolerations":       []any{map[string]any{"key": "gpu", "operator": "Exists", "effect": "NoSchedule"}},
 					"containers":        []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "2"}}}},
 				},
-			},
-			{
+			}},
+			{Object: map[string]any{
 				"apiVersion": "v1",
 				"kind":       "Pod",
 				"metadata":   map[string]any{"name": "pg-a-1"},
 				"spec": map[string]any{
 					"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "2"}}}},
 				},
-			},
+			}},
 		},
 	}
 	if _, val, err := resolveCandidatePriority(pgK8s, pi, nil, nil); err != nil || val == nil || *val != 800 {
 		t.Fatalf("PodGroup K8s priorityClassName = (%v, %v), want 800", val, err)
 	}
-	if tols := tolerationsFromCandidate(pgK8s); len(tols) != 1 || asString(tols[0]["key"]) != "gpu" {
+	if tols := tolerationsFromCandidate(pgK8s); len(tols) != 1 || tols[0].Key != "gpu" {
 		t.Fatalf("tolerationsFromCandidate(PodGroup) = %+v, want [gpu]", tols)
 	}
 
 	// Tier-2 maxPods cap for PodGroup uses member count (2), not default 1.
-	unPods := []schema.InitialPodEntry{
-		{Namespace: "default", PodName: "pg-a-0", Payload: map[string]any{}},
-		{Namespace: "default", PodName: "pg-a-1", Payload: map[string]any{}},
-		{Namespace: "default", PodName: "pg-a-2", Payload: map[string]any{}},
+	unPods := []schema.ScrapedPodEntry{
+		{Namespace: "default", PodName: "pg-a-0", Payload: &schema.ScrapedPodPayload{}},
+		{Namespace: "default", PodName: "pg-a-1", Payload: &schema.ScrapedPodPayload{}},
+		{Namespace: "default", PodName: "pg-a-2", Payload: &schema.ScrapedPodPayload{}},
 	}
 	_, matched, _ := matchInitialPodsToCandidates([]*admittedInitialCandidate{pgK8s}, unPods, pi, nil, nil, initialBuildOptions{})
 	if len(matched[0]) != 2 {
@@ -133,8 +142,8 @@ func TestPass7PodGroupCandidateTemplatesAndPriority(t *testing.T) {
 	// Member annotation/label WPC promotion when top-level labels lack it.
 	pgWPC := &admittedInitialCandidate{
 		Kind: "PodGroup",
-		MemberObjs: []map[string]any{
-			{"metadata": map[string]any{"name": "m0", "annotations": map[string]any{"kueue.x-k8s.io/priority-class": "wpc-member"}}, "spec": map[string]any{}},
+		MemberObjs: []*unstructured.Unstructured{
+			{Object: map[string]any{"metadata": map[string]any{"name": "m0", "annotations": map[string]any{"kueue.x-k8s.io/priority-class": "wpc-member"}}, "spec": map[string]any{}}},
 		},
 	}
 	if name, val, err := resolveCandidatePriority(pgWPC, pi, nil, nil); err != nil || name != "wpc-member" || val == nil || *val != 300 {
@@ -144,40 +153,40 @@ func TestPass7PodGroupCandidateTemplatesAndPriority(t *testing.T) {
 	// Top-level annotation WPC promotion and RawObj Pod fallback when MemberObjs is empty.
 	pgRaw := &admittedInitialCandidate{
 		Kind:   "PodGroup",
-		RawObj: map[string]any{"kind": "Pod", "spec": map[string]any{"priorityClassName": "k8s-hi"}},
+		RawObj: &unstructured.Unstructured{Object: map[string]any{"kind": "Pod", "spec": map[string]any{"priorityClassName": "k8s-hi"}}},
 	}
 	if _, val, err := resolveCandidatePriority(pgRaw, pi, nil, nil); err != nil || val == nil || *val != 800 {
 		t.Fatalf("PodGroup RawObj fallback = (%v, %v), want 800", val, err)
 	}
-	if name, val, err := resolveCandidatePriority(pgRaw, pi, nil, map[string]any{"kueue.x-k8s.io/priority-class": "wpc-ann"}); err != nil || name != "wpc-ann" || val == nil || *val != 450 {
+	if name, val, err := resolveCandidatePriority(pgRaw, pi, nil, map[string]string{"kueue.x-k8s.io/priority-class": "wpc-ann"}); err != nil || name != "wpc-ann" || val == nil || *val != 450 {
 		t.Fatalf("annotation WPC = (%q, %v, %v), want (wpc-ann, 450)", name, val, err)
 	}
 }
 
 func TestPass7ManagerSnapshotKeyMapping(t *testing.T) {
-	mgrSnap := map[string]any{"capturedAtEpoch": 10.0}
-	w1Snap := map[string]any{"capturedAtEpoch": 10.0}
-	endSnaps := map[string]map[string]any{
+	mgrSnap := &k8sclient.ClusterSnapshot{CapturedAtEpoch: 10.0}
+	w1Snap := &k8sclient.ClusterSnapshot{CapturedAtEpoch: 10.0}
+	endSnaps := map[string]*k8sclient.ClusterSnapshot{
 		schema.ManagerSnapshotKey: mgrSnap,
 		"worker-1":                w1Snap,
 	}
-	mgrTL := []map[string]any{{"epoch": 1.0}}
-	w1TL := []map[string]any{{"epoch": 2.0}}
-	attachNodeTimelinesToEndSnapshots(endSnaps, map[string][]map[string]any{
+	mgrTL := []k8sclient.NodeCapacityPoint{{Epoch: 1.0}}
+	w1TL := []k8sclient.NodeCapacityPoint{{Epoch: 2.0}}
+	attachNodeTimelinesToEndSnapshots(endSnaps, map[string][]k8sclient.NodeCapacityPoint{
 		ManagementClusterKey: mgrTL,
 		"worker-1":           w1TL,
 	})
-	if got, ok := mgrSnap["nodeCapacityTimeline"].([]map[string]any); !ok || len(got) != 1 || got[0]["epoch"] != 1.0 {
+	if len(mgrSnap.NodeCapacityTimeline) != 1 || mgrSnap.NodeCapacityTimeline[0].Epoch != 1.0 {
 		t.Fatalf("manager snapshot missing nodeCapacityTimeline: %+v", mgrSnap)
 	}
-	if got, ok := w1Snap["nodeCapacityTimeline"].([]map[string]any); !ok || len(got) != 1 || got[0]["epoch"] != 2.0 {
+	if len(w1Snap.NodeCapacityTimeline) != 1 || w1Snap.NodeCapacityTimeline[0].Epoch != 2.0 {
 		t.Fatalf("worker snapshot missing nodeCapacityTimeline: %+v", w1Snap)
 	}
-	if got := lookupManagerSnapshot(map[string]map[string]any{schema.ManagerSnapshotKey: mgrSnap}); got["capturedAtEpoch"] != 10.0 {
+	if got := lookupManagerSnapshot(map[string]*k8sclient.ClusterSnapshot{schema.ManagerSnapshotKey: mgrSnap}); got == nil || got.CapturedAtEpoch != 10.0 {
 		t.Fatalf("lookupManagerSnapshot(ManagerSnapshotKey) = %+v", got)
 	}
-	fallback := map[string]any{"capturedAtEpoch": 20.0}
-	if got := lookupManagerSnapshot(map[string]map[string]any{ManagementClusterKey: fallback}); got["capturedAtEpoch"] != 20.0 {
+	fallback := &k8sclient.ClusterSnapshot{CapturedAtEpoch: 20.0}
+	if got := lookupManagerSnapshot(map[string]*k8sclient.ClusterSnapshot{ManagementClusterKey: fallback}); got == nil || got.CapturedAtEpoch != 20.0 {
 		t.Fatalf("lookupManagerSnapshot(ManagementClusterKey fallback) = %+v", got)
 	}
 }
@@ -190,9 +199,9 @@ func TestPass7InitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
 			{Namespace: "remapped", Name: "wl-rem"}: {Namespace: "remapped", WorkloadName: "wl-rem", LocalQueueName: "lq-rem"},
 		},
 	}
-	cands, _, _ := matchInitialPodsToCandidates(nil, []schema.InitialPodEntry{
-		{Namespace: "remapped", PodName: "p-def", Payload: map[string]any{"workloadName": "wl-def"}},
-		{Namespace: "remapped", PodName: "p-rem", Payload: map[string]any{"workloadName": "wl-rem"}},
+	cands, _, _ := matchInitialPodsToCandidates(nil, []schema.ScrapedPodEntry{
+		{Namespace: "remapped", PodName: "p-def", Payload: &schema.ScrapedPodPayload{WorkloadName: "wl-def"}},
+		{Namespace: "remapped", PodName: "p-rem", Payload: &schema.ScrapedPodPayload{WorkloadName: "wl-rem"}},
 	}, &parsedInfra{}, execIdx, map[schema.NamespaceNameKey]bool{}, initialBuildOptions{})
 	if len(cands) != 2 || cands[0].OrigNamespace != "default" || cands[0].LocalQueueName != "lq-def" || cands[1].LocalQueueName != "lq-rem" {
 		t.Fatalf("unexpected synthetic candidates: %+v", cands)
@@ -202,47 +211,50 @@ func TestPass7InitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
 	// while a pre-start Pod Update omitting namespace preserves the original namespace.
 	delEp := t0 - 5.0
 	pi := &parsedInfra{
-		Nodes: map[string]map[string]any{
-			"n0": {"status": map[string]any{"allocatable": map[string]any{"cpu": "16", "memory": "32Gi"}}},
+		Nodes: map[string]*corev1.Node{
+			"n0": {Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("16"),
+				corev1.ResourceMemory: resource.MustParse("32Gi"),
+			}}},
 		},
-		CQs: map[string]map[string]any{
-			"cq": {"metadata": map[string]any{"name": "cq"}},
+		CQs: map[string]*kueuev1beta2.ClusterQueue{
+			"cq": {ObjectMeta: metav1.ObjectMeta{Name: "cq"}},
 		},
-		LQsByKey: map[schema.NamespaceNameKey]map[string]any{
+		LQsByKey: map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue{
 			{Namespace: "remapped", Name: "lq-orig"}: {
-				"metadata": map[string]any{"name": "lq-orig", "namespace": "remapped"},
-				"spec":     map[string]any{"clusterQueue": "cq"},
+				ObjectMeta: metav1.ObjectMeta{Name: "lq-orig", Namespace: "remapped"},
+				Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq"},
 			},
 		},
-		PodIncarnations: []schema.InitialPodEntry{
+		PodIncarnations: []schema.ScrapedPodEntry{
 			{
 				Namespace: "remapped",
 				PodName:   "lingering-del-0",
 				EvEpoch:   t0 - 10,
-				Payload: map[string]any{
-					"namespace":      "orig-ns",
-					"ownerKind":      "Job",
-					"ownerName":      "deleted-job",
-					"workloadName":   "wl-deleted",
-					"schedulingTime": "2025-12-31T23:59:50Z",
+				Payload: &schema.ScrapedPodPayload{
+					Namespace:      "orig-ns",
+					OwnerKind:      "Job",
+					OwnerName:      "deleted-job",
+					WorkloadName:   "wl-deleted",
+					SchedulingTime: "2025-12-31T23:59:50Z",
 				},
 			},
 			{
 				Namespace: "remapped",
 				PodName:   "live-upd-0",
 				EvEpoch:   t0 - 10,
-				Payload: map[string]any{
-					"namespace":      "orig-ns",
-					"ownerKind":      "Job",
-					"ownerName":      "live-job",
-					"workloadName":   "wl-live",
-					"schedulingTime": "2025-12-31T23:59:50Z",
+				Payload: &schema.ScrapedPodPayload{
+					Namespace:      "orig-ns",
+					OwnerKind:      "Job",
+					OwnerName:      "live-job",
+					WorkloadName:   "wl-live",
+					SchedulingTime: "2025-12-31T23:59:50Z",
 				},
 			},
 		},
 		PodUpdateHistory: map[podUpdateKey][]podUpdateSample{
 			{Namespace: "remapped", PodName: "live-upd-0", StartEpoch: t0 - 10}: {
-				{Epoch: t0 - 2, Payload: map[string]any{"ownerKind": "Job", "ownerName": "live-job", "workloadName": "wl-live", "placement": "n0"}},
+				{Epoch: t0 - 2, Payload: &schema.ScrapedPodPayload{OwnerKind: "Job", OwnerName: "live-job", WorkloadName: "wl-live", Placement: "n0"}},
 			},
 		},
 	}
@@ -327,11 +339,11 @@ func TestPass7ManagementLocalT0ResubmitAndSyncWriter(t *testing.T) {
 	}))
 	resub := &ScheduledWorkflow{
 		Namespace: "default", ObjectKind: "Job", Name: "mgr-local-resub", PodCount: 1,
-		Manifest: map[string]any{
+		Manifest: &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "batch/v1", "kind": "Job",
 			"metadata": map[string]any{"name": "mgr-local-resub", "namespace": "default"},
 			"spec":     map[string]any{},
-		},
+		}},
 	}
 	mkBundleNoNodes := &MultiKueueScenarioBundle{
 		Management: &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
@@ -352,7 +364,7 @@ func TestPass7ManagementLocalT0ResubmitAndSyncWriter(t *testing.T) {
 	mkBundle := &MultiKueueScenarioBundle{
 		Management: &ScenarioBundle{
 			WorkloadNamespaces: []string{"default"},
-			Nodes:              []map[string]any{{"metadata": map[string]any{"name": "mgr-n0"}}},
+			Nodes:              []*corev1.Node{{ObjectMeta: metav1.ObjectMeta{Name: "mgr-n0"}}},
 		},
 		ManagementLocalInitialWorkloads: []InitialWorkloadPodGroup{
 			{Namespace: "default", WorkloadName: "t0-mgr-local", ResubmitItem: resub},
@@ -402,26 +414,26 @@ func TestPass7SlopAndCleanupFixes(t *testing.T) {
 	}
 
 	// #9: cloneScheduledWorkflows deep-copies Manifest.
-	orig := []ScheduledWorkflow{{Name: "j1", Manifest: map[string]any{"metadata": map[string]any{"annotations": map[string]any{"k": "v1"}}}}}
+	orig := []ScheduledWorkflow{{Name: "j1", Manifest: &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"annotations": map[string]any{"k": "v1"}}}}}}
 	cloned := cloneScheduledWorkflows(orig)
-	asMap(asMap(cloned[0].Manifest["metadata"])["annotations"])["k"] = "v2"
-	if got := asString(asMap(asMap(orig[0].Manifest["metadata"])["annotations"])["k"]); got != "v1" {
+	schema.AsMap(schema.AsMap(cloned[0].Manifest.Object["metadata"])["annotations"])["k"] = "v2"
+	if got := orig[0].Manifest.GetAnnotations()["k"]; got != "v1" {
 		t.Fatalf("cloneScheduledWorkflows leaked mutation: orig=%q", got)
 	}
 
 	// #10: buildMgrT0Parent deletes metadata.annotations when all annotations are stripped.
 	doc := buildMgrT0Parent(InitialWorkloadPodGroup{
 		Namespace: "default", OwnerKind: "Job", OwnerName: "j1",
-		RawParentManifest: map[string]any{
+		RawParentManifest: &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "batch/v1", "kind": "Job",
 			"metadata": map[string]any{
 				"name":        "j1",
 				"annotations": map[string]any{prebuiltWorkloadKey: "wl-1"},
 			},
-		},
+		}},
 	})
-	if _, exists := asMap(doc["metadata"])["annotations"]; exists {
-		t.Fatalf("expected metadata.annotations deleted when empty, got %+v", doc["metadata"])
+	if _, exists := schema.AsMap(doc.Object["metadata"])["annotations"]; exists {
+		t.Fatalf("expected metadata.annotations deleted when empty, got %+v", doc.Object["metadata"])
 	}
 
 	// #13: isDeletionHeldBehindCreate checks InitialWorkloadNames.
@@ -617,9 +629,9 @@ func TestPass8ExecuteInfraEventIgnoresResubmittedInit(t *testing.T) {
 				Bundle: &ScenarioBundle{
 					WorkloadNamespaces: []string{"default"},
 					InitialWorkloads:   []InitialWorkloadPodGroup{pairedIWL, skippedMKIWL},
-					PrereqAndQueueDocs: []map[string]any{
-						{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq-1"}},
-						{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "LocalQueue", "metadata": map[string]any{"name": "lq-1", "namespace": "default"}, "spec": map[string]any{"clusterQueue": "cq-1"}},
+					PrereqAndQueueDocs: []runtime.Object{
+						&kueuev1beta2.ClusterQueue{TypeMeta: metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "ClusterQueue"}, ObjectMeta: metav1.ObjectMeta{Name: "cq-1"}},
+						&kueuev1beta2.LocalQueue{TypeMeta: metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "LocalQueue"}, ObjectMeta: metav1.ObjectMeta{Name: "lq-1", Namespace: "default"}, Spec: kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq-1"}},
 					},
 				},
 				LocalInitialWorkloads: nil,
@@ -655,7 +667,7 @@ func TestPass8ExecuteInfraEventIgnoresResubmittedInit(t *testing.T) {
 }
 
 func makeTestWorkerT0JobLink(ns, jobName, wlName string, isInfinite bool) *t0Link {
-	parent := map[string]any{
+	parent := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "batch/v1",
 		"kind":       "Job",
 		"metadata":   map[string]any{"name": jobName, "namespace": ns},
@@ -665,7 +677,7 @@ func makeTestWorkerT0JobLink(ns, jobName, wlName string, isInfinite bool) *t0Lin
 				"spec":     map[string]any{"containers": []any{map[string]any{"name": "c"}}},
 			},
 		},
-	}
+	}}
 	iwl := InitialWorkloadPodGroup{
 		Namespace:    ns,
 		WorkloadName: wlName,
@@ -678,11 +690,10 @@ func makeTestWorkerT0JobLink(ns, jobName, wlName string, isInfinite bool) *t0Lin
 		Kind:      "Job",
 		Name:      jobName,
 		MgrParent: parent,
-		MgrWorkload: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "Workload",
-			"metadata":   map[string]any{"name": wlName, "namespace": ns},
-			"spec":       map[string]any{"podSets": []any{map[string]any{"name": "main", "count": 1}}},
+		MgrWorkload: &kueuev1beta2.Workload{
+			TypeMeta:   metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "Workload"},
+			ObjectMeta: metav1.ObjectMeta{Name: wlName, Namespace: ns},
+			Spec:       kueuev1beta2.WorkloadSpec{PodSets: []kueuev1beta2.PodSet{{Name: "main", Count: 1}}},
 		},
 	}
 }
@@ -867,21 +878,24 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 
 	// (a) Unenriched trace: finished Job/train (and unlinked Job/prep) must not drop train-2-abc or train-helper/prep-helper.
 	piUn := &parsedInfra{
-		Nodes: map[string]map[string]any{
-			"n0": {"status": map[string]any{"allocatable": map[string]any{"cpu": "16", "memory": "32Gi"}}},
+		Nodes: map[string]*corev1.Node{
+			"n0": {Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+				corev1.ResourceCPU:    resource.MustParse("16"),
+				corev1.ResourceMemory: resource.MustParse("32Gi"),
+			}}},
 		},
-		CQs: map[string]map[string]any{"cq": {"metadata": map[string]any{"name": "cq"}}},
-		LQsByKey: map[schema.NamespaceNameKey]map[string]any{
+		CQs: map[string]*kueuev1beta2.ClusterQueue{"cq": {ObjectMeta: metav1.ObjectMeta{Name: "cq"}}},
+		LQsByKey: map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue{
 			{Namespace: "default", Name: "lq"}: {
-				"metadata": map[string]any{"name": "lq", "namespace": "default"},
-				"spec":     map[string]any{"clusterQueue": "cq"},
+				ObjectMeta: metav1.ObjectMeta{Name: "lq", Namespace: "default"},
+				Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq"},
 			},
 		},
-		PodIncarnations: []schema.InitialPodEntry{
-			{Namespace: "default", PodName: "train", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
-			{Namespace: "default", PodName: "train-2-abc", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
-			{Namespace: "default", PodName: "train-helper", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
-			{Namespace: "default", PodName: "prep-helper", EvEpoch: t0 - 10, Payload: map[string]any{"placement": "n0"}},
+		PodIncarnations: []schema.ScrapedPodEntry{
+			{Namespace: "default", PodName: "train", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Placement: "n0"}},
+			{Namespace: "default", PodName: "train-2-abc", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Placement: "n0"}},
+			{Namespace: "default", PodName: "train-helper", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Placement: "n0"}},
+			{Namespace: "default", PodName: "prep-helper", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Placement: "n0"}},
 		},
 	}
 	initWLsUn, _, initPodsUn, _, _, err := buildInitialWorkloadsAndPods(
@@ -901,7 +915,7 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 	}
 	unmanaged := map[string]bool{}
 	for _, p := range initPodsUn {
-		unmanaged[asString(asMap(p.Manifest["metadata"])["annotations"].(map[string]any)["kueue-optimizer.gke.io/original-name"])] = true
+		unmanaged[p.Manifest.Annotations["kueue-optimizer.gke.io/original-name"]] = true
 	}
 	if len(unmanaged) != 2 || !unmanaged["train-helper"] || !unmanaged["prep-helper"] {
 		t.Fatalf("expected unmanaged train-helper and prep-helper preserved (and exact 'train' excluded), got %+v", unmanaged)
@@ -913,10 +927,10 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 		Nodes:    piUn.Nodes,
 		CQs:      piUn.CQs,
 		LQsByKey: piUn.LQsByKey,
-		PodIncarnations: []schema.InitialPodEntry{
-			{Namespace: "default", PodName: "foo-old-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-old", "placement": "n0"}},
-			{Namespace: "default", PodName: "foo-new-0", EvEpoch: t0 - 2, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-new", "placement": "n0"}},
-			{Namespace: "default", PodName: "bar-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "bar", "workloadName": "job-bar-0", "placement": "n0"}},
+		PodIncarnations: []schema.ScrapedPodEntry{
+			{Namespace: "default", PodName: "foo-old-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-old", Placement: "n0"}},
+			{Namespace: "default", PodName: "foo-new-0", EvEpoch: t0 - 2, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-new", Placement: "n0"}},
+			{Namespace: "default", PodName: "bar-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "bar", WorkloadName: "job-bar-0", Placement: "n0"}},
 		},
 	}
 	execEn := &schema.ExecutionTimeIndex{
@@ -955,14 +969,14 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 		Nodes:    piUn.Nodes,
 		CQs:      piUn.CQs,
 		LQsByKey: piUn.LQsByKey,
-		PodIncarnations: []schema.InitialPodEntry{
-			{Namespace: "default", PodName: "foo-fin-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-fin", "placement": "n0"}},
-			{Namespace: "default", PodName: "foo-pre-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-pre", "placement": "n0"}},
-			{Namespace: "default", PodName: "lws-dead-0-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-0", "placement": "n0"}},
-			{Namespace: "default", PodName: "lws-dead-1-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-1", "placement": "n0"}},
-			{Namespace: "default", PodName: "lws-dead-2-0", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-2", "placement": "n0"}},
-			{Namespace: "default", PodName: "lws-dead-new-0", EvEpoch: t0 - 2, Payload: map[string]any{"namespace": "default", "ownerKind": "LeaderWorkerSet", "ownerName": "lws-dead", "workloadName": "lws-dead-new", "placement": "n0"}},
-			{Namespace: "default", PodName: "bar", EvEpoch: t0 - 10, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "other", "workloadName": "job-other-0", "placement": "n0"}},
+		PodIncarnations: []schema.ScrapedPodEntry{
+			{Namespace: "default", PodName: "foo-fin-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-fin", Placement: "n0"}},
+			{Namespace: "default", PodName: "foo-pre-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-pre", Placement: "n0"}},
+			{Namespace: "default", PodName: "lws-dead-0-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", WorkloadName: "lws-dead-0", Placement: "n0"}},
+			{Namespace: "default", PodName: "lws-dead-1-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", WorkloadName: "lws-dead-1", Placement: "n0"}},
+			{Namespace: "default", PodName: "lws-dead-2-0", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", WorkloadName: "lws-dead-2", Placement: "n0"}},
+			{Namespace: "default", PodName: "lws-dead-new-0", EvEpoch: t0 - 2, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "LeaderWorkerSet", OwnerName: "lws-dead", WorkloadName: "lws-dead-new", Placement: "n0"}},
+			{Namespace: "default", PodName: "bar", EvEpoch: t0 - 10, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "other", WorkloadName: "job-other-0", Placement: "n0"}},
 		},
 	}
 	execEn2 := &schema.ExecutionTimeIndex{
@@ -1003,10 +1017,10 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 	// workloads and claims all sibling pods so none leak as unmanaged infra pods.
 	t1Cands, _, t1Claimed := matchInitialPodsToCandidates(
 		nil,
-		[]schema.InitialPodEntry{
-			{Namespace: "default", PodName: "f-0", EvEpoch: t0 - 5, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-fin"}},
-			{Namespace: "default", PodName: "f-1", EvEpoch: t0 - 5, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-fin"}},
-			{Namespace: "default", PodName: "p-0", EvEpoch: t0 - 5, Payload: map[string]any{"namespace": "default", "ownerKind": "Job", "ownerName": "foo", "workloadName": "job-foo-pre"}},
+		[]schema.ScrapedPodEntry{
+			{Namespace: "default", PodName: "f-0", EvEpoch: t0 - 5, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-fin"}},
+			{Namespace: "default", PodName: "f-1", EvEpoch: t0 - 5, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-fin"}},
+			{Namespace: "default", PodName: "p-0", EvEpoch: t0 - 5, Payload: &schema.ScrapedPodPayload{Namespace: "default", OwnerKind: "Job", OwnerName: "foo", WorkloadName: "job-foo-pre"}},
 		},
 		piUn, execEn2, map[schema.NamespaceNameKey]bool{}, opts,
 	)
@@ -1112,7 +1126,7 @@ func TestPass8BuildLocalResubmitMapNilResubmitItem(t *testing.T) {
 	}))
 	transResub := &ScheduledWorkflow{
 		Namespace: "default", ObjectKind: "Job", Name: "trans-resub", PodCount: 1,
-		Manifest: map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": "trans-resub", "namespace": "default"}, "spec": map[string]any{}},
+		Manifest: &unstructured.Unstructured{Object: map[string]any{"apiVersion": "batch/v1", "kind": "Job", "metadata": map[string]any{"name": "trans-resub", "namespace": "default"}, "spec": map[string]any{}}},
 	}
 	sTrans, err := newMultiKueueReplaySession(
 		&chamber.MultiKueueFederation{Manager: mgr, Workers: map[string]*chamber.ChamberManager{"worker-1": transWorker}},

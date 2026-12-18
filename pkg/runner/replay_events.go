@@ -19,9 +19,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
-	"slices"
+	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -58,39 +65,26 @@ var nodeResourceAnnotations = []string{
 // When requireIndefiniteNoExecute is true and taint has effect == "NoExecute", finite
 // tolerationSeconds (including Kubernetes's DefaultTolerationSeconds: 300) does NOT grant
 // immunity during immediate NoExecute eviction simulation under compressed replay time.
-func PodToleratesTaint(podSpec, taint map[string]any, requireIndefiniteNoExecute bool) bool {
+func PodToleratesTaint(podSpec *corev1.PodSpec, taint *corev1.Taint, requireIndefiniteNoExecute bool) bool {
 	if podSpec == nil || taint == nil {
 		return false
 	}
-	tKey := asString(taint["key"])
-	tVal := asString(taint["value"])
-	tEff := asString(taint["effect"])
-	for _, rawTol := range asSlice(podSpec["tolerations"]) {
-		tol := asMap(rawTol)
-		if tol == nil {
+	for i := range podSpec.Tolerations {
+		tol := &podSpec.Tolerations[i]
+		if tol.Effect != "" && tol.Effect != taint.Effect {
 			continue
 		}
-		tolEff := asString(tol["effect"])
-		if tolEff != "" && tolEff != tEff {
-			continue
-		}
-		tolOp := asString(tol["operator"])
-		if tolOp == "" {
-			tolOp = "Equal"
-		}
-		tolKey := asString(tol["key"])
-		tolVal := asString(tol["value"])
-		keyValOK := false
-		switch tolOp {
-		case "Exists":
-			keyValOK = tolKey == "" || tolKey == tKey
-		case "Equal":
-			keyValOK = tolKey == tKey && tolVal == tVal
+		var keyValOK bool
+		switch tol.Operator {
+		case corev1.TolerationOpExists:
+			keyValOK = tol.Key == "" || tol.Key == taint.Key
+		case "", corev1.TolerationOpEqual:
+			keyValOK = tol.Key == taint.Key && tol.Value == taint.Value
 		}
 		if !keyValOK {
 			continue
 		}
-		if requireIndefiniteNoExecute && tEff == "NoExecute" && tol["tolerationSeconds"] != nil {
+		if requireIndefiniteNoExecute && taint.Effect == corev1.TaintEffectNoExecute && tol.TolerationSeconds != nil {
 			continue
 		}
 		return true
@@ -98,13 +92,25 @@ func PodToleratesTaint(podSpec, taint map[string]any, requireIndefiniteNoExecute
 	return false
 }
 
-func podToleratesAllNoExecuteTaints(podSpec map[string]any, noExecuteTaints []map[string]any) bool {
-	for _, t := range noExecuteTaints {
-		if !PodToleratesTaint(podSpec, t, true) {
+func podToleratesAllNoExecuteTaints(podSpec *corev1.PodSpec, noExecuteTaints []corev1.Taint) bool {
+	for i := range noExecuteTaints {
+		if !PodToleratesTaint(podSpec, &noExecuteTaints[i], true) {
 			return false
 		}
 	}
 	return true
+}
+
+type podStatusFailPatchBody struct {
+	Phase             corev1.PodPhase          `json:"phase"`
+	Reason            string                   `json:"reason"`
+	Message           string                   `json:"message"`
+	Conditions        []corev1.PodCondition    `json:"conditions"`
+	ContainerStatuses []corev1.ContainerStatus `json:"containerStatuses"`
+}
+
+type podStatusFailPatch struct {
+	Status podStatusFailPatchBody `json:"status"`
 }
 
 // FailPodsBoundToNode transitions active non-terminal Pods bound to nodeName to phase=Failed.
@@ -113,156 +119,169 @@ func FailPodsBoundToNode(
 	client *k8sclient.ChamberClient,
 	allowedNamespaces map[string]bool,
 	nodeName, reason, message string,
-	noExecuteTaints []map[string]any,
+	noExecuteTaints []corev1.Taint,
 	failedPodKeysOut map[[2]string]bool,
 ) (int, error) {
-	qSel := "spec.nodeName=" + url.QueryEscape(nodeName)
-	_, raw, err := CheckedAPIRequest(
-		ctx, client, "GET",
-		"/api/v1/pods?fieldSelector="+qSel,
-		nil, "", false,
-		fmt.Sprintf("List pods bound to Node '%s'", nodeName),
-	)
-	if err != nil {
-		return 0, err
+	if client == nil || client.Clientset() == nil {
+		return 0, fmt.Errorf("List pods bound to Node '%s': chamber client is nil", nodeName)
 	}
-	if len(raw) == 0 {
+	listCtx, listCancel := withDefaultClientTimeout(ctx)
+	podList, err := client.Clientset().CoreV1().Pods(metav1.NamespaceAll).List(listCtx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
+	})
+	listCancel()
+	if err != nil {
+		return 0, fmt.Errorf("List pods bound to Node '%s': %w", nodeName, err)
+	}
+	if podList == nil || len(podList.Items) == 0 {
 		return 0, nil
 	}
-	var listResp struct {
-		Items []map[string]any `json:"items"`
-	}
-	if err := json.Unmarshal(raw, &listResp); err != nil {
-		return 0, err
-	}
-	nowISO := time.Now().UTC().Format(time.RFC3339)
+	nowTime := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
 	failedCount := 0
-	for _, pod := range listResp.Items {
-		meta := asMap(pod["metadata"])
-		if meta == nil {
-			continue
-		}
-		ns := asString(meta["namespace"])
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		ns := pod.Namespace
 		if ns == "" {
-			ns = "default"
+			ns = schema.DefaultNamespace
 		}
-		pName := asString(meta["name"])
+		pName := pod.Name
 		if pName == "" || (len(allowedNamespaces) > 0 && !allowedNamespaces[ns]) {
 			continue
 		}
-		if meta["deletionTimestamp"] != nil {
+		if pod.DeletionTimestamp != nil {
 			continue
 		}
-		pStatus := asMap(pod["status"])
-		phase := asString(pStatus["phase"])
-		if phase == "Succeeded" || phase == "Failed" {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		pSpec := asMap(pod["spec"])
-		if len(noExecuteTaints) > 0 && podToleratesAllNoExecuteTaints(pSpec, noExecuteTaints) {
+		if len(noExecuteTaints) > 0 && podToleratesAllNoExecuteTaints(&pod.Spec, noExecuteTaints) {
 			continue
 		}
-		startTime := asString(pStatus["startTime"])
-		if startTime == "" {
-			startTime = nowISO
+		startTime := nowTime
+		if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
+			startTime = *pod.Status.StartTime
 		}
-		var cStatuses []map[string]any
-		for _, cRaw := range asSlice(pSpec["containers"]) {
-			c := asMap(cRaw)
-			if c == nil {
-				continue
-			}
-			cName := asString(c["name"])
+		cStatuses := make([]corev1.ContainerStatus, 0, len(pod.Spec.Containers))
+		for _, c := range pod.Spec.Containers {
+			cName := c.Name
 			if cName == "" {
 				cName = "pause"
 			}
-			cImg := asString(c["image"])
+			cImg := c.Image
 			if cImg == "" {
-				cImg = "registry.k8s.io/pause:3.10"
+				cImg = schema.DefaultPauseImage
 			}
-			cStatuses = append(cStatuses, map[string]any{
-				"name":         cName,
-				"image":        cImg,
-				"ready":        false,
-				"started":      false,
-				"restartCount": 0,
-				"state": map[string]any{
-					"terminated": map[string]any{
-						"exitCode":   137,
-						"reason":     reason,
-						"message":    message,
-						"startedAt":  startTime,
-						"finishedAt": nowISO,
+			cStatuses = append(cStatuses, corev1.ContainerStatus{
+				Name:         cName,
+				Image:        cImg,
+				Ready:        false,
+				Started:      ptr.To(false),
+				RestartCount: 0,
+				State: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ExitCode:   137,
+						Reason:     reason,
+						Message:    message,
+						StartedAt:  startTime,
+						FinishedAt: nowTime,
 					},
 				},
 			})
 		}
-		statusPatch := map[string]any{
-			"status": map[string]any{
-				"phase":   "Failed",
-				"reason":  reason,
-				"message": message,
-				"conditions": []map[string]any{
-					{"type": "Initialized", "status": "True", "lastTransitionTime": nowISO},
-					{"type": "PodScheduled", "status": "True", "lastTransitionTime": nowISO},
-					{"type": "Ready", "status": "False", "reason": reason, "lastTransitionTime": nowISO},
-					{"type": "ContainersReady", "status": "False", "reason": reason, "lastTransitionTime": nowISO},
+		payload, mErr := json.Marshal(podStatusFailPatch{
+			Status: podStatusFailPatchBody{
+				Phase:   corev1.PodFailed,
+				Reason:  reason,
+				Message: message,
+				Conditions: []corev1.PodCondition{
+					{Type: corev1.PodInitialized, Status: corev1.ConditionTrue, LastTransitionTime: nowTime},
+					{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: nowTime},
+					{Type: corev1.PodReady, Status: corev1.ConditionFalse, Reason: reason, LastTransitionTime: nowTime},
+					{Type: corev1.ContainersReady, Status: corev1.ConditionFalse, Reason: reason, LastTransitionTime: nowTime},
 				},
-				"containerStatuses": cStatuses,
+				ContainerStatuses: cStatuses,
 			},
+		})
+		if mErr != nil {
+			return failedCount, fmt.Errorf("Fail bound Pod '%s/%s' on Node '%s': %w", ns, pName, nodeName, mErr)
 		}
-		pStatusCode, _, patchErr := CheckedAPIRequest(
-			ctx, client, "PATCH",
-			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s/status", ns, pName),
-			statusPatch, "application/merge-patch+json", true,
-			fmt.Sprintf("Fail bound Pod '%s/%s' on Node '%s'", ns, pName, nodeName),
-		)
+		patchCtx, patchCancel := withDefaultClientTimeout(ctx)
+		_, patchErr := client.Clientset().CoreV1().Pods(ns).Patch(patchCtx, pName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+		patchCancel()
+		if k8sclient.IsStatusNotFound(patchErr) {
+			continue
+		}
 		if patchErr != nil {
-			return failedCount, patchErr
+			return failedCount, fmt.Errorf("Fail bound Pod '%s/%s' on Node '%s': %w", ns, pName, nodeName, patchErr)
 		}
-		if pStatusCode >= 200 && pStatusCode < 300 {
-			failedCount++
-			if failedPodKeysOut != nil {
-				failedPodKeysOut[[2]string{ns, pName}] = true
-			}
+		failedCount++
+		if failedPodKeysOut != nil {
+			failedPodKeysOut[[2]string{ns, pName}] = true
 		}
 	}
 	return failedCount, nil
 }
 
-func patchNodeStatusMap(
+// NodeStatusResourcePatch carries optional Node /status allocatable, capacity, and nodeInfo fields
+// for RFC 7396 JSON merge-patch updates. Nil quantity pointers emit explicit JSON null to remove keys.
+type NodeStatusResourcePatch struct {
+	Allocatable map[corev1.ResourceName]*resource.Quantity `json:"allocatable,omitempty"`
+	Capacity    map[corev1.ResourceName]*resource.Quantity `json:"capacity,omitempty"`
+	NodeInfo    *corev1.NodeSystemInfo                     `json:"nodeInfo,omitempty"`
+}
+
+type nodeStatusPatchBody struct {
+	Allocatable map[corev1.ResourceName]*resource.Quantity `json:"allocatable,omitempty"`
+	Capacity    map[corev1.ResourceName]*resource.Quantity `json:"capacity,omitempty"`
+	NodeInfo    *corev1.NodeSystemInfo                     `json:"nodeInfo,omitempty"`
+	Conditions  []corev1.NodeCondition                     `json:"conditions,omitempty"`
+	Phase       corev1.NodePhase                           `json:"phase,omitempty"`
+}
+
+type nodeStatusPatch struct {
+	Status nodeStatusPatchBody `json:"status"`
+}
+
+func applyNodeStatusPatch(
 	ctx context.Context,
 	client *k8sclient.ChamberClient,
 	nodeName string,
-	statusBody map[string]any,
-	extraStatus map[string]any,
+	body nodeStatusPatchBody,
+	extraStatus *NodeStatusResourcePatch,
 	ignoreNotFound bool,
 	reqContext string,
 ) (bool, error) {
 	if extraStatus != nil {
-		for _, k := range []string{"allocatable", "capacity", "nodeInfo"} {
-			if v, ok := extraStatus[k]; ok && v != nil {
-				if m, isMap := v.(map[string]any); !isMap || len(m) > 0 {
-					statusBody[k] = v
-				}
-			}
+		if len(extraStatus.Allocatable) > 0 {
+			body.Allocatable = extraStatus.Allocatable
+		}
+		if len(extraStatus.Capacity) > 0 {
+			body.Capacity = extraStatus.Capacity
+		}
+		if extraStatus.NodeInfo != nil {
+			body.NodeInfo = extraStatus.NodeInfo
 		}
 	}
-	if len(statusBody) == 0 {
+	if len(body.Allocatable) == 0 && len(body.Capacity) == 0 && body.NodeInfo == nil && len(body.Conditions) == 0 && body.Phase == "" {
 		return true, nil
 	}
-	stCode, _, err := CheckedAPIRequest(
-		ctx, client, "PATCH",
-		fmt.Sprintf("/api/v1/nodes/%s/status", nodeName),
-		map[string]any{"status": statusBody},
-		"application/merge-patch+json",
-		ignoreNotFound,
-		reqContext,
-	)
-	if err != nil {
-		return false, err
+	if client == nil || client.Clientset() == nil {
+		return false, fmt.Errorf("%s: chamber client is nil", reqContext)
 	}
-	return stCode != 404, nil
+	payload, mErr := json.Marshal(nodeStatusPatch{Status: body})
+	if mErr != nil {
+		return false, fmt.Errorf("%s: %w", reqContext, mErr)
+	}
+	reqCtx, cancel := withDefaultClientTimeout(ctx)
+	_, err := client.Clientset().CoreV1().Nodes().Patch(reqCtx, nodeName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+	cancel()
+	if ignoreNotFound && k8sclient.IsStatusNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%s: %w", reqContext, err)
+	}
+	return true, nil
 }
 
 // PatchNodeReadyCondition patches Node /status Ready condition while preserving allocatable/capacity.
@@ -271,24 +290,24 @@ func PatchNodeReadyCondition(
 	ctx context.Context,
 	client *k8sclient.ChamberClient,
 	nodeName, readyStatus, reason, message string,
-	extraStatus map[string]any,
+	extraStatus *NodeStatusResourcePatch,
 	ignoreNotFound bool,
 ) (bool, error) {
-	nowISO := time.Now().UTC().Format(time.RFC3339)
-	statusBody := map[string]any{
-		"conditions": []map[string]any{
+	nowTime := metav1.NewTime(time.Now().UTC().Truncate(time.Second))
+	body := nodeStatusPatchBody{
+		Conditions: []corev1.NodeCondition{
 			{
-				"type":               "Ready",
-				"status":             readyStatus,
-				"reason":             reason,
-				"message":            message,
-				"lastHeartbeatTime":  nowISO,
-				"lastTransitionTime": nowISO,
+				Type:               corev1.NodeReady,
+				Status:             corev1.ConditionStatus(readyStatus),
+				Reason:             reason,
+				Message:            message,
+				LastHeartbeatTime:  nowTime,
+				LastTransitionTime: nowTime,
 			},
 		},
-		"phase": "Running",
+		Phase: corev1.NodeRunning,
 	}
-	return patchNodeStatusMap(ctx, client, nodeName, statusBody, extraStatus, ignoreNotFound, fmt.Sprintf("Patch Node '%s' status", nodeName))
+	return applyNodeStatusPatch(ctx, client, nodeName, body, extraStatus, ignoreNotFound, fmt.Sprintf("Patch Node '%s' status", nodeName))
 }
 
 // PatchNodeStatusResources patches Node /status allocatable/capacity/nodeInfo fields without modifying Ready.
@@ -296,13 +315,13 @@ func PatchNodeStatusResources(
 	ctx context.Context,
 	client *k8sclient.ChamberClient,
 	nodeName string,
-	extraStatus map[string]any,
+	extraStatus *NodeStatusResourcePatch,
 	ignoreNotFound bool,
 ) (bool, error) {
 	if extraStatus == nil {
 		return true, nil
 	}
-	return patchNodeStatusMap(ctx, client, nodeName, make(map[string]any), extraStatus, ignoreNotFound, fmt.Sprintf("Patch Node '%s' status resources", nodeName))
+	return applyNodeStatusPatch(ctx, client, nodeName, nodeStatusPatchBody{}, extraStatus, ignoreNotFound, fmt.Sprintf("Patch Node '%s' status resources", nodeName))
 }
 
 // InfraEventDeps carries replay queue-dependency tracking for ExecuteScheduledInfraEvent.
@@ -401,41 +420,44 @@ func IsKueueInfraObjectStillInUse(
 	}
 
 	// 3. Live Kueue Workloads in the chamber.
-	stWL, rawWL, err := client.APIRequest(ctx, "GET", "/apis/kueue.x-k8s.io/v1beta2/workloads", nil, "", k8sclient.DefaultRequestOptions())
-	if err != nil || stWL != 200 || len(rawWL) == 0 {
+	if client == nil || client.Kueue() == nil {
 		return true, "transient workload API check"
 	}
-	var wlResp struct {
-		Items []map[string]any `json:"items"`
-	}
-	if err := json.Unmarshal(rawWL, &wlResp); err != nil {
-		return true, "workload JSON parse retry"
+	reqCtx, cancel := withDefaultClientTimeout(ctx)
+	wlList, err := client.Kueue().KueueV1beta2().Workloads(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
+	cancel()
+	if err != nil || wlList == nil {
+		return true, "transient workload API check"
 	}
 
 	seenOwnerNamesByNS := make(map[string]map[string]bool)
-	for _, wl := range wlResp.Items {
-		wMeta := asMap(wl["metadata"])
-		wNS := asString(wMeta["namespace"])
+	for i := range wlList.Items {
+		wl := &wlList.Items[i]
+		wNS := wl.Namespace
 		if wNS == "" {
-			wNS = "default"
+			wNS = schema.DefaultNamespace
 		}
-		wName := asString(wMeta["name"])
-		for _, orefName := range schema.OwnerRefNames(wl, "") {
+		wName := wl.Name
+		for _, ref := range wl.OwnerReferences {
+			if ref.Name == "" {
+				continue
+			}
 			if seenOwnerNamesByNS[wNS] == nil {
 				seenOwnerNamesByNS[wNS] = make(map[string]bool)
 			}
-			seenOwnerNamesByNS[wNS][orefName] = true
+			seenOwnerNamesByNS[wNS][ref.Name] = true
 		}
-		wSpec := asMap(wl["spec"])
-		if active, ok := wSpec["active"].(bool); ok && !active {
+		if wl.Spec.Active != nil && !*wl.Spec.Active {
 			continue
 		}
-		if schema.HasConditionTrue(wl, "Finished") {
+		if schema.HasMetaConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadFinished) {
 			continue
 		}
-		wStatus := asMap(wl["status"])
-		wLQ := asString(wSpec["queueName"])
-		admCQ := asString(asMap(wStatus["admission"])["clusterQueue"])
+		wLQ := string(wl.Spec.QueueName)
+		admCQ := ""
+		if wl.Status.Admission != nil {
+			admCQ = string(wl.Status.Admission.ClusterQueue)
+		}
 		if kind == "LocalQueue" && wNS == targetNS && wLQ == targetName {
 			return true, fmt.Sprintf("incomplete Workload '%s/%s'", wNS, wName)
 		}
@@ -453,60 +475,52 @@ func IsKueueInfraObjectStillInUse(
 	return false, ""
 }
 
-// PodBelongsToWorkflow reports whether podDoc belongs strictly to delEv via exact name, owner labels, or ownerReferences.
+// PodBelongsToWorkflow reports whether pod belongs strictly to delEv via exact name, owner labels, or ownerReferences.
 func PodBelongsToWorkflow(
-	podDoc map[string]any,
+	pod *corev1.Pod,
 	delEv ScheduledWorkflowDeletion,
 	ownedJobNames, ownedRSNames map[string]bool,
 ) bool {
-	pm := asMap(podDoc["metadata"])
-	pn := asString(pm["name"])
-	if pn == "" {
+	if pod == nil || pod.Name == "" {
 		return false
 	}
 	target := delEv.AppliedName
 	if delEv.ManifestKind == "Pod" && delEv.ObjectKind != "PodGroup" {
-		return pn == target
+		return pod.Name == target
 	}
-	for _, rawRef := range asSlice(pm["ownerReferences"]) {
-		ref := asMap(rawRef)
-		if ref == nil {
-			continue
-		}
-		rKind := asString(ref["kind"])
-		rName := asString(ref["name"])
-		if rName == target && (delEv.ManifestKind == "" || rKind == delEv.ManifestKind || rKind == delEv.ObjectKind) {
+	for _, ref := range pod.OwnerReferences {
+		if ref.Name == target && (delEv.ManifestKind == "" || ref.Kind == delEv.ManifestKind || ref.Kind == delEv.ObjectKind) {
 			return true
 		}
-		if rKind == "Job" && ownedJobNames[rName] {
+		if ref.Kind == "Job" && ownedJobNames[ref.Name] {
 			return true
 		}
-		if rKind == "ReplicaSet" && ownedRSNames[rName] {
+		if ref.Kind == "ReplicaSet" && ownedRSNames[ref.Name] {
 			return true
 		}
 	}
-	plbls := asMap(pm["labels"])
-	panns := asMap(pm["annotations"])
+	plbls := pod.Labels
+	panns := pod.Annotations
 	switch delEv.ManifestKind {
 	case "Job":
-		if asString(plbls["batch.kubernetes.io/job-name"]) == target || asString(plbls["job-name"]) == target {
+		if plbls["batch.kubernetes.io/job-name"] == target || plbls["job-name"] == target {
 			return true
 		}
 	case "JobSet":
-		if asString(plbls["jobset.sigs.k8s.io/jobset-name"]) == target {
+		if plbls["jobset.sigs.k8s.io/jobset-name"] == target {
 			return true
 		}
-		if ownedJobNames[asString(plbls["batch.kubernetes.io/job-name"])] || ownedJobNames[asString(plbls["job-name"])] {
+		if ownedJobNames[plbls["batch.kubernetes.io/job-name"]] || ownedJobNames[plbls["job-name"]] {
 			return true
 		}
 	}
-	if delEv.ObjectKind == "PodGroup" && (asString(panns["kueue.x-k8s.io/pod-group-name"]) == target || asString(plbls["kueue.x-k8s.io/pod-group-name"]) == target) {
+	if delEv.ObjectKind == "PodGroup" && (panns["kueue.x-k8s.io/pod-group-name"] == target || plbls["kueue.x-k8s.io/pod-group-name"] == target) {
 		return true
 	}
-	if delEv.ObjectKind == "LeaderWorkerSet" && asString(plbls["leaderworkerset.sigs.k8s.io/name"]) == target {
+	if delEv.ObjectKind == "LeaderWorkerSet" && plbls["leaderworkerset.sigs.k8s.io/name"] == target {
 		return true
 	}
-	if (delEv.ObjectKind == "RayCluster" || delEv.ObjectKind == "RayJob") && asString(plbls["ray.io/cluster"]) == target {
+	if (delEv.ObjectKind == "RayCluster" || delEv.ObjectKind == "RayJob") && plbls["ray.io/cluster"] == target {
 		return true
 	}
 	return false
@@ -514,68 +528,87 @@ func PodBelongsToWorkflow(
 
 // DeleteWorkflowAndChildren foreground-deletes a workflow, its owned Jobs/ReplicaSets/Pods, and optionally waits for 404.
 func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberClient, delEv ScheduledWorkflowDeletion, waitGone bool) error {
-	delPath, err := deleteRESTPath(delEv.ManifestAPIVersion, delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)
-	if err != nil {
-		return err
+	if strings.TrimSpace(delEv.AppliedName) == "" {
+		return fmt.Errorf("resource name must be non-empty for kind %q", delEv.ManifestKind)
 	}
-	delOpts := map[string]any{
-		"apiVersion":        "v1",
-		"kind":              "DeleteOptions",
-		"propagationPolicy": "Foreground",
+	if client == nil {
+		return fmt.Errorf("Delete %s '%s/%s': chamber client is nil", delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)
+	}
+	delOpts := metav1.DeleteOptions{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       "DeleteOptions",
+		},
+		PropagationPolicy: ptr.To(metav1.DeletePropagationForeground),
 	}
 
 	ownedJobNames := make(map[string]bool)
 	ownedRSNames := make(map[string]bool)
-	if delEv.ManifestKind == "JobSet" {
-		if items, listErr := client.ListItems(ctx, fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", delEv.Namespace), k8sclient.DefaultRequestOptions()); listErr == nil {
-			for _, jIt := range items {
-				jm := asMap(jIt["metadata"])
-				jn := asString(jm["name"])
-				if jn == "" {
+	if delEv.ManifestKind == "JobSet" && client.Clientset() != nil {
+		listCtx, listCancel := withDefaultClientTimeout(ctx)
+		jobList, listErr := client.Clientset().BatchV1().Jobs(delEv.Namespace).List(listCtx, metav1.ListOptions{})
+		listCancel()
+		if listErr == nil && jobList != nil {
+			for i := range jobList.Items {
+				jIt := &jobList.Items[i]
+				if jIt.Name == "" {
 					continue
 				}
-				jlbls := asMap(jm["labels"])
-				if asString(jlbls["jobset.sigs.k8s.io/jobset-name"]) == delEv.AppliedName ||
-					slices.Contains(schema.OwnerRefNames(jIt, "JobSet"), delEv.AppliedName) {
-					ownedJobNames[jn] = true
+				if jIt.Labels["jobset.sigs.k8s.io/jobset-name"] == delEv.AppliedName ||
+					hasOwnerRef(jIt.OwnerReferences, "JobSet", delEv.AppliedName) {
+					ownedJobNames[jIt.Name] = true
 				}
 			}
 		}
-	} else if delEv.ManifestKind == "Deployment" {
-		if items, listErr := client.ListItems(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", delEv.Namespace), k8sclient.DefaultRequestOptions()); listErr == nil {
-			for _, rsIt := range items {
-				rsn := schema.MetaName(rsIt)
-				if rsn != "" && slices.Contains(schema.OwnerRefNames(rsIt, "Deployment"), delEv.AppliedName) {
-					ownedRSNames[rsn] = true
+	} else if delEv.ManifestKind == "Deployment" && client.Clientset() != nil {
+		listCtx, listCancel := withDefaultClientTimeout(ctx)
+		rsList, listErr := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).List(listCtx, metav1.ListOptions{})
+		listCancel()
+		if listErr == nil && rsList != nil {
+			for i := range rsList.Items {
+				rsIt := &rsList.Items[i]
+				if rsIt.Name != "" && hasOwnerRef(rsIt.OwnerReferences, "Deployment", delEv.AppliedName) {
+					ownedRSNames[rsIt.Name] = true
 				}
 			}
 		}
 	}
 
-	if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", delPath, delOpts, "application/json", true, fmt.Sprintf("Delete %s '%s/%s'", delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)); err != nil {
-		return err
+	if err := client.DeleteObjWithOptions(ctx, delEv.ManifestAPIVersion, delEv.ManifestKind, delEv.Namespace, delEv.AppliedName, delOpts, true); err != nil {
+		return fmt.Errorf("Delete %s '%s/%s': %w", delEv.ManifestKind, delEv.Namespace, delEv.AppliedName, err)
 	}
-	for _, jn := range schema.SortedKeys(ownedJobNames) {
-		if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", delEv.Namespace, jn), delOpts, "application/json", true, fmt.Sprintf("Delete owned Job '%s/%s'", delEv.Namespace, jn)); err != nil {
-			return err
+	if client.Clientset() != nil {
+		for _, jn := range schema.SortedKeys(ownedJobNames) {
+			delCtx, delCancel := withDefaultClientTimeout(ctx)
+			err := client.Clientset().BatchV1().Jobs(delEv.Namespace).Delete(delCtx, jn, delOpts)
+			delCancel()
+			if err != nil && !k8sclient.IsStatusNotFound(err) {
+				return fmt.Errorf("Delete owned Job '%s/%s': %w", delEv.Namespace, jn, err)
+			}
 		}
-	}
-	for _, rsn := range schema.SortedKeys(ownedRSNames) {
-		if _, _, err := CheckedAPIRequest(ctx, client, "DELETE", fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets/%s", delEv.Namespace, rsn), delOpts, "application/json", true, fmt.Sprintf("Delete owned ReplicaSet '%s/%s'", delEv.Namespace, rsn)); err != nil {
-			return err
+		for _, rsn := range schema.SortedKeys(ownedRSNames) {
+			delCtx, delCancel := withDefaultClientTimeout(ctx)
+			err := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).Delete(delCtx, rsn, delOpts)
+			delCancel()
+			if err != nil && !k8sclient.IsStatusNotFound(err) {
+				return fmt.Errorf("Delete owned ReplicaSet '%s/%s': %w", delEv.Namespace, rsn, err)
+			}
 		}
-	}
 
-	if pods, listErr := client.ListItems(ctx, fmt.Sprintf("/api/v1/namespaces/%s/pods", delEv.Namespace), k8sclient.DefaultRequestOptions()); listErr == nil {
-		for _, pIt := range pods {
-			pn := asString(asMap(pIt["metadata"])["name"])
-			if pn != "" && PodBelongsToWorkflow(pIt, delEv, ownedJobNames, ownedRSNames) {
-				if _, _, err := CheckedAPIRequest(
-					ctx, client, "DELETE",
-					fmt.Sprintf("/api/v1/namespaces/%s/pods/%s?gracePeriodSeconds=0", delEv.Namespace, pn),
-					nil, "", true, fmt.Sprintf("Delete owned Pod '%s/%s'", delEv.Namespace, pn),
-				); err != nil {
-					return err
+		podListCtx, podListCancel := withDefaultClientTimeout(ctx)
+		podList, listErr := client.Clientset().CoreV1().Pods(delEv.Namespace).List(podListCtx, metav1.ListOptions{})
+		podListCancel()
+		if listErr == nil && podList != nil {
+			podDelOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
+			for i := range podList.Items {
+				pIt := &podList.Items[i]
+				if pIt.Name != "" && PodBelongsToWorkflow(pIt, delEv, ownedJobNames, ownedRSNames) {
+					delCtx, delCancel := withDefaultClientTimeout(ctx)
+					err := client.Clientset().CoreV1().Pods(delEv.Namespace).Delete(delCtx, pIt.Name, podDelOpts)
+					delCancel()
+					if err != nil && !k8sclient.IsStatusNotFound(err) {
+						return fmt.Errorf("Delete owned Pod '%s/%s': %w", delEv.Namespace, pIt.Name, err)
+					}
 				}
 			}
 		}
@@ -584,8 +617,8 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	if waitGone {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
-			stChk, _, chkErr := client.APIRequest(ctx, "GET", delPath, nil, "", k8sclient.DefaultRequestOptions())
-			if chkErr == nil && stChk == 404 {
+			_, chkErr := client.GetUnstructured(ctx, delEv.ManifestAPIVersion, delEv.ManifestKind, delEv.Namespace, delEv.AppliedName)
+			if k8sclient.IsStatusNotFound(chkErr) {
 				break
 			}
 			if schema.SleepContext(ctx, 100*time.Millisecond) != nil {

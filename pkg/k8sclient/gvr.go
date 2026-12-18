@@ -12,28 +12,70 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package k8sclient provides native client-go Kubernetes and virtual KWOK API
-// server clients, in-process Service port-forwarding, Secret log redaction, and
-// chamber cluster synchronization helpers.
+// Package k8sclient provides native client-go Kubernetes and virtual kwok-kube-apiserver
+// clients, in-process Service port-forwarding, Secret log redaction, and
+// kueue-optimizer chamber cluster synchronization helpers.
 package k8sclient
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"math"
 	"net/url"
 	"strings"
 	"sync"
-	"time"
 
-	"go.yaml.in/yaml/v3"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/restmapper"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+)
+
+// Typed GroupVersionResource definitions for Kubernetes, Kueue, JobSet, and CRD resources.
+var (
+	PodsV1GVR       = corev1.SchemeGroupVersion.WithResource("pods")
+	NodesV1GVR      = corev1.SchemeGroupVersion.WithResource("nodes")
+	NamespacesV1GVR = corev1.SchemeGroupVersion.WithResource("namespaces")
+	SecretsV1GVR    = corev1.SchemeGroupVersion.WithResource("secrets")
+	ConfigMapsV1GVR = corev1.SchemeGroupVersion.WithResource("configmaps")
+
+	DeploymentsV1GVR  = appsv1.SchemeGroupVersion.WithResource("deployments")
+	StatefulSetsV1GVR = appsv1.SchemeGroupVersion.WithResource("statefulsets")
+	ReplicaSetsV1GVR  = appsv1.SchemeGroupVersion.WithResource("replicasets")
+
+	JobsV1GVR = batchv1.SchemeGroupVersion.WithResource("jobs")
+
+	RuntimeClassesV1GVR  = nodev1.SchemeGroupVersion.WithResource("runtimeclasses")
+	PriorityClassesV1GVR = schedulingv1.SchemeGroupVersion.WithResource("priorityclasses")
+
+	MutatingWebhookConfigurationsV1GVR   = admissionregistrationv1.SchemeGroupVersion.WithResource("mutatingwebhookconfigurations")
+	ValidatingWebhookConfigurationsV1GVR = admissionregistrationv1.SchemeGroupVersion.WithResource("validatingwebhookconfigurations")
+
+	WorkloadV1Beta2GVR                  = kueuev1beta2.SchemeGroupVersion.WithResource("workloads")
+	ClusterQueueV1Beta2GVR              = kueuev1beta2.SchemeGroupVersion.WithResource("clusterqueues")
+	LocalQueueV1Beta2GVR                = kueuev1beta2.SchemeGroupVersion.WithResource("localqueues")
+	CohortV1Beta2GVR                    = kueuev1beta2.SchemeGroupVersion.WithResource("cohorts")
+	ResourceFlavorV1Beta2GVR            = kueuev1beta2.SchemeGroupVersion.WithResource("resourceflavors")
+	TopologyV1Beta2GVR                  = kueuev1beta2.SchemeGroupVersion.WithResource("topologies")
+	AdmissionCheckV1Beta2GVR            = kueuev1beta2.SchemeGroupVersion.WithResource("admissionchecks")
+	MultiKueueConfigV1Beta2GVR          = kueuev1beta2.SchemeGroupVersion.WithResource("multikueueconfigs")
+	MultiKueueClusterV1Beta2GVR         = kueuev1beta2.SchemeGroupVersion.WithResource("multikueueclusters")
+	WorkloadPriorityClassV1Beta2GVR     = kueuev1beta2.SchemeGroupVersion.WithResource("workloadpriorityclasses")
+	ProvisioningRequestConfigV1Beta2GVR = kueuev1beta2.SchemeGroupVersion.WithResource("provisioningrequestconfigs")
+
+	WorkloadV1Beta1GVR            = k8sschema.GroupVersionResource{Group: kueuev1beta2.SchemeGroupVersion.Group, Version: "v1beta1", Resource: "workloads"}
+	JobSetV1Alpha2GVR             = k8sschema.GroupVersionResource{Group: "jobset.x-k8s.io", Version: "v1alpha2", Resource: "jobsets"}
+	CustomResourceDefinitionV1GVR = k8sschema.GroupVersionResource{Group: "apiextensions.k8s.io", Version: "v1", Resource: "customresourcedefinitions"}
 )
 
 // ResourceAPIInfo describes default API routing and scoping metadata for a Kubernetes Kind.
@@ -101,10 +143,10 @@ var ResourceAPIInfoMap = buildResourceAPIInfoMap()
 
 var resourceAPIInfoByKind = buildResourceAPIInfoByKind()
 
-func buildResourceAPIInfoMap() map[schema.GroupKind]ResourceAPIInfo {
-	m := make(map[schema.GroupKind]ResourceAPIInfo, len(knownResourceAPIEntries))
+func buildResourceAPIInfoMap() map[k8sschema.GroupKind]ResourceAPIInfo {
+	m := make(map[k8sschema.GroupKind]ResourceAPIInfo, len(knownResourceAPIEntries))
 	for _, e := range knownResourceAPIEntries {
-		m[schema.GroupKind{Group: e.info.Group, Kind: e.kind}] = e.info
+		m[k8sschema.GroupKind{Group: e.info.Group, Kind: e.kind}] = e.info
 	}
 	return m
 }
@@ -163,7 +205,7 @@ func LookupResourceAPIInfoByGK(apiVersion, kind string) (ResourceAPIInfo, bool) 
 		return info, ok
 	}
 	group, _ := ParseAPIVersion(cleanAPI)
-	info, ok := ResourceAPIInfoMap[schema.GroupKind{Group: group, Kind: cleanKind}]
+	info, ok := ResourceAPIInfoMap[k8sschema.GroupKind{Group: group, Kind: cleanKind}]
 	return info, ok
 }
 
@@ -185,13 +227,13 @@ func PluralizeKind(kind string) string {
 	return lower + "s"
 }
 
-func resolveFromInfo(cleanAPI string, info ResourceAPIInfo) (schema.GroupVersionResource, bool) {
+func resolveFromInfo(cleanAPI string, info ResourceAPIInfo) (k8sschema.GroupVersionResource, bool) {
 	effAPI := cleanAPI
 	if effAPI == "" {
 		effAPI = info.DefaultAPIVersion
 	}
 	group, version := ParseAPIVersion(effAPI)
-	return schema.GroupVersionResource{
+	return k8sschema.GroupVersionResource{
 		Group:    group,
 		Version:  version,
 		Resource: info.Resource,
@@ -202,7 +244,7 @@ func resolveFromInfo(cleanAPI string, info ResourceAPIInfo) (schema.GroupVersion
 // GroupKind lookup prevents collisions across API groups; explicit apiVersion overrides
 // the default version for matching groups. Unknown GroupKinds default to namespaced=true
 // with English pluralization fallback.
-func ResolveGVR(apiVersion, kind string) (schema.GroupVersionResource, bool) {
+func ResolveGVR(apiVersion, kind string) (k8sschema.GroupVersionResource, bool) {
 	cleanKind := strings.TrimSpace(kind)
 	cleanAPI := strings.TrimSpace(apiVersion)
 
@@ -214,27 +256,38 @@ func ResolveGVR(apiVersion, kind string) (schema.GroupVersionResource, bool) {
 		effAPI = "v1"
 	}
 	group, version := ParseAPIVersion(effAPI)
-	return schema.GroupVersionResource{
+	return k8sschema.GroupVersionResource{
 		Group:    group,
 		Version:  version,
 		Resource: PluralizeKind(cleanKind),
 	}, true
 }
 
+func apiGroupVersionPrefix(gvr k8sschema.GroupVersionResource) string {
+	if gvr.Group == "" {
+		return "/api/" + url.PathEscape(gvr.Version)
+	}
+	return "/apis/" + url.PathEscape(gvr.Group) + "/" + url.PathEscape(gvr.Version)
+}
+
+func buildCollectionAPIPath(gvr k8sschema.GroupVersionResource, namespace string) string {
+	prefix := apiGroupVersionPrefix(gvr)
+	escRes := url.PathEscape(gvr.Resource)
+	if effNS := strings.TrimSpace(namespace); effNS != "" {
+		return fmt.Sprintf("%s/namespaces/%s/%s", prefix, url.PathEscape(effNS), escRes)
+	}
+	return fmt.Sprintf("%s/%s", prefix, escRes)
+}
+
 // BuildAPIPath builds a safely path-escaped Kubernetes REST API path from an already-resolved
 // GVR and namespace scope. For namespaced resources, an empty namespace falls back to
 // defaultNamespace when non-empty.
-func BuildAPIPath(gvr schema.GroupVersionResource, namespaced bool, namespace, name, defaultNamespace string) (string, error) {
+func BuildAPIPath(gvr k8sschema.GroupVersionResource, namespaced bool, namespace, name, defaultNamespace string) (string, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		return "", fmt.Errorf("resource name must be non-empty for resource %q", gvr.Resource)
 	}
-	var prefix string
-	if gvr.Group == "" {
-		prefix = "/api/" + url.PathEscape(gvr.Version)
-	} else {
-		prefix = "/apis/" + url.PathEscape(gvr.Group) + "/" + url.PathEscape(gvr.Version)
-	}
+	prefix := apiGroupVersionPrefix(gvr)
 	escRes := url.PathEscape(gvr.Resource)
 	escName := url.PathEscape(cleanName)
 	if !namespaced {
@@ -253,7 +306,7 @@ func BuildAPIPath(gvr schema.GroupVersionResource, namespaced bool, namespace, n
 // ResourceRESTPath builds the Kubernetes REST API path for an object using unified
 // GVR/plural/scope metadata, defaulting empty namespaces on namespaced kinds to "default".
 func ResourceRESTPath(apiVersion, kind, namespace, name string) (string, error) {
-	return ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, "default")
+	return ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, schema.DefaultNamespace)
 }
 
 // ResourceRESTPathWithDefaultNS builds the Kubernetes REST API path for an object,
@@ -290,7 +343,7 @@ func (r *discoveryGVRResolver) getMapper() *restmapper.DeferredDiscoveryRESTMapp
 	return r.mapper
 }
 
-func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind string) (gvr schema.GroupVersionResource, namespaced bool, known bool) {
+func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind string) (gvr k8sschema.GroupVersionResource, namespaced bool, known bool) {
 	cleanKind := strings.TrimSpace(kind)
 	cleanAPI := strings.TrimSpace(apiVersion)
 	if info, ok := LookupResourceAPIInfoByGK(cleanAPI, cleanKind); ok {
@@ -302,7 +355,7 @@ func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind str
 			ctx = context.Background()
 		}
 		group, version := ParseAPIVersion(cleanAPI)
-		gk := schema.GroupKind{Group: group, Kind: cleanKind}
+		gk := k8sschema.GroupKind{Group: group, Kind: cleanKind}
 		var versions []string
 		if cleanAPI != "" && version != "" {
 			versions = []string{version}
@@ -324,89 +377,9 @@ func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind str
 	return gvr, namespaced, false
 }
 
-// ParseYAMLDocuments decodes a single- or multi-document YAML stream into normalized
-// JSON-compatible Kubernetes object maps (safe for unstructured.Unstructured and json.Marshal).
-// Empty or comment-only documents are skipped.
-func ParseYAMLDocuments(yamlText string) ([]map[string]any, error) {
-	dec := yaml.NewDecoder(strings.NewReader(yamlText))
-	var docs []map[string]any
-	for {
-		var node yaml.Node
-		err := dec.Decode(&node)
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, fmt.Errorf("parse YAML document: %w", err)
-		}
-		if node.Kind == 0 {
-			continue
-		}
-		var raw any
-		if err := node.Decode(&raw); err != nil {
-			return nil, fmt.Errorf("decode YAML document: %w", err)
-		}
-		if raw == nil {
-			continue
-		}
-		normalized := normalizeYAMLValue(raw)
-		m, ok := normalized.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("YAML document must be a mapping, got %T", raw)
-		}
-		if len(m) == 0 {
-			continue
-		}
-		docs = append(docs, m)
-	}
-	return docs, nil
-}
-
-// normalizeYAMLValue recursively converts yaml.v3 decoded values into types accepted by
-// k8s.io/apimachinery/pkg/apis/meta/v1/unstructured and encoding/json.
-func normalizeYAMLValue(v any) any {
-	switch tv := v.(type) {
-	case nil, bool, string, float64, int64:
-		return tv
-	case int:
-		return int64(tv)
-	case int32:
-		return int64(tv)
-	case uint:
-		return int64(tv)
-	case uint32:
-		return int64(tv)
-	case uint64:
-		if tv <= math.MaxInt64 {
-			return int64(tv)
-		}
-		return float64(tv)
-	case float32:
-		return float64(tv)
-	case time.Time:
-		if tv.Nanosecond() != 0 {
-			return tv.UTC().Format(time.RFC3339Nano)
-		}
-		return tv.UTC().Format(time.RFC3339)
-	case map[string]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			out[k] = normalizeYAMLValue(val)
-		}
-		return out
-	case map[any]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			out[fmt.Sprint(k)] = normalizeYAMLValue(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(tv))
-		for i, elem := range tv {
-			out[i] = normalizeYAMLValue(elem)
-		}
-		return out
-	default:
-		return tv
-	}
+// ParseYAMLDocuments decodes a single- or multi-document YAML stream into normalized,
+// deep-copy-safe *unstructured.Unstructured objects. Empty, null, or comment-only
+// documents are skipped.
+func ParseYAMLDocuments(yamlText string) ([]*unstructured.Unstructured, error) {
+	return schema.ParseYAMLUnstructured(yamlText)
 }

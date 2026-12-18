@@ -23,6 +23,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -52,12 +54,12 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 	// Find the first Deployment image in ext.HostDocs to test image rewriting.
 	var origImg string
 	for _, d := range ext.HostDocs {
-		if schema.AsString(d["kind"]) != "Deployment" {
+		if d.GetKind() != "Deployment" {
 			continue
 		}
-		ctrs := schema.AsSlice(schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])["containers"])
+		ctrs, _, _ := unstructured.NestedSlice(d.Object, "spec", "template", "spec", "containers")
 		if len(ctrs) > 0 {
-			origImg = schema.AnyToString(schema.AsMap(ctrs[0])["image"])
+			origImg = schema.FormatScalar(schema.AsMap(ctrs[0])["image"])
 			break
 		}
 	}
@@ -71,16 +73,16 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 	})
 	foundDep := false
 	for _, d := range rendered {
-		if schema.AsString(d["kind"]) != "Deployment" {
+		if d.GetKind() != "Deployment" {
 			continue
 		}
 		foundDep = true
-		depName := schema.MetaName(d)
-		tplMeta := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["metadata"])
-		if schema.AnyToString(schema.AsMap(tplMeta["labels"])["kueue-optimizer.gke.io/deployment"]) != depName {
+		depName := d.GetName()
+		tplLabels, _, _ := unstructured.NestedStringMap(d.Object, "spec", "template", "metadata", "labels")
+		if tplLabels["kueue-optimizer.gke.io/deployment"] != depName {
 			t.Errorf("expected pod template deployment label %q", depName)
 		}
-		podSpec := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])
+		podSpec, _, _ := unstructured.NestedMap(d.Object, "spec", "template", "spec")
 		if podSpec["automountServiceAccountToken"] != false {
 			t.Errorf("expected automountServiceAccountToken=false")
 		}
@@ -92,7 +94,7 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 			t.Fatalf("expected apply-ext-crds + wait-ext-crds initContainers, got %d", len(inits))
 		}
 		firstInit := schema.AsMap(inits[0])
-		if schema.AnyToString(firstInit["name"]) != "apply-ext-crds" {
+		if schema.FormatScalar(firstInit["name"]) != "apply-ext-crds" {
 			t.Errorf("first initContainer = %q, want apply-ext-crds", firstInit["name"])
 		}
 		runAsUser, _ := schema.AsInt(schema.AsMap(firstInit["securityContext"])["runAsUser"])
@@ -102,7 +104,7 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 		ctr := schema.AsMap(schema.AsSlice(podSpec["containers"])[0])
 		hasKC := false
 		for _, e := range schema.SliceOfMaps(ctr["env"]) {
-			if schema.AnyToString(e["name"]) == "KUBECONFIG" && schema.AnyToString(e["value"]) == ChamberKubeconfigPath {
+			if schema.FormatScalar(e["name"]) == "KUBECONFIG" && schema.FormatScalar(e["value"]) == ChamberKubeconfigPath {
 				hasKC = true
 			}
 		}
@@ -147,8 +149,8 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 		foundExtCM := false
 		foundExtDep := false
 		for _, d := range docs {
-			k := schema.AsString(d["kind"])
-			n := schema.MetaName(d)
+			k := d.GetKind()
+			n := d.GetName()
 			if k == "ConfigMap" && n == "ext-mock-admission-check-crds" {
 				foundExtCM = true
 			}
@@ -248,13 +250,13 @@ spec:
 	}
 
 	// OrderNamespacesFirst + RenderExtensionBootstrapYAML.
-	bootDocs := []map[string]any{
-		{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "s", "namespace": "ns-a"}, "caBundle": "__KWOK_CA_BUNDLE__"},
-		{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ns-a"}},
+	bootDocs := []*unstructured.Unstructured{
+		{Object: map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "s", "namespace": "ns-a"}, "caBundle": "__KWOK_CA_BUNDLE__"}},
+		{Object: map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ns-a"}}},
 	}
 	ordered := OrderNamespacesFirst(bootDocs)
-	if schema.AsString(ordered[0]["kind"]) != "Namespace" {
-		t.Errorf("expected Namespace first, got %v", ordered[0]["kind"])
+	if ordered[0].GetKind() != "Namespace" {
+		t.Errorf("expected Namespace first, got %v", ordered[0].GetKind())
 	}
 	bootYAML, err := RenderExtensionBootstrapYAML(bootDocs, []byte("CA-PEM"))
 	if err != nil {

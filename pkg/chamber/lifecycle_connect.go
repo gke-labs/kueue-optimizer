@@ -28,7 +28,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -697,11 +696,10 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 			if len(r.Value) < 2 {
 				continue
 			}
-			ts, err := strconv.ParseFloat(schema.AnyToString(r.Value[1]), 64)
-			if err == nil && ts > maxSampleTS {
+			if ts, ok := schema.ParseFloat64(r.Value[1]); ok && ts > maxSampleTS {
 				maxSampleTS = ts
 			}
-			if ev, err := strconv.ParseFloat(schema.AnyToString(r.Value[0]), 64); err == nil && ev > maxEvalTS {
+			if ev, ok := schema.ParseFloat64(r.Value[0]); ok && ev > maxEvalTS {
 				maxEvalTS = ev
 			}
 		}

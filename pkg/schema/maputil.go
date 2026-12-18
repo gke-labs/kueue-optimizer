@@ -24,6 +24,8 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -85,20 +87,60 @@ func AsString(v any) string {
 	return s
 }
 
-// AnyToString returns "" for nil, s for string values, and fmt.Sprint(v) for other non-nil values.
-func AnyToString(v any) string {
+func formatFloatScalar(f float64, bitSize int) string {
+	if math.Trunc(f) == f && !math.IsInf(f, 0) && !math.IsNaN(f) && math.Abs(f) < 1e15 {
+		return strconv.FormatInt(int64(f), 10)
+	}
+	return strconv.FormatFloat(f, 'f', -1, bitSize)
+}
+
+// FormatScalar formats scalar values compactly: nil becomes "", strings are returned unchanged,
+// signed/unsigned integers use base-10, finite integral floats with |f| < 1e15 omit fractional
+// digits (other floats use decimal 'f' format), booleans become "true"/"false", json.Number
+// preserves its raw text, and all other values fall back to fmt.Sprint.
+func FormatScalar(v any) string {
 	if v == nil {
 		return ""
 	}
-	if s, ok := v.(string); ok {
+	switch s := v.(type) {
+	case string:
 		return s
+	case int:
+		return strconv.Itoa(s)
+	case int8:
+		return strconv.FormatInt(int64(s), 10)
+	case int16:
+		return strconv.FormatInt(int64(s), 10)
+	case int32:
+		return strconv.FormatInt(int64(s), 10)
+	case int64:
+		return strconv.FormatInt(s, 10)
+	case uint:
+		return strconv.FormatUint(uint64(s), 10)
+	case uint8:
+		return strconv.FormatUint(uint64(s), 10)
+	case uint16:
+		return strconv.FormatUint(uint64(s), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(s), 10)
+	case uint64:
+		return strconv.FormatUint(s, 10)
+	case float32:
+		return formatFloatScalar(float64(s), 32)
+	case float64:
+		return formatFloatScalar(s, 64)
+	case bool:
+		return strconv.FormatBool(s)
+	case json.Number:
+		return s.String()
+	default:
+		return fmt.Sprint(v)
 	}
-	return fmt.Sprint(v)
 }
 
-// AsInt64 extracts an int64 from numeric types (int*, uint*, float32, float64)
+// asInt64 extracts an int64 from numeric types (int*, uint*, float32, float64)
 // and json.Number. Booleans, strings, NaN, Inf, and out-of-range values return (0, false).
-func AsInt64(v any) (int64, bool) {
+func asInt64(v any) (int64, bool) {
 	switch x := v.(type) {
 	case nil, bool:
 		return 0, false
@@ -156,7 +198,7 @@ func AsInt64(v any) (int64, bool) {
 // AsInt extracts an int from numeric types and json.Number, rejecting booleans, strings,
 // non-finite floats, and values outside [math.MinInt, math.MaxInt].
 func AsInt(v any) (int, bool) {
-	n, ok := AsInt64(v)
+	n, ok := asInt64(v)
 	if !ok || n < math.MinInt || n > math.MaxInt {
 		return 0, false
 	}
@@ -177,6 +219,78 @@ func AsFloat64(v any) (float64, bool) {
 		return 0, false
 	}
 	return f, true
+}
+
+// ParseInt parses everything AsInt accepts (including truncating finite floats within int range)
+// plus trimmed base-10 integer strings. Booleans, nil, and non-integer strings return (0, false).
+func ParseInt(v any) (int, bool) {
+	if n, ok := AsInt(v); ok {
+		return n, true
+	}
+	if s, ok := v.(string); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// ParseIntOr returns ParseInt(v) when ok, or def otherwise.
+func ParseIntOr(v any, def int) int {
+	if n, ok := ParseInt(v); ok {
+		return n
+	}
+	return def
+}
+
+// AsIntExact extracts an exact integer from numeric types (int*, uint*, float32, float64)
+// and json.Number, rejecting nil, booleans, strings, non-finite or non-integral values,
+// and values outside [math.MinInt, math.MaxInt].
+func AsIntExact(v any) (int, bool) {
+	switch n := v.(type) {
+	case nil, bool:
+		return 0, false
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return AsInt(n)
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+			return 0, false
+		}
+		return AsInt(f)
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, false
+		}
+		return AsInt(n)
+	case json.Number:
+		if iv, err := n.Int64(); err == nil {
+			return AsInt(iv)
+		}
+		if isDecimalIntString(n.String()) {
+			return 0, false
+		}
+		if fv, err := n.Float64(); err == nil && !math.IsNaN(fv) && !math.IsInf(fv, 0) && math.Trunc(fv) == fv {
+			return AsInt(fv)
+		}
+		return 0, false
+	default:
+		return 0, false
+	}
+}
+
+// ParseFloat64 parses everything AsFloat64 accepts plus trimmed finite float strings.
+// Booleans, nil, NaN, and Inf return (0, false).
+func ParseFloat64(v any) (float64, bool) {
+	if f, ok := AsFloat64(v); ok {
+		return f, true
+	}
+	if s, ok := v.(string); ok {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f, true
+		}
+	}
+	return 0, false
 }
 
 // AsBool returns v when it is a bool, or (false, false) otherwise.
@@ -227,22 +341,6 @@ func EnsureMap(parent map[string]any, key string) map[string]any {
 	return m
 }
 
-// MetaName returns metadata.name from an unstructured Kubernetes object map, or "".
-func MetaName(obj map[string]any) string {
-	if obj == nil {
-		return ""
-	}
-	return AsString(AsMap(obj["metadata"])["name"])
-}
-
-// MetaNamespace returns metadata.namespace from an unstructured Kubernetes object map, or "".
-func MetaNamespace(obj map[string]any) string {
-	if obj == nil {
-		return ""
-	}
-	return AsString(AsMap(obj["metadata"])["namespace"])
-}
-
 // MetaLabels returns metadata.labels from an unstructured Kubernetes object map, or nil.
 func MetaLabels(obj map[string]any) map[string]any {
 	if obj == nil {
@@ -267,7 +365,7 @@ func DeepCopy(v any) any {
 	case map[string]any:
 		return DeepCopyMap(tv)
 	case []any:
-		return DeepCopySlice(tv)
+		return deepCopySlice(tv)
 	case []map[string]any:
 		if tv == nil {
 			return ([]map[string]any)(nil)
@@ -304,8 +402,8 @@ func DeepCopyMap(m map[string]any) map[string]any {
 	return out
 }
 
-// DeepCopySlice returns a recursive deep copy of s, preserving nil.
-func DeepCopySlice(s []any) []any {
+// deepCopySlice returns a recursive deep copy of s, preserving nil.
+func deepCopySlice(s []any) []any {
 	if s == nil {
 		return nil
 	}

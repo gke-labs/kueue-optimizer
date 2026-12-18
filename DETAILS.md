@@ -67,7 +67,7 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │       ├── cli_test.go                            # CLI subcommand dispatch & flag unit tests
 │       └── cli_fixes_test.go                      # CLI regression tests (signal handling, broken pipe, registry status, apply-option)
 ├── pkg/                                           # Core Go packages for chamber orchestration, scenario replay & metrics
-│   ├── schema/                                    # Shared schema contract (contract.json, contract.go), parsers, YAML/JSON utils, PodSpec resources, execution-time & initial-pod models
+│   ├── schema/                                    # Shared schema contract (contract.json, contract.go), typed event decoders/loaders (events.go), unstructured conversion, condition & YAML helpers (unstructured.go), parsers, YAML/JSON utils, PodSpec resources, execution-time & initial-pod models
 │   ├── k8sclient/                                 # Host & chamber Kubernetes clients (client-go typed/dynamic + SharedInformer watch cache), port-forwarding, snapshot capture, redaction & cluster sync helpers
 │   ├── chamber/                                   # Pure-Go TLS PKI & per-chamber metrics token (zero openssl), Kustomize manifest staging, controller config & AST feature gates, ChamberExtension injection, per-chamber kwok-registry, lifecycle, upstream transforms & MultiKueue wiring
 │   ├── metrics/                                   # Prometheus client, 68-metric KueueMetricsCatalog, formatting, Sections 5.1–5.3 aggregations, exact wait-time/starvation/fairness & typed Section 5.4 saturation + MultiKueue fleet aggregation

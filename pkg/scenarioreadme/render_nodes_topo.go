@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -96,16 +98,20 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		if a.TotalNodeCount > 0 {
 			gShare = 100.0 * float64(gCnt) / float64(a.TotalNodeCount)
 		}
-		nMeta := schema.AsMap(sampleN["metadata"])
-		nLabels := schema.AsMap(nMeta["labels"])
-		nCap := schema.AsMap(schema.AsMap(sampleN["status"])["capacity"])
-		gTitle := DescribeNodeGroup(sampleN, gIdx, grp)
+		var nLabels map[string]string
+		var nName string
+		if sampleN != nil {
+			nLabels = sampleN.Labels
+			nName = sampleN.Name
+		}
+		nCap := nodeResourceStrings(sampleN, a.rawNodes[sampleN], "capacity")
+		gTitle := describeNodeGroupWithCap(sampleN, gIdx, grp, nCap)
 
 		accelCells := "none"
 		if len(a.AccelResources) > 0 {
 			cells := make([]string, len(a.AccelResources))
 			for i, ar := range a.AccelResources {
-				cells[i] = mapStringOr(nCap, ar, "0")
+				cells[i] = stringOr(nCap[ar], "0")
 			}
 			accelCells = strings.Join(cells, " | ")
 		}
@@ -113,7 +119,7 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		var keyLblItems []string
 		for _, k := range slices.Sorted(maps.Keys(nLabels)) {
 			if a.NonUniqueLabelKeys[k] && !standardIgnoredNodeLabels[k] {
-				if vs := schema.AnyToString(nLabels[k]); vs != "" {
+				if vs := nLabels[k]; vs != "" {
 					keyLblItems = append(keyLblItems, fmt.Sprintf("`%s=%s`", k, vs))
 				}
 			}
@@ -129,10 +135,10 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 		md = append(md, fmt.Sprintf(
 			"| **%s** | **%s** | %.1f%% | `%s` | `%s` | `%s` | `%s` | %s | %s |",
 			gTitle, schema.FormatCommaInt(int64(gCnt)), gShare,
-			mapStringOr(nMeta, "name", "?"),
-			mapStringOr(nCap, "cpu", "?"),
-			mapStringOr(nCap, "memory", "?"),
-			mapStringOr(nCap, "pods", "?"),
+			stringOr(nName, "?"),
+			stringOr(nCap["cpu"], "?"),
+			stringOr(nCap["memory"], "?"),
+			stringOr(nCap["pods"], "?"),
 			accelCells, keyLblStr,
 		))
 	}
@@ -140,13 +146,22 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 
 	for gIdx, grp := range a.NodeGroups {
 		sampleN := grp[0]
-		gTitle := DescribeNodeGroup(sampleN, gIdx, grp)
-		nName := mapStringOr(schema.AsMap(sampleN["metadata"]), "name", fmt.Sprintf("node-%d", gIdx))
+		rawN := a.rawNodes[sampleN]
+		gTitle := describeNodeGroupWithCap(sampleN, gIdx, grp, nodeResourceStrings(sampleN, rawN, "capacity"))
+		rawName := ""
+		if sampleN != nil {
+			rawName = sampleN.Name
+		}
+		nName := stringOr(rawName, fmt.Sprintf("node-%d", gIdx))
+		var yamlObj any = sampleN
+		if rawN != nil {
+			yamlObj = rawN.Object
+		}
 		md = append(md,
 			fmt.Sprintf("#### %s — Sample Node `%s` (%s nodes in group)", gTitle, nName, schema.FormatCommaInt(int64(len(grp)))),
 			"",
 			"```yaml",
-			schema.ToCleanYAML(sampleN),
+			schema.ToCleanYAML(yamlObj),
 			"```",
 			"",
 		)
@@ -154,14 +169,14 @@ func renderNodesSection(a *ScenarioAnalysis) []string {
 	return md
 }
 
-func countNonEmptyNodeLabels(nodes []map[string]any, labelKey string) map[string]int {
+func countNonEmptyNodeLabels(nodes []*corev1.Node, labelKey string) map[string]int {
 	counts := make(map[string]int)
 	for _, nObj := range nodes {
-		labels := schema.AsMap(schema.AsMap(nObj["metadata"])["labels"])
-		if val, ok := labels[labelKey]; ok && val != nil {
-			if vs := schema.AnyToString(val); vs != "" {
-				counts[vs]++
-			}
+		if nObj == nil {
+			continue
+		}
+		if vs := nObj.Labels[labelKey]; vs != "" {
+			counts[vs]++
 		}
 	}
 	return counts
@@ -194,17 +209,22 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 			tIdx := idx + 1
 			tObj := a.TopologiesByName[tName]
 			var levels []string
-			for _, rawLv := range schema.AsSlice(schema.AsMap(tObj["spec"])["levels"]) {
-				lv := schema.AsMap(rawLv)
-				if nl := schema.AsString(lv["nodeLabel"]); nl != "" {
-					levels = append(levels, nl)
+			if tObj != nil {
+				for _, lv := range tObj.Spec.Levels {
+					if lv.NodeLabel != "" {
+						levels = append(levels, lv.NodeLabel)
+					}
 				}
+			}
+			var topoYAML any = tObj
+			if rawT := a.rawTopologies[tName]; rawT != nil {
+				topoYAML = rawT.Object
 			}
 			md = append(md,
 				fmt.Sprintf("### 3.%d Topology `%s` (%d Hierarchy Level%s)", tIdx, tName, len(levels), pluralS(len(levels))),
 				"",
 				"```yaml",
-				schema.ToCleanYAML(tObj),
+				schema.ToCleanYAML(topoYAML),
 				"```",
 				"",
 				fmt.Sprintf("#### Node Distribution Across `%s` Hierarchy Levels", tName),
@@ -301,11 +321,12 @@ func renderTopologySection(a *ScenarioAnalysis) []string {
 
 	coveredTopoKeys := make(map[string]bool)
 	for _, tObj := range a.TopologiesByName {
-		for _, rawLv := range schema.AsSlice(schema.AsMap(tObj["spec"])["levels"]) {
-			if lv := schema.AsMap(rawLv); lv != nil {
-				if nl := schema.AsString(lv["nodeLabel"]); nl != "" {
-					coveredTopoKeys[nl] = true
-				}
+		if tObj == nil {
+			continue
+		}
+		for _, lv := range tObj.Spec.Levels {
+			if lv.NodeLabel != "" {
+				coveredTopoKeys[lv.NodeLabel] = true
 			}
 		}
 	}

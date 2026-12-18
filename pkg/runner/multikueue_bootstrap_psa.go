@@ -18,11 +18,17 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const (
-	kueueAPI                   = "/apis/kueue.x-k8s.io/v1beta2"
 	queueNameLabel             = "kueue.x-k8s.io/queue-name"
 	prebuiltWorkloadKey        = "kueue.x-k8s.io/prebuilt-workload-name"
 	multiKueueOriginLabel      = "kueue.x-k8s.io/multikueue-origin"
@@ -38,44 +44,85 @@ const (
 )
 
 type clusterResourceCatalog struct {
-	NodesByName      map[string]map[string]any
-	FlavorsByName    map[string]map[string]any
-	TopologiesByName map[string]map[string]any
-	CQsByName        map[string]map[string]any
+	NodesByName      map[string]*corev1.Node
+	FlavorsByName    map[string]*kueuev1beta2.ResourceFlavor
+	TopologiesByName map[string]*kueuev1beta2.Topology
+	CQsByName        map[string]*kueuev1beta2.ClusterQueue
 	LQToCQ           map[[2]string]string
+}
+
+func mkRuntimeObjNameNamespace(obj runtime.Object) (name, namespace string) {
+	if isNilRuntimeObject(obj) {
+		return "", ""
+	}
+	if acc, err := meta.Accessor(obj); err == nil {
+		return acc.GetName(), acc.GetNamespace()
+	}
+	return "", ""
+}
+
+func mkDecodeTyped[T any](obj runtime.Object) *T {
+	if isNilRuntimeObject(obj) {
+		return nil
+	}
+	if typed, ok := any(obj).(*T); ok {
+		return typed
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		if decoded, err := schema.FromUnstructured[T](u); err == nil {
+			return decoded
+		}
+	}
+	return nil
+}
+
+func mkDocsByName[T any](bundle *ScenarioBundle, kind string) map[string]*T {
+	out := make(map[string]*T)
+	for _, d := range docsOfKind(bundle, kind) {
+		name, _ := mkRuntimeObjNameNamespace(d)
+		if name == "" {
+			continue
+		}
+		if typed := mkDecodeTyped[T](d); typed != nil {
+			out[name] = typed
+		}
+	}
+	return out
 }
 
 func buildClusterResourceCatalog(bundle *ScenarioBundle) *clusterResourceCatalog {
 	cat := &clusterResourceCatalog{
-		NodesByName:      make(map[string]map[string]any),
-		FlavorsByName:    docsByName(bundle, "ResourceFlavor"),
-		TopologiesByName: docsByName(bundle, "Topology"),
-		CQsByName:        docsByName(bundle, "ClusterQueue"),
+		NodesByName:      make(map[string]*corev1.Node),
+		FlavorsByName:    mkDocsByName[kueuev1beta2.ResourceFlavor](bundle, "ResourceFlavor"),
+		TopologiesByName: mkDocsByName[kueuev1beta2.Topology](bundle, "Topology"),
+		CQsByName:        mkDocsByName[kueuev1beta2.ClusterQueue](bundle, "ClusterQueue"),
 		LQToCQ:           make(map[[2]string]string),
 	}
 	if bundle != nil {
 		for _, n := range bundle.Nodes {
-			if name := schema.MetaName(n); name != "" {
-				cat.NodesByName[name] = n
+			if n != nil && n.Name != "" {
+				cat.NodesByName[n.Name] = n
 			}
 		}
-		for _, lq := range docsOfKind(bundle, "LocalQueue") {
-			meta := asMap(lq["metadata"])
-			lqName := asString(meta["name"])
-			cqRef := asString(asMap(lq["spec"])["clusterQueue"])
-			if lqName != "" && cqRef != "" {
-				ns := asString(meta["namespace"])
+		for _, doc := range docsOfKind(bundle, "LocalQueue") {
+			lq := mkDecodeTyped[kueuev1beta2.LocalQueue](doc)
+			if lq == nil {
+				continue
+			}
+			cqRef := string(lq.Spec.ClusterQueue)
+			if lq.Name != "" && cqRef != "" {
+				ns := lq.Namespace
 				if ns == "" {
 					ns = "default"
 				}
-				cat.LQToCQ[[2]string{ns, lqName}] = cqRef
+				cat.LQToCQ[[2]string{ns, lq.Name}] = cqRef
 			}
 		}
 	}
 	return cat
 }
 
-func docsOfKind(bundle *ScenarioBundle, kinds ...string) []map[string]any {
+func docsOfKind(bundle *ScenarioBundle, kinds ...string) []runtime.Object {
 	if bundle == nil {
 		return nil
 	}
@@ -83,26 +130,16 @@ func docsOfKind(bundle *ScenarioBundle, kinds ...string) []map[string]any {
 	for _, k := range kinds {
 		want[k] = true
 	}
-	var out []map[string]any
+	var out []runtime.Object
 	for _, d := range bundle.PrereqAndQueueDocs {
-		if want[asString(d["kind"])] {
+		if want[runtimeObjectKind(d)] {
 			out = append(out, d)
 		}
 	}
 	return out
 }
 
-func docsByName(bundle *ScenarioBundle, kind string) map[string]map[string]any {
-	out := make(map[string]map[string]any)
-	for _, d := range docsOfKind(bundle, kind) {
-		if n := schema.MetaName(d); n != "" {
-			out[n] = d
-		}
-	}
-	return out
-}
-
-func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string, pods []InitialPodSpec) [][]string {
+func matchPodPlacementsForPodSets(podSets []kueuev1beta2.PodSet, placements []string, pods []InitialPodSpec) [][]string {
 	if len(pods) == 0 {
 		result := make([][]string, 0, len(podSets))
 		cursor := 0
@@ -123,21 +160,20 @@ func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string,
 	podHints := make([]map[string]bool, len(pods))
 	podProfiles := make([]string, len(pods))
 	for i, pod := range pods {
-		pMeta := asMap(pod.Manifest["metadata"])
-		pAnns := asMap(pMeta["annotations"])
-		pLbls := asMap(pMeta["labels"])
 		hints := make(map[string]bool)
-		for _, v := range []string{
-			strings.TrimSpace(asString(pAnns["kueue.x-k8s.io/podset"])),
-			strings.TrimSpace(asString(pAnns["kueue.x-k8s.io/role-hash"])),
-			strings.TrimSpace(asString(pLbls["jobset.sigs.k8s.io/replicatedjob-name"])),
-		} {
-			if v != "" {
-				hints[v] = true
+		if pod.Manifest != nil {
+			for _, v := range []string{
+				strings.TrimSpace(pod.Manifest.Annotations["kueue.x-k8s.io/podset"]),
+				strings.TrimSpace(pod.Manifest.Annotations["kueue.x-k8s.io/role-hash"]),
+				strings.TrimSpace(pod.Manifest.Labels["jobset.sigs.k8s.io/replicatedjob-name"]),
+			} {
+				if v != "" {
+					hints[v] = true
+				}
 			}
 		}
 		podHints[i] = hints
-		podProfiles[i] = canonicalResourceProfileKeyStr(pod.ResourceRequest)
+		podProfiles[i] = schema.CanonicalResourceProfile(schema.ParseResourceStringMap(pod.ResourceRequest))
 	}
 
 	type psInfo struct {
@@ -147,15 +183,14 @@ func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string,
 	}
 	psInfos := make([]psInfo, len(podSets))
 	for i, ps := range podSets {
-		psName := asString(ps["name"])
+		psName := string(ps.Name)
 		if psName == "" {
 			psName = "main"
 		}
 		cnt := podSetCount(ps)
 		prof := ""
 		if cnt > 0 {
-			psSpec := asMap(asMap(ps["template"])["spec"])
-			prof = schema.CanonicalResourceProfile(schema.ExtractPodSpecResources(psSpec, false))
+			prof = schema.CanonicalResourceProfile(schema.ExtractTypedPodResources(&corev1.Pod{Spec: ps.Template.Spec}, false))
 		}
 		psInfos[i] = psInfo{name: psName, cnt: cnt, prof: prof}
 	}
@@ -221,67 +256,56 @@ func matchPodPlacementsForPodSets(podSets []map[string]any, placements []string,
 	return out
 }
 
-func podSetCount(ps map[string]any) int {
-	raw, ok := ps["count"]
-	if !ok || raw == nil {
-		return 1
+func podSetCount(ps kueuev1beta2.PodSet) int {
+	if ps.Count == 0 {
+		return 0
 	}
-	if v, exact := asIntExact(raw); exact {
-		if v == 0 {
-			return 0
-		}
-		return max(1, v)
-	}
-	return 1
+	return max(1, int(ps.Count))
 }
 
-func hasTopologyRequest(topoReq map[string]any) bool {
+func hasTopologyRequest(topoReq *kueuev1beta2.PodSetTopologyRequest) bool {
 	if topoReq == nil {
 		return false
 	}
-	return asString(topoReq["required"]) != "" ||
-		asString(topoReq["preferred"]) != "" ||
-		asBool(topoReq["unconstrained"]) ||
-		asString(topoReq["podSetSliceRequiredTopology"]) != ""
+	return (topoReq.Required != nil && *topoReq.Required != "") ||
+		(topoReq.Preferred != nil && *topoReq.Preferred != "") ||
+		(topoReq.Unconstrained != nil && *topoReq.Unconstrained) ||
+		(topoReq.PodSetSliceRequiredTopology != nil && *topoReq.PodSetSliceRequiredTopology != "")
 }
 
 type buildPSAOptions struct {
-	WLSpec               map[string]any
-	CQDoc                map[string]any
+	WLSpec               kueuev1beta2.WorkloadSpec
+	CQDoc                *kueuev1beta2.ClusterQueue
 	Bundle               *ScenarioBundle
 	Placements           []string
-	ScrapedPSAs          []map[string]any
+	ScrapedPSAs          []kueuev1beta2.PodSetAssignment
 	DelayedTopologyReady bool
-	OverrideTASByPS      map[string]map[string]any
+	OverrideTASByPS      map[string]*kueuev1beta2.TopologyAssignment
 	Pods                 []InitialPodSpec
 	Catalog              *clusterResourceCatalog
 }
 
-func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]map[string]any) {
+func buildPodSetAssignments(opts buildPSAOptions) ([]kueuev1beta2.PodSetAssignment, map[string]*kueuev1beta2.TopologyAssignment) {
 	cat := opts.Catalog
 	if cat == nil {
 		cat = buildClusterResourceCatalog(opts.Bundle)
 	}
 	coveredToFlavors, allCQFlavors := extractCQResourceGroupFlavors(opts.CQDoc)
 
-	scrapedByName := make(map[string]map[string]any)
-	for _, s := range opts.ScrapedPSAs {
-		if n := asString(s["name"]); n != "" {
-			scrapedByName[n] = s
+	scrapedByName := make(map[string]*kueuev1beta2.PodSetAssignment, len(opts.ScrapedPSAs))
+	for i := range opts.ScrapedPSAs {
+		if n := string(opts.ScrapedPSAs[i].Name); n != "" {
+			scrapedByName[n] = &opts.ScrapedPSAs[i]
 		}
 	}
-	var podSets []map[string]any
-	for _, rawPS := range asSlice(opts.WLSpec["podSets"]) {
-		if ps := asMap(rawPS); ps != nil {
-			podSets = append(podSets, ps)
-		}
-	}
+	podSets := opts.WLSpec.PodSets
 	matchedPlacements := matchPodPlacementsForPodSets(podSets, opts.Placements, opts.Pods)
 
-	outPSAs := make([]map[string]any, 0, len(podSets))
-	taByPS := make(map[string]map[string]any)
-	for idx, ps := range podSets {
-		psName := asString(ps["name"])
+	outPSAs := make([]kueuev1beta2.PodSetAssignment, 0, len(podSets))
+	taByPS := make(map[string]*kueuev1beta2.TopologyAssignment)
+	for idx := range podSets {
+		ps := podSets[idx]
+		psName := string(ps.Name)
 		if psName == "" {
 			psName = "main"
 		}
@@ -292,13 +316,13 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 				validPlacements = append(validPlacements, p)
 			}
 		}
-		var sampleNode map[string]any
+		var sampleNode *corev1.Node
 		if len(validPlacements) > 0 {
 			sampleNode = cat.NodesByName[validPlacements[0]]
 		}
 
-		psPodSpec := asMap(asMap(ps["template"])["spec"])
-		reqs := formatRequestQuantities(schema.ExtractPodSpecResources(psPodSpec, false))
+		psPodSpec := &podSets[idx].Template.Spec
+		reqs := formatRequestQuantities(schema.ExtractTypedPodResources(&corev1.Pod{Spec: *psPodSpec}, false))
 		if _, coveredPods := coveredToFlavors["pods"]; coveredPods {
 			if _, hasPods := reqs["pods"]; !hasPods {
 				reqs["pods"] = "1"
@@ -308,15 +332,18 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 
 		sPSA := scrapedByName[psName]
 		if sPSA == nil && len(opts.ScrapedPSAs) == 1 {
-			sPSA = opts.ScrapedPSAs[0]
+			sPSA = &opts.ScrapedPSAs[0]
 		}
-		rawScrapedFlvs := asMap(sPSA["flavors"])
+		var rawScrapedFlvs map[corev1.ResourceName]kueuev1beta2.ResourceFlavorReference
+		if sPSA != nil {
+			rawScrapedFlvs = sPSA.Flavors
+		}
 
 		entry := buildPodSetAssignmentEntry(
 			psName, cnt, targetRes, reqs,
 			coveredToFlavors, allCQFlavors, cat.FlavorsByName, sampleNode, psPodSpec,
 			func(res string, cands []string) string {
-				scrapedFlv := asString(rawScrapedFlvs[res])
+				scrapedFlv := string(rawScrapedFlvs[corev1.ResourceName(res)])
 				if scrapedFlv != "" && (len(cands) == 0 || slices.Contains(cands, scrapedFlv)) && flavorFitsNode(sampleNode, cat.FlavorsByName[scrapedFlv], psPodSpec) {
 					return scrapedFlv
 				}
@@ -324,12 +351,12 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 			},
 		)
 		psa := entry.PSA
-		hasTopoReq := hasTopologyRequest(asMap(ps["topologyRequest"]))
-		var assignment map[string]any
+		hasTopoReq := hasTopologyRequest(ps.TopologyRequest)
+		var assignment *kueuev1beta2.TopologyAssignment
 		fromOverride := false
 		computedHere := false
 		if ov, ok := opts.OverrideTASByPS[psName]; ok && ov != nil {
-			assignment = deepCopyMap(ov)
+			assignment = ov.DeepCopy()
 			fromOverride = true
 		} else if topoDoc, hasTopo := cat.TopologiesByName[entry.TASTopology]; hasTopo && cnt > 0 && len(validPlacements) == cnt && hasTopoReq {
 			allKnown := true
@@ -343,17 +370,17 @@ func buildPodSetAssignments(opts buildPSAOptions) ([]map[string]any, map[string]
 				assignment = schema.BuildTopologyAssignment(validPlacements, extractTopologyLevels(topoDoc), cat.NodesByName)
 				computedHere = true
 			}
-		} else if sPSA != nil && asMap(sPSA["topologyAssignment"]) != nil && hasTopoReq {
-			assignment = deepCopyMap(asMap(sPSA["topologyAssignment"]))
+		} else if sPSA != nil && sPSA.TopologyAssignment != nil && hasTopoReq {
+			assignment = sPSA.TopologyAssignment.DeepCopy()
 		}
 		if assignment != nil {
-			psa["topologyAssignment"] = assignment
+			psa.TopologyAssignment = assignment
 			if !fromOverride {
 				taByPS[psName] = assignment
 			}
 		}
 		if opts.DelayedTopologyReady && (assignment != nil || (hasTopoReq && !computedHere)) {
-			psa["delayedTopologyRequest"] = "Ready"
+			psa.DelayedTopologyRequest = ptr.To(kueuev1beta2.DelayedTopologyRequestStateReady)
 		}
 		outPSAs = append(outPSAs, psa)
 	}

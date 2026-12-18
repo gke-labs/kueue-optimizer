@@ -16,10 +16,11 @@ package scenarioreadme
 
 import (
 	"maps"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -114,27 +115,20 @@ func handleWorkflowDeletedEvent(
 	}
 }
 
-func parsePriorityAnnotation(annotations map[string]any) (int, bool) {
-	rawPrio, exists := annotations["kueue-optimizer.gke.io/priority"]
-	if !exists || rawPrio == nil {
+func parsePriorityAnnotation(annotations map[string]string) (int, bool) {
+	rawPrio := strings.TrimSpace(annotations["kueue-optimizer.gke.io/priority"])
+	if rawPrio == "" {
 		return 0, false
 	}
-	if f, ok := schema.AsFloat64(rawPrio); ok {
-		if !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return int(f), true
-		}
-		return 0, false
-	}
-	if s, ok := rawPrio.(string); ok {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return int(f), true
-		}
+	if f, ok := schema.ParseFloat64(rawPrio); ok {
+		return int(f), true
 	}
 	return 0, false
 }
 
 func extractWorkflowPriority(
-	obj, labels, annotations map[string]any,
+	obj *unstructured.Unstructured,
+	labels, annotations map[string]string,
 	prioMaps priorityValueMaps,
 	kind string,
 ) (name string, val int, prioKind string, explicit bool) {
@@ -157,9 +151,9 @@ func extractWorkflowPriority(
 	// Prefer active pod templates (Replicas > 0) before falling back to zero-replica templates.
 	k8sPCName := ""
 	fallbackK8sPCName := ""
-	for _, tpl := range schema.IterWorkflowPodTemplates(obj, kind) {
-		pSpec := schema.AsMap(tpl.Template["spec"])
-		if s := strings.TrimSpace(schema.AsString(pSpec["priorityClassName"])); s != "" {
+	for _, tpl := range schema.IterWorkflowPodTemplates(obj.Object, kind) {
+		pc, _, _ := unstructured.NestedString(tpl.Template, "spec", "priorityClassName")
+		if s := strings.TrimSpace(pc); s != "" {
 			if tpl.Replicas > 0 {
 				k8sPCName = s
 				break
@@ -193,47 +187,43 @@ func extractWorkflowPriority(
 }
 
 func extractReplicaCounts(
-	obj, pl map[string]any,
+	obj *unstructured.Unstructured,
+	pl schema.WorkflowPayload,
 	kind string,
 	perPodReqs map[string]float64,
 ) (*int, *int, map[string]float64) {
 	var desiredReplicas *int
 	if kind == "Deployment" || kind == "StatefulSet" || kind == "ReplicaSet" {
-		rawRep := schema.AsMap(obj["spec"])["replicas"]
 		rep := 1
-		if rawRep != nil {
-			if n, ok := schema.AsInt(rawRep); ok {
-				if n < 0 {
-					n = 0
-				}
-				rep = n
-			}
+		if n, ok := nestedInt(obj, "spec", "replicas"); ok {
+			rep = max(0, n)
 		}
 		desiredReplicas = &rep
-		if len(perPodReqs) == 0 {
-			perPodReqs = schema.ExtractPodSpecResources(schema.AsMap(schema.AsMap(schema.AsMap(obj["spec"])["template"])["spec"]), false)
+		if len(perPodReqs) == 0 && obj != nil {
+			if pSpec, ok, _ := unstructured.NestedMap(obj.Object, "spec", "template", "spec"); ok {
+				perPodReqs = schema.ExtractPodSpecResources(pSpec, false)
+			}
 		}
 	}
 	var readyReplicas *int
-	if kind == "Deployment" && pl["readyReplicas"] != nil {
-		if n, ok := schema.AsInt(pl["readyReplicas"]); ok {
-			if n < 0 {
-				n = 0
-			}
-			readyReplicas = &n
-		}
+	if kind == "Deployment" && pl.ReadyReplicas != nil {
+		n := max(0, int(*pl.ReadyReplicas))
+		readyReplicas = &n
 	}
 	return desiredReplicas, readyReplicas, perPodReqs
 }
 
-func extractDurationHints(obj map[string]any) (*float64, *float64, *float64, float64) {
+func extractDurationHints(obj *unstructured.Unstructured) (*float64, *float64, *float64, float64) {
 	var annDur *float64
 	fallbackDur := schema.DefaultFallbackExecSec
-	if v, ok := schema.ExtractExistingPodExecSeconds(obj); ok {
+	if obj == nil {
+		return nil, nil, nil, fallbackDur
+	}
+	if v, ok := schema.ExtractExistingPodExecSeconds(obj.Object); ok {
 		annDur = &v
 		fallbackDur = v
 	}
-	wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(obj)
+	wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(obj.Object)
 	return annDur, wfTrueDur, wfMult, fallbackDur
 }
 
@@ -251,8 +241,8 @@ type buildWorkloadParams struct {
 	totalPods        int
 	totalRequests    map[string]float64
 	perPodRequests   map[string]float64
-	annotations      map[string]any
-	labels           map[string]any
+	annotations      map[string]string
+	labels           map[string]string
 	incarnationIndex int
 	podSetShapes     []schema.PodSetShape
 	creationEpoch    *float64
@@ -333,7 +323,7 @@ func prioritySourceRank(explicit bool, prioKind string) int {
 	}
 }
 
-func parsePodGroupTotalCount(annotations, labels map[string]any) *int {
+func parsePodGroupTotalCount(annotations, labels map[string]string) *int {
 	pgTotRaw := strings.TrimSpace(firstNonEmpty(
 		annotations["kueue.x-k8s.io/pod-group-total-count"],
 		labels["kueue.x-k8s.io/pod-group-total-count"],
@@ -362,7 +352,7 @@ func handlePodGroupMemberEvent(
 	totalPods int,
 	totalReqs, perPodReqs map[string]float64,
 	podSetShapes []schema.PodSetShape,
-	annotations, labels map[string]any,
+	annotations, labels map[string]string,
 	annDur, wfTrueDur, wfMult *float64,
 	fallbackDur float64,
 ) error {

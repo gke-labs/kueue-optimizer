@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -274,58 +273,4 @@ func (w *WorkloadExecutionInfo) ResolvedDurationSec(defaultSec float64, opts *Re
 		effMult = 1.0
 	}
 	return basePartial * effMult, nil
-}
-
-func asString(v any) string {
-	if v == nil {
-		return ""
-	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	if b, ok := v.(bool); ok && !b {
-		return ""
-	}
-	return fmt.Sprint(v)
-}
-
-func asInt(v any) (int, bool) {
-	if n, ok := AsInt(v); ok {
-		return n, true
-	}
-	if s, ok := v.(string); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
-			return n, true
-		}
-	}
-	return 0, false
-}
-
-func asFloat(v any) (float64, bool) {
-	if f, ok := AsFloat64(v); ok {
-		return f, true
-	}
-	if s, ok := v.(string); ok {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			return f, true
-		}
-	}
-	return 0, false
-}
-
-func isTruthy(v any) bool {
-	if v == nil {
-		return false
-	}
-	switch x := v.(type) {
-	case bool:
-		return x
-	case string:
-		return x != ""
-	default:
-		if f, ok := rawNumericToFloat(v); ok {
-			return f != 0
-		}
-		return true
-	}
 }

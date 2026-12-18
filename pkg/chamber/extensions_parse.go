@@ -23,6 +23,11 @@ import (
 	"slices"
 	"strings"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -58,7 +63,7 @@ func isManifestExtension(path string) bool {
 	return ext == ".yaml" || ext == ".yml" || ext == ".json"
 }
 
-func loadManifestPath(baseDir string, relStr string, fieldName string) ([]map[string]any, error) {
+func loadManifestPath(baseDir string, relStr string, fieldName string) ([]*unstructured.Unstructured, error) {
 	if strings.TrimSpace(relStr) == "" {
 		return nil, fmt.Errorf("%s entries must be non-empty relative file or directory paths", fieldName)
 	}
@@ -92,7 +97,7 @@ func loadManifestPath(baseDir string, relStr string, fieldName string) ([]map[st
 		files = []string{target}
 	}
 
-	var docs []map[string]any
+	var docs []*unstructured.Unstructured
 	for _, fpath := range files {
 		rawBytes, rErr := os.ReadFile(fpath)
 		if rErr != nil {
@@ -103,7 +108,7 @@ func loadManifestPath(baseDir string, relStr string, fieldName string) ([]map[st
 			return nil, fmt.Errorf("failed to parse YAML/JSON in %q: %w", fpath, pErr)
 		}
 		for idx, doc := range parsed {
-			if strings.TrimSpace(schema.AnyToString(doc["kind"])) == "" || strings.TrimSpace(schema.AnyToString(doc["apiVersion"])) == "" {
+			if strings.TrimSpace(schema.FormatScalar(doc.Object["kind"])) == "" || strings.TrimSpace(schema.FormatScalar(doc.Object["apiVersion"])) == "" {
 				return nil, fmt.Errorf("%s document #%d: missing 'apiVersion' or 'kind'", fpath, idx)
 			}
 			docs = append(docs, doc)
@@ -112,11 +117,11 @@ func loadManifestPath(baseDir string, relStr string, fieldName string) ([]map[st
 	return docs, nil
 }
 
-func loadManifestList(baseDir string, entries []string, fieldName string) ([]map[string]any, error) {
+func loadManifestList(baseDir string, entries []string, fieldName string) ([]*unstructured.Unstructured, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	var out []map[string]any
+	var out []*unstructured.Unstructured
 	for _, entry := range entries {
 		loaded, err := loadManifestPath(baseDir, entry, fieldName)
 		if err != nil {
@@ -249,28 +254,49 @@ func parseMetricsTargets(extName string, rawMetrics []rawExtensionMetricsEntry) 
 	return targets, nil
 }
 
-func extractVirtualWebhookServices(docs []map[string]any, extName string) ([]VirtualWebhookService, error) {
+type webhookServiceRefProbe struct {
+	Namespace any `json:"namespace"`
+	Name      any `json:"name"`
+}
+
+type webhookConfigProbe struct {
+	Webhooks []struct {
+		ClientConfig struct {
+			Service *webhookServiceRefProbe `json:"service"`
+		} `json:"clientConfig"`
+	} `json:"webhooks"`
+}
+
+func extractVirtualWebhookServices(docs []*unstructured.Unstructured, extName string) ([]VirtualWebhookService, error) {
 	var out []VirtualWebhookService
 	seen := make(map[VirtualWebhookService]bool)
 	for _, doc := range docs {
-		kind := schema.AsString(doc["kind"])
+		if doc == nil {
+			continue
+		}
+		kind := doc.GetKind()
 		if kind != "ValidatingWebhookConfiguration" && kind != "MutatingWebhookConfiguration" {
 			continue
 		}
-		whCfgName := schema.MetaName(doc)
+		whCfgName := doc.GetName()
 		if whCfgName == "" {
 			whCfgName = "<unnamed>"
 		}
-		for _, wh := range schema.SliceOfMaps(doc["webhooks"]) {
-			svcCfg := schema.AsMap(schema.AsMap(wh["clientConfig"])["service"])
+		// Decode only clientConfig.service so non-base64 caBundle placeholders do not fail decoding.
+		probe, err := schema.FromUnstructured[webhookConfigProbe](doc)
+		if err != nil || probe == nil {
+			continue
+		}
+		for _, wh := range probe.Webhooks {
+			svcCfg := wh.ClientConfig.Service
 			if svcCfg == nil {
 				continue
 			}
-			ns, err := schema.ValidateDNSLabel(schema.AnyToString(svcCfg["namespace"]), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.namespace", extName, kind, whCfgName))
+			ns, err := schema.ValidateDNSLabel(schema.FormatScalar(svcCfg.Namespace), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.namespace", extName, kind, whCfgName))
 			if err != nil {
 				return nil, err
 			}
-			name, err := schema.ValidateDNSLabel(schema.AnyToString(svcCfg["name"]), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.name", extName, kind, whCfgName))
+			name, err := schema.ValidateDNSLabel(schema.FormatScalar(svcCfg.Name), fmt.Sprintf("extension '%s' %s/%s clientConfig.service.name", extName, kind, whCfgName))
 			if err != nil {
 				return nil, err
 			}
@@ -284,7 +310,7 @@ func extractVirtualWebhookServices(docs []map[string]any, extName string) ([]Vir
 	return out, nil
 }
 
-func validateAndNormalizeHostDocs(extName string, hostDocs []map[string]any, hasCRDs, hasBootstrap bool) ([]map[string]any, []string, []string, error) {
+func validateAndNormalizeHostDocs(extName string, hostDocs []*unstructured.Unstructured, hasCRDs, hasBootstrap bool) ([]*unstructured.Unstructured, []string, []string, error) {
 	reservedCtrNames := map[string]bool{}
 	if hasCRDs {
 		reservedCtrNames[extCRDApplyInitContainer] = true
@@ -294,17 +320,18 @@ func validateAndNormalizeHostDocs(extName string, hostDocs []map[string]any, has
 		reservedCtrNames[extBootstrapInitContainer] = true
 	}
 
-	normalized := make([]map[string]any, 0, len(hostDocs))
+	normalized := make([]*unstructured.Unstructured, 0, len(hostDocs))
 	var depNames, svcNames []string
 
 	for _, doc := range hostDocs {
-		cp := schema.DeepCopyMap(doc)
-		kind := schema.AnyToString(cp["kind"])
-		meta := schema.AsMap(cp["metadata"])
-		if meta == nil {
+		cp := schema.CloneUnstructured(doc)
+		kind := schema.FormatScalar(cp.Object["kind"])
+		rawMeta, hasMeta, _ := unstructured.NestedFieldNoCopy(cp.Object, "metadata")
+		meta := schema.AsMap(rawMeta)
+		if !hasMeta || meta == nil {
 			return nil, nil, nil, fmt.Errorf("extension %q: host %s metadata must be a mapping", extName, kind)
 		}
-		objName, err := schema.ValidateDNSSubdomain(schema.AnyToString(meta["name"]), fmt.Sprintf("extension '%s' host %s metadata.name", extName, kind))
+		objName, err := schema.ValidateDNSSubdomain(schema.FormatScalar(meta["name"]), fmt.Sprintf("extension '%s' host %s metadata.name", extName, kind))
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -328,8 +355,7 @@ func validateAndNormalizeHostDocs(extName string, hostDocs []map[string]any, has
 		if kind == "ConfigMap" && hasBootstrap && objName == fmt.Sprintf("ext-%s-bootstrap", extName) {
 			return nil, nil, nil, fmt.Errorf("extension %q: host ConfigMap/%s collides with generated bootstrap ConfigMap %q", extName, objName, objName)
 		}
-		delete(meta, "namespace")
-		cp["metadata"] = meta
+		unstructured.RemoveNestedField(cp.Object, "metadata", "namespace")
 
 		switch kind {
 		case "Deployment":
@@ -337,37 +363,49 @@ func validateAndNormalizeHostDocs(extName string, hostDocs []map[string]any, has
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			spec := schema.AsMap(cp["spec"])
-			if spec == nil {
+			if rawSpec, ok, _ := unstructured.NestedFieldNoCopy(cp.Object, "spec"); !ok || schema.AsMap(rawSpec) == nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s is missing spec", extName, depName)
 			}
-			tpl := schema.AsMap(spec["template"])
-			if tpl == nil {
+			if rawTpl, ok, _ := unstructured.NestedFieldNoCopy(cp.Object, "spec", "template"); !ok || schema.AsMap(rawTpl) == nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s is missing spec.template", extName, depName)
 			}
-			podSpec := schema.AsMap(tpl["spec"])
-			if podSpec == nil {
+			if rawPodSpec, ok, _ := unstructured.NestedFieldNoCopy(cp.Object, "spec", "template", "spec"); !ok || schema.AsMap(rawPodSpec) == nil {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s is missing spec.template.spec", extName, depName)
 			}
-			delete(podSpec, "serviceAccountName")
-			delete(podSpec, "serviceAccount")
-			podSpec["automountServiceAccountToken"] = false
-			if len(schema.AsSlice(podSpec["containers"])) == 0 {
+			dep, err := schema.FromUnstructured[appsv1.Deployment](cp)
+			if err != nil || dep == nil {
+				return nil, nil, nil, fmt.Errorf("extension %q: decode Deployment/%s: %w", extName, depName, err)
+			}
+			dep.Spec.Template.Spec.ServiceAccountName = ""
+			dep.Spec.Template.Spec.DeprecatedServiceAccount = ""
+			dep.Spec.Template.Spec.AutomountServiceAccountToken = ptr.To(false)
+			if len(dep.Spec.Template.Spec.Containers) == 0 {
 				return nil, nil, nil, fmt.Errorf("extension %q: Deployment/%s must define at least one container", extName, depName)
 			}
 			if len(reservedCtrNames) > 0 {
-				for _, ctrKey := range []string{"containers", "initContainers"} {
-					for _, ctr := range schema.SliceOfMaps(podSpec[ctrKey]) {
-						ctrName := strings.TrimSpace(schema.AnyToString(ctr["name"]))
+				for _, group := range []struct {
+					key  string
+					list []corev1.Container
+				}{
+					{"containers", dep.Spec.Template.Spec.Containers},
+					{"initContainers", dep.Spec.Template.Spec.InitContainers},
+				} {
+					for i := range group.list {
+						ctrName := strings.TrimSpace(group.list[i].Name)
 						if reservedCtrNames[ctrName] {
 							return nil, nil, nil, fmt.Errorf(
 								"extension %q: Deployment/%s %s entry %q collides with generated extension initContainer name %q",
-								extName, depName, ctrKey, ctrName, ctrName,
+								extName, depName, group.key, ctrName, ctrName,
 							)
 						}
 					}
 				}
 			}
+			updated, err := deploymentToUnstructured(dep)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("extension %q: encode Deployment/%s: %w", extName, depName, err)
+			}
+			cp = updated
 			depNames = append(depNames, depName)
 		case "Service":
 			svcName, err := schema.ValidateDNSLabel(objName, fmt.Sprintf("extension '%s' Service metadata.name", extName))
@@ -456,22 +494,41 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 		parsed = append(parsed, ov)
 	}
 
+	type decodedDep struct {
+		extIdx int
+		docIdx int
+		ext    *ChamberExtension
+		dep    *appsv1.Deployment
+		dirty  bool
+	}
 	clonedExts := make([]*ChamberExtension, len(extensions))
-	var availableTargets []string
+	var (
+		allDeps          []*decodedDep
+		availableTargets []string
+	)
 	for i, ext := range extensions {
 		cp := *ext
-		cp.HostDocs = make([]map[string]any, len(ext.HostDocs))
+		cp.HostDocs = make([]*unstructured.Unstructured, len(ext.HostDocs))
 		for j, d := range ext.HostDocs {
-			cp.HostDocs[j] = schema.DeepCopyMap(d)
-			if schema.AsString(d["kind"]) == "Deployment" {
-				depName := schema.MetaName(d)
-				podSpec := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])
-				for _, key := range []string{"containers", "initContainers"} {
-					for _, ctr := range schema.SliceOfMaps(podSpec[key]) {
-						if cName := schema.AnyToString(ctr["name"]); cName != "" {
-							availableTargets = append(availableTargets, fmt.Sprintf("%s:%s/%s", ext.Name, depName, cName))
-						}
-					}
+			if d != nil {
+				cp.HostDocs[j] = schema.CloneUnstructured(d)
+			}
+			if d == nil || d.GetKind() != "Deployment" {
+				continue
+			}
+			dep, err := schema.FromUnstructured[appsv1.Deployment](d)
+			if err != nil || dep == nil {
+				return nil, fmt.Errorf("extension %q: decode Deployment/%s: %w", ext.Name, d.GetName(), err)
+			}
+			allDeps = append(allDeps, &decodedDep{extIdx: i, docIdx: j, ext: &cp, dep: dep})
+			for k := range dep.Spec.Template.Spec.Containers {
+				if cName := dep.Spec.Template.Spec.Containers[k].Name; cName != "" {
+					availableTargets = append(availableTargets, fmt.Sprintf("%s:%s/%s", ext.Name, dep.Name, cName))
+				}
+			}
+			for k := range dep.Spec.Template.Spec.InitContainers {
+				if cName := dep.Spec.Template.Spec.InitContainers[k].Name; cName != "" {
+					availableTargets = append(availableTargets, fmt.Sprintf("%s:%s/%s", ext.Name, dep.Name, cName))
 				}
 			}
 		}
@@ -481,33 +538,27 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 	}
 
 	type matchEntry struct {
-		ext *ChamberExtension
-		dep string
-		ctr map[string]any
+		dd  *decodedDep
+		ctr *corev1.Container
 	}
 	for _, ov := range parsed {
 		var matches []matchEntry
-		for _, ext := range clonedExts {
-			if ov.ExtensionName != "" && ext.Name != ov.ExtensionName {
+		for _, dd := range allDeps {
+			if ov.ExtensionName != "" && dd.ext.Name != ov.ExtensionName {
 				continue
 			}
-			for _, doc := range ext.HostDocs {
-				if schema.AsString(doc["kind"]) != "Deployment" {
-					continue
-				}
-				depName := schema.MetaName(doc)
-				if depName != ov.DeploymentName {
-					continue
-				}
-				podSpec := schema.AsMap(schema.AsMap(schema.AsMap(doc["spec"])["template"])["spec"])
-				for _, key := range []string{"containers", "initContainers"} {
-					for _, ctr := range schema.SliceOfMaps(podSpec[key]) {
-						cName := schema.AnyToString(ctr["name"])
-						if ov.ContainerName != "" && cName != ov.ContainerName {
-							continue
-						}
-						matches = append(matches, matchEntry{ext: ext, dep: depName, ctr: ctr})
+			if dd.dep.Name != ov.DeploymentName {
+				continue
+			}
+			for _, list := range [][]corev1.Container{
+				dd.dep.Spec.Template.Spec.Containers,
+				dd.dep.Spec.Template.Spec.InitContainers,
+			} {
+				for k := range list {
+					if ov.ContainerName != "" && list[k].Name != ov.ContainerName {
+						continue
 					}
+					matches = append(matches, matchEntry{dd: dd, ctr: &list[k]})
 				}
 			}
 		}
@@ -521,13 +572,24 @@ func ApplyExtensionImageOverrides(extensions []*ChamberExtension, rawOverrides [
 		if len(matches) > 1 {
 			cands := make([]string, len(matches))
 			for i, m := range matches {
-				cands[i] = fmt.Sprintf("%s:%s/%s", m.ext.Name, m.dep, schema.AnyToString(m.ctr["name"]))
+				cands[i] = fmt.Sprintf("%s:%s/%s", m.dd.ext.Name, m.dd.dep.Name, m.ctr.Name)
 			}
 			return nil, fmt.Errorf("--extension-image target for deployment %q is ambiguous; disambiguate with EXT:DEPLOYMENT/CONTAINER (%s)", ov.DeploymentName, strings.Join(cands, ", "))
 		}
 		m := matches[0]
-		m.ctr["image"] = ov.Image
-		m.ext.OverriddenContainers[[2]string{m.dep, schema.AnyToString(m.ctr["name"])}] = true
+		m.ctr.Image = ov.Image
+		m.dd.dirty = true
+		m.dd.ext.OverriddenContainers[[2]string{m.dd.dep.Name, m.ctr.Name}] = true
+	}
+	for _, dd := range allDeps {
+		if !dd.dirty {
+			continue
+		}
+		updated, err := deploymentToUnstructured(dd.dep)
+		if err != nil {
+			return nil, fmt.Errorf("extension %q: encode Deployment/%s: %w", dd.ext.Name, dd.dep.Name, err)
+		}
+		clonedExts[dd.extIdx].HostDocs[dd.docIdx] = updated
 	}
 	return clonedExts, nil
 }

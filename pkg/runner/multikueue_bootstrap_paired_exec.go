@@ -21,10 +21,35 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+func mkListPodsNoRetry(ctx context.Context, client *k8sclient.ChamberClient, ns string) (*corev1.PodList, error) {
+	if client == nil || client.Clientset() == nil {
+		return nil, fmt.Errorf("chamber clientset is nil")
+	}
+	coreAPI := client.Clientset().CoreV1()
+	if rc := coreAPI.RESTClient(); rc != nil {
+		out := &corev1.PodList{}
+		req := rc.Get()
+		if ns != "" {
+			req = req.Namespace(ns)
+		}
+		if err := req.Resource("pods").VersionedParams(&metav1.ListOptions{}, metav1.ParameterCodec).MaxRetries(0).Do(ctx).Into(out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	return coreAPI.Pods(ns).List(ctx, metav1.ListOptions{})
+}
 
 func discoverPartialHeldPods(ctx context.Context, client *k8sclient.ChamberClient, items []*t0Link) [][2]string {
 	if client == nil || len(items) == 0 {
@@ -43,26 +68,24 @@ func discoverPartialHeldPods(ctx context.Context, client *k8sclient.ChamberClien
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	scanCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
+	scanCtx, cancel := k8sclient.WithFastFailTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
 	defer cancel()
-	reqOpts := k8sclient.FastFailRequestOptions(10 * time.Second)
 	var partial [][2]string
 	for _, ns := range sortedMapKeys(nsSet) {
 		if scanCtx.Err() != nil {
 			break
 		}
-		pods, err := client.ListItems(scanCtx, fmt.Sprintf("/api/v1/namespaces/%s/pods", ns), reqOpts)
-		if err != nil {
+		podList, err := mkListPodsNoRetry(scanCtx, client, ns)
+		if err != nil || podList == nil {
 			continue
 		}
-		for _, pod := range pods {
-			meta := asMap(pod["metadata"])
-			if meta == nil || meta["deletionTimestamp"] != nil {
+		for i := range podList.Items {
+			pod := &podList.Items[i]
+			if pod.DeletionTimestamp != nil || pod.Name == "" {
 				continue
 			}
-			pn := asString(meta["name"])
-			if pn != "" && strings.EqualFold(asString(asMap(meta["annotations"])[T0CompletionHoldAnnotation]), "true") {
-				partial = append(partial, [2]string{ns, pn})
+			if strings.EqualFold(pod.Annotations[T0CompletionHoldAnnotation], "true") {
+				partial = append(partial, [2]string{ns, pod.Name})
 			}
 		}
 	}
@@ -93,22 +116,24 @@ func bootstrapWorkerT0Links(
 	workloadPairs := make([]k8sclient.PreAdmittedWorkload, 0, len(items))
 	type finalStatusEntry struct {
 		it     *t0Link
-		status map[string]any
+		status kueuev1beta2.WorkloadStatus
 	}
 	var finalStatuses []finalStatusEntry
-	parentDocs := make([]map[string]any, 0, len(items))
+	parentDocs := make([]*unstructured.Unstructured, 0, len(items))
 
 	for _, it := range items {
 		srcIWL := it.Link.SourceIWL()
-		wlSpec := deepCopyMap(asMap(it.MgrWorkload["spec"]))
-		if wlSpec == nil {
-			wlSpec = make(map[string]any)
+		var wlSpec kueuev1beta2.WorkloadSpec
+		var mgrLabels map[string]string
+		if it.MgrWorkload != nil {
+			wlSpec = *it.MgrWorkload.Spec.DeepCopy()
+			mgrLabels = it.MgrWorkload.Labels
 		}
 		var cqCands []string
 		if it.Link.WorkerIWL != nil && it.Link.WorkerIWL.ClusterQueueName != "" {
 			cqCands = append(cqCands, it.Link.WorkerIWL.ClusterQueueName)
 		}
-		if wlLQ := asString(wlSpec["queueName"]); wlLQ != "" {
+		if wlLQ := string(wlSpec.QueueName); wlLQ != "" {
 			if m := cat.LQToCQ[[2]string{it.Namespace(), wlLQ}]; m != "" {
 				cqCands = append(cqCands, m)
 			}
@@ -134,19 +159,21 @@ func bootstrapWorkerT0Links(
 		})
 		it.TopologyAssignments = taByPS
 
-		labels := copyStringAnyMap(asMap(asMap(it.MgrWorkload["metadata"])["labels"]))
+		labels := copyStringMap(mgrLabels)
 		delete(labels, "kueue.x-k8s.io/job-uid")
 		labels[multiKueueOriginLabel] = it.Link.Origin
-		wlDoc := map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "Workload",
-			"metadata": map[string]any{
-				"name":       it.WorkloadName(),
-				"namespace":  it.Namespace(),
-				"labels":     labels,
-				"finalizers": []any{"kueue.x-k8s.io/resource-in-use"},
+		wlDoc := &kueuev1beta2.Workload{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+				Kind:       "Workload",
 			},
-			"spec": wlSpec,
+			ObjectMeta: metav1.ObjectMeta{
+				Name:       it.WorkloadName(),
+				Namespace:  it.Namespace(),
+				Labels:     labels,
+				Finalizers: []string{kueuev1beta2.ResourceInUseFinalizerName},
+			},
+			Spec: wlSpec,
 		}
 		workloadPairs = append(workloadPairs, k8sclient.PreAdmittedWorkload{
 			Workload: wlDoc,
@@ -163,17 +190,12 @@ func bootstrapWorkerT0Links(
 		if it.IsFinite() && (it.Kind == "Job" || it.Kind == "JobSet") {
 			heldTemplateWLKeys[[2]string{it.Namespace(), it.WorkloadName()}] = true
 		}
-		it.WorkerParentName = schema.MetaName(parent)
+		it.WorkerParentName = parent.GetName()
 		if it.WorkerParentName == "" {
 			it.WorkerParentName = it.Name
 		}
 
-		var wlPodSets []map[string]any
-		for _, rawPS := range asSlice(wlSpec["podSets"]) {
-			if ps := asMap(rawPS); ps != nil {
-				wlPodSets = append(wlPodSets, ps)
-			}
-		}
+		wlPodSets := wlSpec.PodSets
 		matchedByPS := matchPodPlacementsForPodSets(wlPodSets, podPlacements(srcIWL), srcIWL.Pods)
 		placementsByPS := make(map[string][]string, len(wlPodSets))
 		skipPinPS := make(map[string]bool)
@@ -181,12 +203,12 @@ func bootstrapWorkerT0Links(
 			skipPinPS[psN] = true
 		}
 		for i, ps := range wlPodSets {
-			psN := asString(ps["name"])
+			psN := string(ps.Name)
 			if psN == "" {
 				psN = "main"
 			}
 			placementsByPS[psN] = matchedByPS[i]
-			if hasTopologyRequest(asMap(ps["topologyRequest"])) {
+			if hasTopologyRequest(ps.TopologyRequest) {
 				skipPinPS[psN] = true
 			}
 		}
@@ -208,11 +230,11 @@ func bootstrapWorkerT0Links(
 					hostSet := make(map[string]bool)
 					for _, p := range psPl {
 						nd, ok := cat.NodesByName[p]
-						if p == "" || !ok {
+						if p == "" || !ok || nd == nil {
 							allKnown = false
 							break
 						}
-						h := asString(asMap(asMap(nd["metadata"])["labels"])[hostnameLabel])
+						h := nd.Labels[hostnameLabel]
 						if h == "" {
 							h = p
 						}
@@ -225,7 +247,7 @@ func bootstrapWorkerT0Links(
 					psHosts = fallbackHosts
 				}
 				if len(psHosts) > 0 {
-					pinPodSpecToHosts(tpl.PodSpec, psHosts)
+					pinTemplateToHosts(tpl.Template, psHosts)
 				} else {
 					missingAny = true
 				}
@@ -275,7 +297,7 @@ func bootstrapWorkerT0Links(
 		}
 		return partial
 	}
-	if err := client.ApplyManifestsParallel(ctx, parentDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, parentDocs, 16, ""); err != nil {
 		return recordPartialHeld(), heldTemplateWLKeys, err
 	}
 
@@ -287,16 +309,16 @@ func bootstrapWorkerT0Links(
 	var heldPods [][2]string
 	var waitPodKeys [][2]string
 	for pos, it := range items {
-		for _, meta := range podsByItem[pos] {
-			pn := asString(meta["name"])
-			if pn == "" {
+		for _, pod := range podsByItem[pos] {
+			if pod == nil || pod.Name == "" {
 				continue
 			}
+			pn := pod.Name
 			waitPodKeys = append(waitPodKeys, [2]string{it.Namespace(), pn})
 			if it.IsFinite() {
-				anns := asMap(meta["annotations"])
-				if strings.EqualFold(asString(anns[T0CompletionHoldAnnotation]), "true") ||
-					(!strings.EqualFold(asString(anns[infiniteDurationAnnotation]), "true") && !strings.EqualFold(asString(anns[longRunningAnnotation]), "true")) {
+				anns := pod.Annotations
+				if strings.EqualFold(anns[T0CompletionHoldAnnotation], "true") ||
+					(!strings.EqualFold(anns[infiniteDurationAnnotation], "true") && !strings.EqualFold(anns[longRunningAnnotation], "true")) {
 					heldPods = append(heldPods, [2]string{it.Namespace(), pn})
 				}
 			}
@@ -325,19 +347,22 @@ func admitMgrT0Links(ctx context.Context, mgr *chamber.ChamberManager, mkBundle 
 	type prepared struct {
 		it          *t0Link
 		worker      string
-		nowStatus   map[string]any
-		finalStatus map[string]any
+		nowStatus   kueuev1beta2.WorkloadStatus
+		finalStatus *kueuev1beta2.WorkloadStatus
 	}
 	entries := make([]prepared, 0, len(items))
 	for _, it := range items {
 		mIWL := it.Link.ManagerIWL
 		worker := it.Link.WorkerClusterName
-		wlSpec := asMap(it.MgrWorkload["spec"])
+		var wlSpec kueuev1beta2.WorkloadSpec
+		if it.MgrWorkload != nil {
+			wlSpec = it.MgrWorkload.Spec
+		}
 		var cqCands []string
 		if mIWL.ClusterQueueName != "" {
 			cqCands = append(cqCands, mIWL.ClusterQueueName)
 		}
-		if wlLQ := asString(wlSpec["queueName"]); wlLQ != "" {
+		if wlLQ := string(wlSpec.QueueName); wlLQ != "" {
 			if m := cat.LQToCQ[[2]string{it.Namespace(), wlLQ}]; m != "" {
 				cqCands = append(cqCands, m)
 			}
@@ -348,8 +373,8 @@ func admitMgrT0Links(ctx context.Context, mgr *chamber.ChamberManager, mkBundle 
 			}
 		}
 		effCQName, cqDoc := resolveCQFromCatalog(cat, cqCands)
-		if n := schema.MetaName(cqDoc); n != "" {
-			effCQName = n
+		if cqDoc != nil && cqDoc.Name != "" {
+			effCQName = cqDoc.Name
 		}
 		if effCQName == "" {
 			effCQName = mIWL.ClusterQueueName
@@ -365,37 +390,36 @@ func admitMgrT0Links(ctx context.Context, mgr *chamber.ChamberManager, mkBundle 
 		})
 		checks := cqAdmissionChecks(cqDoc, mkBundle.Topology.AdmissionCheckName)
 		nowSt := dispatchedStatus(worker, checks, effCQName, psas, nowStatusTS)
-		var finSt map[string]any
+		var finSt *kueuev1beta2.WorkloadStatus
 		if it.AgeOffsetSec > 0 {
-			finSt = dispatchedStatus(worker, checks, effCQName, psas, rfc3339FromEpoch(refEpoch-it.AgeOffsetSec))
+			st := dispatchedStatus(worker, checks, effCQName, psas, rfc3339FromEpoch(refEpoch-it.AgeOffsetSec))
+			finSt = &st
 		}
 		entries = append(entries, prepared{it: it, worker: worker, nowStatus: nowSt, finalStatus: finSt})
 	}
 
 	return schema.RunBounded(ctx, entries, min(24, len(entries)), func(c context.Context, e prepared) error {
 		// SSA nominate then admit with fieldManager=kueue-admission so nominatedClusterNames is cleared atomically.
-		if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), map[string]any{"nominatedClusterNames": []any{e.worker}}); err != nil {
+		if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), kueuev1beta2.WorkloadStatus{NominatedClusterNames: []string{e.worker}}); err != nil {
 			return err
 		}
 		if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), e.nowStatus); err != nil {
 			return err
 		}
 		if e.it.Kind != "Pod" {
-			path, err := deleteRESTPath(asString(e.it.MgrParent["apiVersion"]), e.it.Kind, e.it.Namespace(), e.it.Name)
-			if err != nil {
-				return err
+			apiVer := ""
+			if e.it.MgrParent != nil {
+				apiVer = e.it.MgrParent.GetAPIVersion()
 			}
-			if _, _, err := CheckedAPIRequest(
-				c, client, "PATCH", path,
-				map[string]any{"spec": map[string]any{"suspend": false}},
-				"application/merge-patch+json", false,
-				fmt.Sprintf("Unsuspend management t0 parent '%s'", path),
+			if err := client.PatchObj(
+				c, apiVer, e.it.Kind, e.it.Namespace(), e.it.Name,
+				types.MergePatchType, []byte(`{"spec":{"suspend":false}}`),
 			); err != nil {
-				return err
+				return fmt.Errorf("unsuspend management t0 parent %s/%s (%s): %w", e.it.Namespace(), e.it.Name, e.it.Kind, err)
 			}
 		}
 		if e.finalStatus != nil {
-			if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), e.finalStatus); err != nil {
+			if err := ssaApplyWorkloadStatus(c, client, e.it.Namespace(), e.it.WorkloadName(), *e.finalStatus); err != nil {
 				return err
 			}
 		}
@@ -443,16 +467,16 @@ func bootstrapMultiKueueInitialWorkloads(
 	}
 	ageOffsets := ComputeT0AdmissionAgeOffsets(rawAges)
 	items := make([]*t0Link, 0, len(links))
-	mgrParents := make([]map[string]any, 0, len(links))
+	mgrParents := make([]*unstructured.Unstructured, 0, len(links))
 	for i, lk := range links {
 		parent := buildMgrT0Parent(lk.ManagerIWL)
-		pName := schema.MetaName(parent)
+		pName := parent.GetName()
 		if pName == "" {
 			pName = lk.ManagerIWL.OwnerName
 		}
 		it := &t0Link{
 			Link:         lk,
-			Kind:         asString(parent["kind"]),
+			Kind:         parent.GetKind(),
 			Name:         pName,
 			MgrParent:    parent,
 			AgeOffsetSec: ageOffsets[i],
@@ -460,7 +484,7 @@ func bootstrapMultiKueueInitialWorkloads(
 		items = append(items, it)
 		mgrParents = append(mgrParents, parent)
 	}
-	if err := mgrClient.ApplyManifestsParallel(ctx, mgrParents, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrClient, mgrParents, 16, ""); err != nil {
 		return res, err
 	}
 	if err := waitForMgrWorkloads(ctx, mgrClient, items, timeout); err != nil {

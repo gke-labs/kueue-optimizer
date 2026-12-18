@@ -60,11 +60,14 @@ func applyMissingDurationPolicy(
 	}
 
 	wfShapeSig := func(sw *ScheduledWorkflow) string {
-		mKind := asString(sw.Manifest["kind"])
+		if sw.Manifest == nil || sw.Manifest.Object == nil {
+			return ""
+		}
+		mKind := sw.Manifest.GetKind()
 		if mKind == "" {
 			mKind = sw.ObjectKind
 		}
-		groups := extractWorkflowPodSetTemplates(sw.Manifest, mKind)
+		groups := extractPodSetTemplatesFromInfos(schema.IterWorkflowPodTemplates(sw.Manifest.Object, mKind))
 		tot := map[string]float64{}
 		for _, grp := range groups {
 			for rk, rv := range grp.Reqs {
@@ -83,21 +86,21 @@ func applyMissingDurationPolicy(
 	}
 
 	ensureAnnotations := func(owner map[string]any) map[string]any {
-		meta := ensureMap(owner, "metadata")
-		return ensureMap(meta, "annotations")
+		meta := schema.EnsureMap(owner, "metadata")
+		return schema.EnsureMap(meta, "annotations")
 	}
 
 	clampActiveDeadline := func(targetSpec map[string]any, compDurSec float64) {
 		if targetSpec == nil {
 			return
 		}
-		curDL, ok := parseIntAny(targetSpec["activeDeadlineSeconds"])
+		curDL, ok := schema.ParseInt(targetSpec["activeDeadlineSeconds"])
 		if !ok || curDL <= 0 {
 			return
 		}
 		minHealthy := int(math.Ceil(compDurSec-1e-9)) + 1
 		if curDL < minHealthy {
-			targetSpec["activeDeadlineSeconds"] = minHealthy
+			targetSpec["activeDeadlineSeconds"] = int64(minHealthy)
 		}
 	}
 
@@ -170,7 +173,7 @@ func applyMissingDurationPolicy(
 				recordSeenSWExecKey(schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: sw.ObjectKind, Name: sw.Name}, sw.CreationEpoch)
 			}
 			if sw.ObjectKind == "Pod" {
-				if pgN := getPodMetaAnnotationOrLabel(asMap(sw.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
+				if pgN := itemPodGroupName(*sw); pgN != "" {
 					recordSeenSWExecKey(schema.OwnerKindNameKey{Namespace: sw.Namespace, Kind: "PodGroup", Name: pgN}, sw.CreationEpoch)
 				}
 			}
@@ -257,18 +260,16 @@ func applyMissingDurationPolicy(
 			sw.ExecutionDurationSec = chosenDur
 			sw.CompressedDurationSec = max(minPodDurationSec, chosenDur/effSpeedup)
 			newExecStr := schema.FormatPodExecutionSeconds(sw.CompressedDurationSec, minPodDurationSec)
-			mKind := asString(sw.Manifest["kind"])
+			sw.Manifest = ensureUnstructuredObject(sw.Manifest)
+			mKind := sw.Manifest.GetKind()
 			if mKind == "" {
 				mKind = sw.ObjectKind
 			}
-			mAnn := ensureAnnotations(sw.Manifest)
+			mAnn := ensureAnnotations(sw.Manifest.Object)
 			mAnn["kueue-optimizer.gke.io/real-duration-sec"] = fmt.Sprintf("%.2f", sw.ExecutionDurationSec)
 			mAnn["kueue-optimizer.gke.io/compressed-duration-sec"] = fmt.Sprintf("%.3f", sw.CompressedDurationSec)
 			mAnn["kueue-optimizer.gke.io/imputed-duration"] = "true"
-			mSpec := asMap(sw.Manifest["spec"])
-			if mSpec == nil {
-				mSpec = map[string]any{}
-			}
+			mSpec := schema.AsMap(sw.Manifest.Object["spec"])
 
 			stampJobWaves := func(jobSpec map[string]any) (int, string, float64) {
 				_, _, waves := jobParallelismAndWaves(jobSpec)
@@ -280,11 +281,11 @@ func applyMissingDurationPolicy(
 					jobComp = max(sw.CompressedDurationSec, perWaveComp*float64(waves))
 					perWaveStr = schema.FormatPodExecutionSeconds(perWaveComp, minPodDurationSec)
 				}
-				tplD := ensureMap(jobSpec, "template")
+				tplD := schema.EnsureMap(jobSpec, "template")
 				tplAnn := ensureAnnotations(tplD)
 				tplAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = perWaveStr
 				clampActiveDeadline(jobSpec, jobComp)
-				if podSp := asMap(tplD["spec"]); podSp != nil {
+				if podSp := schema.AsMap(tplD["spec"]); podSp != nil {
 					clampActiveDeadline(podSp, perWaveComp)
 				}
 				return waves, perWaveStr, jobComp
@@ -292,21 +293,21 @@ func applyMissingDurationPolicy(
 
 			switch mKind {
 			case "Job":
-				waves, perWave, _ := stampJobWaves(mSpec)
-				mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = perWave
-				if waves > 1 {
-					mAnn["kueue-optimizer.gke.io/pod-waves"] = strconv.Itoa(waves)
+				if mSpec == nil {
+					mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = newExecStr
+				} else {
+					waves, perWave, _ := stampJobWaves(mSpec)
+					mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = perWave
+					if waves > 1 {
+						mAnn["kueue-optimizer.gke.io/pod-waves"] = strconv.Itoa(waves)
+					}
 				}
 			case "JobSet":
 				mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = newExecStr
 				maxJSComp := sw.CompressedDurationSec
-				for _, rjItem := range asSlice(mSpec["replicatedJobs"]) {
-					rj := asMap(rjItem)
-					if rj == nil {
-						continue
-					}
-					rjTpl := ensureMap(rj, "template")
-					rjSpec := ensureMap(rjTpl, "spec")
+				for _, rj := range schema.SliceOfMaps(mSpec["replicatedJobs"]) {
+					rjTpl := schema.EnsureMap(rj, "template")
+					rjSpec := schema.EnsureMap(rjTpl, "spec")
 					_, _, rjComp := stampJobWaves(rjSpec)
 					if rjComp > maxJSComp {
 						maxJSComp = rjComp

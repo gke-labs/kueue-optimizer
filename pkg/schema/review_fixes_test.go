@@ -27,6 +27,7 @@ import (
 	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestManagerSnapshotKeyConstant(t *testing.T) {
@@ -35,7 +36,7 @@ func TestManagerSnapshotKeyConstant(t *testing.T) {
 	}
 }
 
-func TestGetConditionLastWinsOnDuplicateTypes(t *testing.T) {
+func TestHasConditionTrueLastWinsOnDuplicateTypes(t *testing.T) {
 	wlTrueLast := map[string]any{
 		"status": map[string]any{
 			"conditions": []any{
@@ -44,10 +45,6 @@ func TestGetConditionLastWinsOnDuplicateTypes(t *testing.T) {
 				map[string]any{"type": "Admitted", "status": "True", "reason": "Admitted"},
 			},
 		},
-	}
-	cond := GetCondition(wlTrueLast, "Admitted")
-	if cond == nil || AsString(cond["status"]) != "True" || AsString(cond["reason"]) != "Admitted" {
-		t.Fatalf("GetCondition duplicate (True last) = %+v, want status=True", cond)
 	}
 	if !HasConditionTrue(wlTrueLast, "Admitted") {
 		t.Fatalf("HasConditionTrue should reflect last duplicate condition")
@@ -60,10 +57,6 @@ func TestGetConditionLastWinsOnDuplicateTypes(t *testing.T) {
 				map[string]any{"type": "Admitted", "status": "False", "reason": "Evicted"},
 			},
 		},
-	}
-	cond = GetCondition(wlFalseLast, "Admitted")
-	if cond == nil || AsString(cond["status"]) != "False" || AsString(cond["reason"]) != "Evicted" {
-		t.Fatalf("GetCondition duplicate (False last) = %+v, want status=False", cond)
 	}
 	if HasConditionTrue(wlFalseLast, "Admitted") {
 		t.Fatalf("HasConditionTrue should be false when last duplicate condition is False")
@@ -106,12 +99,12 @@ func TestJSONNumberInt64OverflowGuardAndFormatting(t *testing.T) {
 		t.Fatalf("expected 6 deduplicated keys, got %d (%+v)", len(obj), obj)
 	}
 
-	// AsInt64 must reject out-of-range json.Number values.
-	if _, ok := AsInt64(podsVal); ok {
-		t.Errorf("AsInt64 must return false for > MaxInt64 json.Number")
+	// asInt64 must reject out-of-range json.Number values.
+	if _, ok := asInt64(podsVal); ok {
+		t.Errorf("asInt64 must return false for > MaxInt64 json.Number")
 	}
-	if _, ok := AsInt64(negVal); ok {
-		t.Errorf("AsInt64 must return false for < MinInt64 json.Number")
+	if _, ok := asInt64(negVal); ok {
+		t.Errorf("asInt64 must return false for < MinInt64 json.Number")
 	}
 
 	// YAML dump must preserve exact decimal digits for huge integers.
@@ -159,7 +152,7 @@ func TestObjToPrettyYAMLAndToCleanYAMLOnGoStructs(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(prettyPtr), &decoded); err != nil {
 		t.Fatalf("ObjToPrettyYAML(*corev1.Secret) produced invalid YAML:\n%s\nerr=%v", prettyPtr, err)
 	}
-	if AsString(decoded["kind"]) != "Secret" || MetaName(decoded) != "my-sec" {
+	if AsString(decoded["kind"]) != "Secret" || AsString(AsMap(decoded["metadata"])["name"]) != "my-sec" {
 		t.Fatalf("decoded *corev1.Secret YAML mismatch: %+v", decoded)
 	}
 
@@ -204,49 +197,46 @@ func TestObjToPrettyYAMLAndToCleanYAMLOnGoStructs(t *testing.T) {
 }
 
 func TestIsWorkloadDeactivated(t *testing.T) {
-	mkWL := func(active *bool, admitted, evicted bool, evReason, clusterName string, checkStates ...string) map[string]any {
-		spec := map[string]any{}
-		if active != nil {
-			spec["active"] = *active
+	mkWL := func(active *bool, admitted, evicted bool, evReason, clusterName string, checkStates ...kueuev1beta2.CheckState) *kueuev1beta2.Workload {
+		wl := &kueuev1beta2.Workload{
+			Spec: kueuev1beta2.WorkloadSpec{Active: active},
 		}
-		var conds []any
 		if admitted {
-			conds = append(conds, map[string]any{"type": "Admitted", "status": "True", "reason": "Admitted"})
+			wl.Status.Conditions = append(wl.Status.Conditions, metav1.Condition{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue, Reason: "Admitted"})
 		} else {
-			conds = append(conds, map[string]any{"type": "Admitted", "status": "False", "reason": "Evicted"})
+			wl.Status.Conditions = append(wl.Status.Conditions, metav1.Condition{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionFalse, Reason: "Evicted"})
 		}
 		if evicted {
-			conds = append(conds, map[string]any{"type": "Evicted", "status": "True", "reason": evReason})
+			wl.Status.Conditions = append(wl.Status.Conditions, metav1.Condition{Type: kueuev1beta2.WorkloadEvicted, Status: metav1.ConditionTrue, Reason: evReason})
 		}
-		status := map[string]any{"conditions": conds}
 		if clusterName != "" {
-			status["clusterName"] = clusterName
+			cn := clusterName
+			wl.Status.ClusterName = &cn
 		}
-		if len(checkStates) > 0 {
-			checks := make([]any, 0, len(checkStates))
-			for i, st := range checkStates {
-				checks = append(checks, map[string]any{"name": "ac-" + string(rune('a'+i)), "state": st})
-			}
-			status["admissionChecks"] = checks
+		for i, st := range checkStates {
+			wl.Status.AdmissionChecks = append(wl.Status.AdmissionChecks, kueuev1beta2.AdmissionCheckState{
+				Name:  kueuev1beta2.AdmissionCheckReference("ac-" + string(rune('a'+i))),
+				State: st,
+			})
 		}
-		return map[string]any{"spec": spec, "status": status}
+		return wl
 	}
 	tVal, fVal := true, false
 	cases := []struct {
 		name string
-		wl   map[string]any
+		wl   *kueuev1beta2.Workload
 		want bool
 	}{
 		{name: "nil workload", wl: nil, want: false},
 		{name: "active true", wl: mkWL(&tVal, false, false, "", ""), want: false},
 		{name: "active omitted", wl: mkWL(nil, false, false, "", ""), want: false},
 		{name: "standard single-cluster deactivated", wl: mkWL(&fVal, false, true, "DeactivatedDueToRequeuingLimitExceeded", ""), want: true},
-		{name: "admitted not yet evicted", wl: mkWL(&fVal, true, false, "", "", "Pending"), want: false},
-		{name: "multikueue latched admitted terminal deactivated", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "", "Pending"), want: true},
-		{name: "multikueue deactivated still assigned to worker", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "worker-02", "Pending"), want: false},
-		{name: "multikueue deactivated admission check still Ready", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "", "Ready"), want: false},
+		{name: "admitted not yet evicted", wl: mkWL(&fVal, true, false, "", "", kueuev1beta2.CheckStatePending), want: false},
+		{name: "multikueue latched admitted terminal deactivated", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "", kueuev1beta2.CheckStatePending), want: true},
+		{name: "multikueue deactivated still assigned to worker", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "worker-02", kueuev1beta2.CheckStatePending), want: false},
+		{name: "multikueue deactivated admission check still Ready", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", "", kueuev1beta2.CheckStateReady), want: false},
 		{name: "single-cluster no admissionChecks still Admitted", wl: mkWL(&fVal, true, true, "DeactivatedDueToRequeuingLimitExceeded", ""), want: false},
-		{name: "non-deactivated eviction with latched Admitted", wl: mkWL(&fVal, true, true, "Preempted", "", "Pending"), want: false},
+		{name: "non-deactivated eviction with latched Admitted", wl: mkWL(&fVal, true, true, "Preempted", "", kueuev1beta2.CheckStatePending), want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -258,20 +248,20 @@ func TestIsWorkloadDeactivated(t *testing.T) {
 }
 
 func TestPass7SchemaFixes(t *testing.T) {
-	// FilterInitialRunningPods excludes by workloadName even when ownerName is non-empty.
-	pods := []InitialPodEntry{
+	// FilterInitialScrapedPods excludes by workloadName even when ownerName is non-empty.
+	pods := []ScrapedPodEntry{
 		{
 			Namespace: "ns1",
 			PodName:   "job-a-0",
 			EvEpoch:   0,
-			Payload: map[string]any{
-				"ownerName":      "job-a",
-				"workloadName":   "wl-not-admitted",
-				"schedulingTime": "2026-01-01T00:00:00Z",
+			Payload: &ScrapedPodPayload{
+				OwnerName:      "job-a",
+				WorkloadName:   "wl-not-admitted",
+				SchedulingTime: "2026-01-01T00:00:00Z",
 			},
 		},
 	}
-	qual, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+	qual, _, err := FilterInitialScrapedPods(nil, nil, FilterInitialScrapedPodsOptions{
 		T0Epoch:             1767225600,
 		EffectiveStartEpoch: 1767225600,
 		NotAdmittedWorkflowNames: []NamespaceNameKey{
@@ -281,7 +271,7 @@ func TestPass7SchemaFixes(t *testing.T) {
 		PodIncarnations:  pods,
 	})
 	if err != nil {
-		t.Fatalf("FilterInitialRunningPods: %v", err)
+		t.Fatalf("FilterInitialScrapedPods: %v", err)
 	}
 	if len(qual) != 0 {
 		t.Fatalf("expected pod excluded via workloadName despite non-empty ownerName, got %+v", qual)
@@ -416,17 +406,17 @@ func TestNewSyncWriterPair(t *testing.T) {
 	}
 }
 
-func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
+func TestFilterInitialScrapedPodsExcludedKeys(t *testing.T) {
 	t0 := 1767225600.0
 	// Unenriched pods: excluded owners/workloads match only exact names, never "<name>-" prefixes.
-	unenriched := []InitialPodEntry{
-		{Namespace: "ns1", PodName: "train", EvEpoch: 0, Payload: map[string]any{}},
-		{Namespace: "ns1", PodName: "train-2-abc", EvEpoch: 0, Payload: map[string]any{}},
-		{Namespace: "ns1", PodName: "train-helper", EvEpoch: 0, Payload: map[string]any{}},
-		{Namespace: "ns1", PodName: "unlinked-2-abc", EvEpoch: 0, Payload: map[string]any{}},
-		{Namespace: "ns1", PodName: "pending-0", EvEpoch: 0, Payload: map[string]any{}},
+	unenriched := []ScrapedPodEntry{
+		{Namespace: "ns1", PodName: "train", EvEpoch: 0, Payload: &ScrapedPodPayload{}},
+		{Namespace: "ns1", PodName: "train-2-abc", EvEpoch: 0, Payload: &ScrapedPodPayload{}},
+		{Namespace: "ns1", PodName: "train-helper", EvEpoch: 0, Payload: &ScrapedPodPayload{}},
+		{Namespace: "ns1", PodName: "unlinked-2-abc", EvEpoch: 0, Payload: &ScrapedPodPayload{}},
+		{Namespace: "ns1", PodName: "pending-0", EvEpoch: 0, Payload: &ScrapedPodPayload{}},
 	}
-	qual, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+	qual, _, err := FilterInitialScrapedPods(nil, nil, FilterInitialScrapedPodsOptions{
 		T0Epoch:                       t0,
 		EffectiveStartEpoch:           t0,
 		NotAdmittedWorkflowNames:      []NamespaceNameKey{{Namespace: "ns1", Name: "pending"}},
@@ -435,7 +425,7 @@ func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
 		PodIncarnations:               unenriched,
 	})
 	if err != nil {
-		t.Fatalf("FilterInitialRunningPods(unenriched): %v", err)
+		t.Fatalf("FilterInitialScrapedPods(unenriched): %v", err)
 	}
 	gotNames := make([]string, 0, len(qual))
 	for _, p := range qual {
@@ -448,17 +438,17 @@ func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
 
 	// Enriched pods: distinct workloadName survives ExcludedOwnerNames, is dropped by ExcludedWorkloadNames
 	// or ExcludedOwnerNamesAnyWorkload, and bare PodName collisions never drop pods with explicit pWL or pOwner.
-	enriched := []InitialPodEntry{
-		{Namespace: "ns1", PodName: "foo-old-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo", "workloadName": "job-foo-old"}},
-		{Namespace: "ns1", PodName: "foo-new-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo", "workloadName": "job-foo-new"}},
-		{Namespace: "ns1", PodName: "foo-nowl-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "foo"}},
-		{Namespace: "ns1", PodName: "unlinked-0", EvEpoch: 0, Payload: map[string]any{"ownerName": "unlinked", "workloadName": "job-unlinked-1"}},
-		{Namespace: "ns1", PodName: "unlinked", EvEpoch: 0, Payload: map[string]any{"ownerName": "other", "workloadName": "job-other-1"}},
-		{Namespace: "ns1", PodName: "foo", EvEpoch: 0, Payload: map[string]any{"ownerName": "other"}},
-		{Namespace: "ns1", PodName: "pending", EvEpoch: 0, Payload: map[string]any{"ownerName": "other", "workloadName": "job-other-2"}},
-		{Namespace: "ns1", PodName: "job-foo-old", EvEpoch: 0, Payload: map[string]any{"ownerName": "other"}},
+	enriched := []ScrapedPodEntry{
+		{Namespace: "ns1", PodName: "foo-old-0", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "foo", WorkloadName: "job-foo-old"}},
+		{Namespace: "ns1", PodName: "foo-new-0", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "foo", WorkloadName: "job-foo-new"}},
+		{Namespace: "ns1", PodName: "foo-nowl-0", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "foo"}},
+		{Namespace: "ns1", PodName: "unlinked-0", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "unlinked", WorkloadName: "job-unlinked-1"}},
+		{Namespace: "ns1", PodName: "unlinked", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "other", WorkloadName: "job-other-1"}},
+		{Namespace: "ns1", PodName: "foo", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "other"}},
+		{Namespace: "ns1", PodName: "pending", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "other", WorkloadName: "job-other-2"}},
+		{Namespace: "ns1", PodName: "job-foo-old", EvEpoch: 0, Payload: &ScrapedPodPayload{OwnerName: "other"}},
 	}
-	qualEnr, _, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+	qualEnr, _, err := FilterInitialScrapedPods(nil, nil, FilterInitialScrapedPodsOptions{
 		T0Epoch:                       t0,
 		EffectiveStartEpoch:           t0,
 		NotAdmittedWorkflowNames:      []NamespaceNameKey{{Namespace: "ns1", Name: "pending"}},
@@ -468,7 +458,7 @@ func TestPass8FilterInitialRunningPodsExcludedKeys(t *testing.T) {
 		PodIncarnations:               enriched,
 	})
 	if err != nil {
-		t.Fatalf("FilterInitialRunningPods(enriched): %v", err)
+		t.Fatalf("FilterInitialScrapedPods(enriched): %v", err)
 	}
 	gotEnrNames := make([]string, 0, len(qualEnr))
 	for _, p := range qualEnr {

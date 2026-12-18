@@ -17,13 +17,18 @@ package k8sclient
 import (
 	"context"
 	"fmt"
-	"net/url"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
 
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -37,21 +42,19 @@ const (
 	maxPollRequestTimeout   = 15 * time.Second
 )
 
-func pollRequestContextAndOpts(parentCtx context.Context, deadline time.Time) (context.Context, context.CancelFunc, RequestOptions, bool) {
+func pollRequestContext(parentCtx context.Context, deadline time.Time) (context.Context, context.CancelFunc, bool) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if parentCtx.Err() != nil {
-		return nil, func() {}, RequestOptions{}, false
+		return nil, func() {}, false
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		return nil, func() {}, RequestOptions{}, false
+		return nil, func() {}, false
 	}
-	reqCtx, cancel := context.WithDeadline(parentCtx, deadline)
-	opts := DefaultRequestOptions()
-	opts.Timeout = min(remaining, maxPollRequestTimeout)
-	return reqCtx, cancel, opts, true
+	reqCtx, cancel := WithFastFailTimeout(parentCtx, min(remaining, maxPollRequestTimeout))
+	return reqCtx, cancel, true
 }
 
 func sleepPollStep(ctx context.Context, step time.Duration, deadline time.Time) (done bool, err error) {
@@ -66,6 +69,14 @@ func sleepPollStep(ctx context.Context, step time.Duration, deadline time.Time) 
 		return true, err
 	}
 	return false, nil
+}
+
+func isNilRuntimeObject(obj runtime.Object) bool {
+	if obj == nil {
+		return true
+	}
+	rv := reflect.ValueOf(obj)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
 }
 
 // WaitForCRDs polls the virtual apiserver until every CRD in requiredCRDs reports Established=True.
@@ -88,21 +99,21 @@ func (c *ChamberClient) WaitForCRDs(ctx context.Context, requiredCRDs []string, 
 	var lastEstablished map[string]struct{}
 
 	for {
-		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		reqCtx, cancel, ok := pollRequestContext(ctx, deadline)
 		if !ok {
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
 			}
 			break
 		}
-		items, err := c.ListItems(reqCtx, "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", opts)
+		list, err := c.dynamic.Resource(CustomResourceDefinitionV1GVR).List(reqCtx, metav1.ListOptions{})
 		cancel()
-		if err == nil {
-			established := make(map[string]struct{}, len(items))
-			for _, item := range items {
-				name := schema.MetaName(item)
-				if schema.HasConditionTrue(item, "Established") {
-					established[name] = struct{}{}
+		if err == nil && list != nil {
+			established := make(map[string]struct{}, len(list.Items))
+			for i := range list.Items {
+				item := &list.Items[i]
+				if schema.HasConditionTrue(item.Object, "Established") {
+					established[item.GetName()] = struct{}{}
 				}
 			}
 			lastEstablished = established
@@ -141,7 +152,8 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 	mwh, err := c.clientset.AdmissionregistrationV1().MutatingWebhookConfigurations().Get(reqCtx, mwhName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return c.wrapDynamicError("GET", "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/"+mwhName, err, nil)
+			mwhPath, _ := BuildAPIPath(MutatingWebhookConfigurationsV1GVR, false, "", mwhName, "")
+			return c.wrapDynamicError("GET", mwhPath, err, nil)
 		}
 	} else if len(mwh.Webhooks) > 0 {
 		changed := false
@@ -163,13 +175,15 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 			}
 		}
 		if changed {
-			patchObj := map[string]any{
-				"apiVersion": "admissionregistration.k8s.io/v1",
-				"kind":       "MutatingWebhookConfiguration",
-				"metadata":   map[string]any{"name": mwh.Name},
-				"webhooks":   mwh.Webhooks,
+			patchObj := &admissionregistrationv1.MutatingWebhookConfiguration{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: admissionregistrationv1.SchemeGroupVersion.String(),
+					Kind:       "MutatingWebhookConfiguration",
+				},
+				ObjectMeta: metav1.ObjectMeta{Name: mwh.Name},
+				Webhooks:   mwh.Webhooks,
 			}
-			if err := c.SSAApplyDoc(reqCtx, patchObj, ""); err != nil {
+			if err := c.SSAApply(reqCtx, patchObj, ""); err != nil {
 				return err
 			}
 		}
@@ -180,7 +194,8 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 	vwh, err := c.clientset.AdmissionregistrationV1().ValidatingWebhookConfigurations().Get(reqCtx, vwhName, metav1.GetOptions{})
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			return c.wrapDynamicError("GET", "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/"+vwhName, err, nil)
+			vwhPath, _ := BuildAPIPath(ValidatingWebhookConfigurationsV1GVR, false, "", vwhName, "")
+			return c.wrapDynamicError("GET", vwhPath, err, nil)
 		}
 	} else if len(vwh.Webhooks) > 0 {
 		changed := false
@@ -194,13 +209,15 @@ func (c *ChamberClient) EnsureKueueWebhookNamespaceExclusions(ctx context.Contex
 			}
 		}
 		if changed {
-			patchObj := map[string]any{
-				"apiVersion": "admissionregistration.k8s.io/v1",
-				"kind":       "ValidatingWebhookConfiguration",
-				"metadata":   map[string]any{"name": vwh.Name},
-				"webhooks":   vwh.Webhooks,
+			patchObj := &admissionregistrationv1.ValidatingWebhookConfiguration{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: admissionregistrationv1.SchemeGroupVersion.String(),
+					Kind:       "ValidatingWebhookConfiguration",
+				},
+				ObjectMeta: metav1.ObjectMeta{Name: vwh.Name},
+				Webhooks:   vwh.Webhooks,
 			}
-			if err := c.SSAApplyDoc(reqCtx, patchObj, ""); err != nil {
+			if err := c.SSAApply(reqCtx, patchObj, ""); err != nil {
 				return err
 			}
 		}
@@ -291,24 +308,28 @@ func (c *ChamberClient) ClearWorkloadNamespace(ctx context.Context, workloadNS s
 	if ns == "" {
 		ns = c.WorkloadNamespace()
 	}
-	escNS := url.PathEscape(ns)
-	collections := []string{
-		fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", escNS),
-		fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", escNS),
-		fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets", escNS),
-		fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", escNS),
-		fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", escNS),
-		fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", escNS),
-		fmt.Sprintf("/api/v1/namespaces/%s/pods", escNS),
+	collections := []k8sschema.GroupVersionResource{
+		JobSetV1Alpha2GVR,
+		DeploymentsV1GVR,
+		StatefulSetsV1GVR,
+		ReplicaSetsV1GVR,
+		JobsV1GVR,
+		WorkloadV1Beta2GVR,
+		PodsV1GVR,
 	}
-	for _, colPath := range collections {
-		if err := c.DeleteCollection(ctx, colPath, false); err != nil {
+	for _, gvr := range collections {
+		if err := c.DeleteCollectionByGVR(ctx, gvr, ns, false); err != nil {
 			return err
 		}
 	}
 	if deleteSampleCQ {
-		if err := c.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "ClusterQueue", "", "cluster-queue", true); err != nil {
-			return err
+		const sampleCQ = "cluster-queue"
+		reqCtx, cancel := c.withDefaultTimeout(ctx)
+		err := c.kueue.KueueV1beta2().ClusterQueues().Delete(reqCtx, sampleCQ, metav1.DeleteOptions{})
+		cancel()
+		if err != nil && !apierrors.IsNotFound(err) {
+			cqPath, _ := BuildAPIPath(ClusterQueueV1Beta2GVR, false, "", sampleCQ, "")
+			return c.wrapDynamicError("DELETE", cqPath, err, nil)
 		}
 	}
 	return nil
@@ -316,7 +337,7 @@ func (c *ChamberClient) ClearWorkloadNamespace(ctx context.Context, workloadNS s
 
 // ApplyAndWaitQueues applies queue manifests in 3 dependency waves (Namespace ->
 // prerequisites -> ClusterQueue/LocalQueue) and waits until all CQs and LQs report Active=True.
-func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[string]any, timeout time.Duration) error {
+func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runtime.Object, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
@@ -324,10 +345,17 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 	cqNames := make(map[string]struct{})
 	lqKeys := make(map[[2]string]struct{})
 
-	var nsDocs, prereqDocs, cqLQDocs []map[string]any
+	var nsDocs, prereqDocs, cqLQDocs []runtime.Object
 	for _, doc := range queueDocs {
-		kind := schema.AsString(doc["kind"])
-		name := strings.TrimSpace(schema.MetaName(doc))
+		if isNilRuntimeObject(doc) {
+			continue
+		}
+		kind := doc.GetObjectKind().GroupVersionKind().Kind
+		var name, ns string
+		if acc, err := meta.Accessor(doc); err == nil {
+			name = strings.TrimSpace(acc.GetName())
+			ns = strings.TrimSpace(acc.GetNamespace())
+		}
 		switch kind {
 		case "Namespace":
 			nsDocs = append(nsDocs, doc)
@@ -339,7 +367,6 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 		case "LocalQueue":
 			cqLQDocs = append(cqLQDocs, doc)
 			if name != "" {
-				ns := strings.TrimSpace(schema.MetaNamespace(doc))
 				if ns == "" {
 					ns = defaultNS
 				}
@@ -350,13 +377,13 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 		}
 	}
 
-	if err := c.ApplyManifestsParallel(ctx, nsDocs, 16, ""); err != nil {
+	if err := c.ApplyObjectsParallel(ctx, nsDocs, 16, ""); err != nil {
 		return err
 	}
-	if err := c.ApplyManifestsParallel(ctx, prereqDocs, 16, ""); err != nil {
+	if err := c.ApplyObjectsParallel(ctx, prereqDocs, 16, ""); err != nil {
 		return err
 	}
-	if err := c.ApplyManifestsParallel(ctx, cqLQDocs, 16, ""); err != nil {
+	if err := c.ApplyObjectsParallel(ctx, cqLQDocs, 16, ""); err != nil {
 		return err
 	}
 
@@ -366,50 +393,46 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 
 	deadline := time.Now().Add(timeout)
 	step := c.effectivePollInterval(500 * time.Millisecond)
-	lastCQs := make(map[string]map[string]any)
-	lastLQs := make(map[[2]string]map[string]any)
+	lastCQs := make(map[string]*kueuev1beta2.ClusterQueue)
+	lastLQs := make(map[[2]string]*kueuev1beta2.LocalQueue)
 
 	for {
-		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		reqCtx, cancel, ok := pollRequestContext(ctx, deadline)
 		if !ok {
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
 			}
 			break
 		}
-		cqItems, cqErr := c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", opts)
-		var lqItems []map[string]any
+		cqList, cqErr := c.kueue.KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
+		var lqList *kueuev1beta2.LocalQueueList
 		var lqErr error
 		if cqErr == nil {
-			if rem := time.Until(deadline); rem > 0 {
-				opts.Timeout = min(rem, maxPollRequestTimeout)
-				lqItems, lqErr = c.ListItems(reqCtx, "/apis/kueue.x-k8s.io/v1beta2/localqueues", opts)
-			} else {
-				lqErr = context.DeadlineExceeded
-			}
+			lqList, lqErr = c.kueue.KueueV1beta2().LocalQueues(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
 		}
 		cancel()
 		if cqErr == nil && lqErr == nil {
-			lastCQs = make(map[string]map[string]any, len(cqItems))
-			activeCQs := make(map[string]struct{}, len(cqItems))
-			for _, it := range cqItems {
-				name := schema.MetaName(it)
-				lastCQs[name] = it
-				if schema.HasConditionTrue(it, "Active") {
-					activeCQs[name] = struct{}{}
+			lastCQs = make(map[string]*kueuev1beta2.ClusterQueue, len(cqList.Items))
+			activeCQs := make(map[string]struct{}, len(cqList.Items))
+			for i := range cqList.Items {
+				cq := &cqList.Items[i]
+				lastCQs[cq.Name] = cq
+				if schema.HasMetaConditionTrue(cq.Status.Conditions, "Active") {
+					activeCQs[cq.Name] = struct{}{}
 				}
 			}
 
-			lastLQs = make(map[[2]string]map[string]any, len(lqItems))
-			activeLQs := make(map[[2]string]struct{}, len(lqItems))
-			for _, it := range lqItems {
-				ns := schema.MetaNamespace(it)
+			lastLQs = make(map[[2]string]*kueuev1beta2.LocalQueue, len(lqList.Items))
+			activeLQs := make(map[[2]string]struct{}, len(lqList.Items))
+			for i := range lqList.Items {
+				lq := &lqList.Items[i]
+				ns := lq.Namespace
 				if ns == "" {
 					ns = defaultNS
 				}
-				key := [2]string{ns, schema.MetaName(it)}
-				lastLQs[key] = it
-				if schema.HasConditionTrue(it, "Active") {
+				key := [2]string{ns, lq.Name}
+				lastLQs[key] = lq
+				if schema.HasMetaConditionTrue(lq.Status.Conditions, "Active") {
 					activeLQs[key] = struct{}{}
 				}
 			}
@@ -431,14 +454,18 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []map[
 	var diagParts []string
 	for _, name := range schema.SortedKeys(cqNames) {
 		obj := lastCQs[name]
-		if !schema.HasConditionTrue(obj, "Active") {
-			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", name, schema.SummarizeObjectCondition(obj, "Active")))
+		if obj == nil {
+			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: missing", name))
+		} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
+			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", name, schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
 		}
 	}
 	for _, key := range sortedPairKeysMap(lqKeys) {
 		obj := lastLQs[key]
-		if !schema.HasConditionTrue(obj, "Active") {
-			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: %s", key[0], key[1], schema.SummarizeObjectCondition(obj, "Active")))
+		if obj == nil {
+			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: missing", key[0], key[1]))
+		} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
+			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: %s", key[0], key[1], schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
 		}
 	}
 	suffix := ""

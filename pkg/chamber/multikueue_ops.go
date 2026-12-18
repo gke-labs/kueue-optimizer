@@ -19,13 +19,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -79,46 +86,100 @@ func ExtractWorkerExternalKubeconfig(ctx context.Context, workerMgr *ChamberMana
 	return text, nil
 }
 
-func getSingleObject(ctx context.Context, cc *k8sclient.ChamberClient, path string, reqOpts k8sclient.RequestOptions) (map[string]any, string) {
-	stCode, raw, err := cc.APIRequest(ctx, http.MethodGet, path, nil, "", reqOpts)
+func formatGetErrorDetail(err error) string {
+	var apiStatus apierrors.APIStatus
+	if errors.As(err, &apiStatus) && apiStatus.Status().Code > 0 {
+		return fmt.Sprintf("GET HTTP %d", apiStatus.Status().Code)
+	}
+	var apiErr *k8sclient.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode > 0 {
+		return fmt.Sprintf("GET HTTP %d", apiErr.StatusCode)
+	}
+	return err.Error()
+}
+
+func summarizeSingletonActive(name string, conds []metav1.Condition, present bool, err error) ConnectivityConditionStatus {
 	if err != nil {
-		return nil, err.Error()
+		return ConnectivityConditionStatus{Name: name, Active: false, Detail: formatGetErrorDetail(err)}
 	}
-	if stCode == http.StatusOK && len(raw) > 0 {
-		var obj map[string]any
-		if json.Unmarshal(raw, &obj) == nil {
-			return obj, ""
-		}
+	if !present {
+		return ConnectivityConditionStatus{Name: name, Active: false, Detail: "missing"}
 	}
-	return nil, fmt.Sprintf("GET HTTP %d", stCode)
+	return ConnectivityConditionStatus{
+		Name:   name,
+		Active: schema.HasMetaConditionTrue(conds, "Active"),
+		Detail: schema.SummarizeMetaCondition(conds, "Active"),
+	}
+}
+
+func connectivityCallContext(ctx context.Context, perReqTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if perReqTimeout > 0 {
+		return context.WithTimeout(ctx, perReqTimeout)
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, 30*time.Second)
+}
+
+// restGetNoRetry issues a typed GET/LIST with client-go's rest.Request MaxRetries(0).
+// k8sclient.WithFastFail suppresses reconnectRoundTripper retries, while client-go's
+// rest.Request independently retries GET on EOF/connection-reset unless MaxRetries(0) is set.
+func restGetNoRetry(ctx context.Context, rc rest.Interface, namespace, resourceName, name string, opts runtime.Object, out runtime.Object) error {
+	req := rc.Get()
+	if namespace != "" {
+		req = req.Namespace(namespace)
+	}
+	req = req.Resource(resourceName)
+	if name != "" {
+		req = req.Name(name)
+	}
+	if opts != nil {
+		req = req.VersionedParams(opts, metav1.ParameterCodec)
+	}
+	return req.MaxRetries(0).Do(ctx).Into(out)
 }
 
 // VerifyMultiKueueConnectivity queries MultiKueueCluster, AdmissionCheck, ClusterQueue,
 // and LocalQueue conditions on the management chamber.
 func VerifyMultiKueueConnectivity(ctx context.Context, federation *MultiKueueFederation) (*MultiKueueConnectivityReport, error) {
-	return verifyMultiKueueConnectivity(ctx, federation, k8sclient.DefaultRequestOptions())
+	return verifyMultiKueueConnectivity(ctx, federation, false, 0)
 }
 
 func verifyMultiKueueConnectivity(
 	ctx context.Context,
 	federation *MultiKueueFederation,
-	reqOpts k8sclient.RequestOptions,
+	fastFail bool,
+	perReqTimeout time.Duration,
 ) (*MultiKueueConnectivityReport, error) {
 	topo := federation.Topology
 	cc := federation.Manager.ChamberClient()
 	if cc == nil {
 		return nil, fmt.Errorf("manager chamber %q is not connected", topo.ManagerNamespace)
 	}
-	const api = "/apis/kueue.x-k8s.io/v1beta2"
+	kueueAPI := cc.Kueue().KueueV1beta2()
+	kueueRC := kueueAPI.RESTClient()
 
-	listedClusters, listErr := cc.ListItems(ctx, api+"/multikueueclusters", reqOpts)
-	mcByName := map[string]map[string]any{}
+	listCtx, listCancel := connectivityCallContext(ctx, perReqTimeout)
+	var (
+		mcList  *kueuev1beta2.MultiKueueClusterList
+		listErr error
+	)
+	if fastFail && kueueRC != nil {
+		mcList = &kueuev1beta2.MultiKueueClusterList{}
+		listErr = restGetNoRetry(listCtx, kueueRC, "", "multikueueclusters", "", &metav1.ListOptions{}, mcList)
+	} else {
+		mcList, listErr = kueueAPI.MultiKueueClusters().List(listCtx, metav1.ListOptions{})
+	}
+	listCancel()
+	mcByName := map[string]*kueuev1beta2.MultiKueueCluster{}
 	missingDetail := "MultiKueueCluster missing"
 	if listErr != nil {
 		missingDetail = "MultiKueueCluster list failed"
 	} else {
-		for _, it := range listedClusters {
-			mcByName[schema.MetaName(it)] = it
+		for i := range mcList.Items {
+			mc := &mcList.Items[i]
+			mcByName[mc.Name] = mc
 		}
 	}
 
@@ -126,8 +187,11 @@ func verifyMultiKueueConnectivity(
 	allClustersActive := len(topo.Workers) > 0
 	for _, ws := range topo.Workers {
 		if item, ok := mcByName[ws.ClusterName]; ok {
-			active := schema.HasConditionTrue(item, "Active")
-			clusters[ws.ClusterName] = ConnectivityConditionStatus{Active: active, Detail: schema.SummarizeObjectCondition(item, "Active")}
+			active := schema.HasMetaConditionTrue(item.Status.Conditions, kueuev1beta2.MultiKueueClusterActive)
+			clusters[ws.ClusterName] = ConnectivityConditionStatus{
+				Active: active,
+				Detail: schema.SummarizeMetaCondition(item.Status.Conditions, kueuev1beta2.MultiKueueClusterActive),
+			}
 			if !active {
 				allClustersActive = false
 			}
@@ -137,21 +201,59 @@ func verifyMultiKueueConnectivity(
 		}
 	}
 
-	querySingleton := func(name, path string) ConnectivityConditionStatus {
-		obj, errMsg := getSingleObject(ctx, cc, path, reqOpts)
-		if obj == nil {
-			return ConnectivityConditionStatus{Name: name, Active: false, Detail: errMsg}
-		}
-		return ConnectivityConditionStatus{
-			Name:   name,
-			Active: schema.HasConditionTrue(obj, "Active"),
-			Detail: schema.SummarizeObjectCondition(obj, "Active"),
-		}
+	acCtx, acCancel := connectivityCallContext(ctx, perReqTimeout)
+	var (
+		ac    *kueuev1beta2.AdmissionCheck
+		acErr error
+	)
+	if fastFail && kueueRC != nil {
+		ac = &kueuev1beta2.AdmissionCheck{}
+		acErr = restGetNoRetry(acCtx, kueueRC, "", "admissionchecks", topo.AdmissionCheckName, &metav1.GetOptions{}, ac)
+	} else {
+		ac, acErr = kueueAPI.AdmissionChecks().Get(acCtx, topo.AdmissionCheckName, metav1.GetOptions{})
 	}
+	acCancel()
+	var acConds []metav1.Condition
+	if acErr == nil && ac != nil {
+		acConds = ac.Status.Conditions
+	}
+	acStatus := summarizeSingletonActive(topo.AdmissionCheckName, acConds, ac != nil, acErr)
 
-	acStatus := querySingleton(topo.AdmissionCheckName, fmt.Sprintf("%s/admissionchecks/%s", api, topo.AdmissionCheckName))
-	cqStatus := querySingleton(topo.ClusterQueueName, fmt.Sprintf("%s/clusterqueues/%s", api, topo.ClusterQueueName))
-	lqStatus := querySingleton(topo.LocalQueueName, fmt.Sprintf("%s/namespaces/%s/localqueues/%s", api, topo.WorkloadNamespace, topo.LocalQueueName))
+	cqCtx, cqCancel := connectivityCallContext(ctx, perReqTimeout)
+	var (
+		cq    *kueuev1beta2.ClusterQueue
+		cqErr error
+	)
+	if fastFail && kueueRC != nil {
+		cq = &kueuev1beta2.ClusterQueue{}
+		cqErr = restGetNoRetry(cqCtx, kueueRC, "", "clusterqueues", topo.ClusterQueueName, &metav1.GetOptions{}, cq)
+	} else {
+		cq, cqErr = kueueAPI.ClusterQueues().Get(cqCtx, topo.ClusterQueueName, metav1.GetOptions{})
+	}
+	cqCancel()
+	var cqConds []metav1.Condition
+	if cqErr == nil && cq != nil {
+		cqConds = cq.Status.Conditions
+	}
+	cqStatus := summarizeSingletonActive(topo.ClusterQueueName, cqConds, cq != nil, cqErr)
+
+	lqCtx, lqCancel := connectivityCallContext(ctx, perReqTimeout)
+	var (
+		lq    *kueuev1beta2.LocalQueue
+		lqErr error
+	)
+	if fastFail && kueueRC != nil {
+		lq = &kueuev1beta2.LocalQueue{}
+		lqErr = restGetNoRetry(lqCtx, kueueRC, topo.WorkloadNamespace, "localqueues", topo.LocalQueueName, &metav1.GetOptions{}, lq)
+	} else {
+		lq, lqErr = kueueAPI.LocalQueues(topo.WorkloadNamespace).Get(lqCtx, topo.LocalQueueName, metav1.GetOptions{})
+	}
+	lqCancel()
+	var lqConds []metav1.Condition
+	if lqErr == nil && lq != nil {
+		lqConds = lq.Status.Conditions
+	}
+	lqStatus := summarizeSingletonActive(topo.LocalQueueName, lqConds, lq != nil, lqErr)
 
 	return &MultiKueueConnectivityReport{
 		Clusters:       clusters,
@@ -183,8 +285,8 @@ func WaitForMultiKueueReady(ctx context.Context, federation *MultiKueueFederatio
 		if rem > 0 && rem < iterTimeout {
 			iterTimeout = rem
 		}
-		iterCtx, cancel := context.WithTimeout(ctx, iterTimeout)
-		rep, err := verifyMultiKueueConnectivity(iterCtx, federation, k8sclient.FastFailRequestOptions(iterTimeout))
+		iterCtx, cancel := k8sclient.WithFastFailTimeout(ctx, iterTimeout)
+		rep, err := verifyMultiKueueConnectivity(iterCtx, federation, true, iterTimeout)
 		cancel()
 		if err != nil {
 			lastReport = &MultiKueueConnectivityReport{AllReady: false, Error: err.Error()}
@@ -211,14 +313,14 @@ func WaitForMultiKueueReady(ctx context.Context, federation *MultiKueueFederatio
 
 // WorkerManifestBundle holds pre-built (Nodes, Queues) manifests for one worker chamber.
 type WorkerManifestBundle struct {
-	Nodes  []map[string]any
-	Queues []map[string]any
+	Nodes  []*corev1.Node
+	Queues []runtime.Object
 }
 
 // ConfigureMultiKueueFederationOptions configures ConfigureMultiKueueFederation.
 type ConfigureMultiKueueFederationOptions struct {
 	EnableFairSharing        bool
-	FairSharingWeight        any
+	FairSharingWeight        *resource.Quantity
 	CleanupExistingWorkloads bool
 	ReadinessTimeout         time.Duration
 	WorkerManifestsByCluster map[string]WorkerManifestBundle
@@ -301,7 +403,10 @@ func ConfigureMultiKueueFederation(
 		workerKConfigs = make(map[string]string, len(topo.Workers))
 	)
 	configureWorker := func(runCtx context.Context, ow OrderedWorkerHandle) error {
-		var nodeDocs, queueDocs []map[string]any
+		var (
+			nodeDocs  []*corev1.Node
+			queueDocs []runtime.Object
+		)
 		if bundle, ok := opts.WorkerManifestsByCluster[ow.Spec.ClusterName]; ok {
 			nodeDocs, queueDocs = bundle.Nodes, bundle.Queues
 		} else {
@@ -340,14 +445,14 @@ func ConfigureMultiKueueFederation(
 		return nil, err
 	}
 
-	var secretDocs, clusterDocs, cfgACDocs []map[string]any
+	var secretDocs, clusterDocs, cfgACDocs []runtime.Object
 	for _, d := range mkDocs {
-		switch schema.AsString(d["kind"]) {
-		case "Secret":
+		switch d.(type) {
+		case *corev1.Secret:
 			secretDocs = append(secretDocs, d)
-		case "MultiKueueCluster":
+		case *kueuev1beta2.MultiKueueCluster:
 			clusterDocs = append(clusterDocs, d)
-		case "MultiKueueConfig", "AdmissionCheck":
+		case *kueuev1beta2.MultiKueueConfig, *kueuev1beta2.AdmissionCheck:
 			cfgACDocs = append(cfgACDocs, d)
 		}
 	}
@@ -356,13 +461,13 @@ func ConfigureMultiKueueFederation(
 	if mgrCC == nil {
 		return nil, fmt.Errorf("manager chamber %q is not connected", topo.ManagerNamespace)
 	}
-	if err := mgrCC.ApplyManifestsParallel(ctx, secretDocs, 8, ""); err != nil {
+	if err := mgrCC.ApplyObjectsParallel(ctx, secretDocs, 8, ""); err != nil {
 		return nil, err
 	}
-	if err := mgrCC.ApplyManifestsParallel(ctx, clusterDocs, 8, ""); err != nil {
+	if err := mgrCC.ApplyObjectsParallel(ctx, clusterDocs, 8, ""); err != nil {
 		return nil, err
 	}
-	if err := mgrCC.ApplyManifestsParallel(ctx, cfgACDocs, 8, ""); err != nil {
+	if err := mgrCC.ApplyObjectsParallel(ctx, cfgACDocs, 8, ""); err != nil {
 		return nil, err
 	}
 	if err := mgrCC.ApplyAndWaitQueues(ctx, mgrQueueDocs, readinessTimeout); err != nil {
@@ -370,8 +475,8 @@ func ConfigureMultiKueueFederation(
 			return nil, err
 		}
 		const diagTimeout = 10 * time.Second
-		diagCtx, diagCancel := context.WithTimeout(context.WithoutCancel(ctx), diagTimeout)
-		diagRep, diagErr := verifyMultiKueueConnectivity(diagCtx, federation, k8sclient.FastFailRequestOptions(min(diagTimeout, 5*time.Second)))
+		diagCtx, diagCancel := k8sclient.WithFastFailTimeout(context.WithoutCancel(ctx), diagTimeout)
+		diagRep, diagErr := verifyMultiKueueConnectivity(diagCtx, federation, true, min(diagTimeout, 5*time.Second))
 		diagCancel()
 		diagStr := ""
 		if diagErr != nil {
@@ -395,8 +500,8 @@ type QueryMultiKueueStatusOptions struct {
 	RequestTimeout            time.Duration
 	IncludeClusterQueues      bool
 	IncludeJobSets            bool
-	PreloadedManagerWorkloads []map[string]any
-	PreloadedWorkerWorkloads  map[string][]map[string]any
+	PreloadedManagerWorkloads []*kueuev1beta2.Workload
+	PreloadedWorkerWorkloads  map[string][]*kueuev1beta2.Workload
 }
 
 // QueryMultiKueueStatus concurrently inspects manager and online worker chambers,
@@ -440,16 +545,18 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 			RequestTimeout:         opts.RequestTimeout,
 		})
 		for _, wl := range snap.RawWorkloads {
-			st := schema.AsMap(wl["status"])
+			if wl == nil || wl.Status.ClusterName == nil {
+				continue
+			}
 			// Count only confirmed status.clusterName dispatches (never speculative nominatedClusterNames).
-			cluster := strings.TrimSpace(schema.AnyToString(st["clusterName"]))
+			cluster := strings.TrimSpace(*wl.Status.ClusterName)
 			if cluster == "" {
 				continue
 			}
 			mu.Lock()
 			dispatched[cluster]++
-			if fin := schema.GetCondition(wl, "Finished"); fin != nil && schema.AsString(fin["status"]) == "True" {
-				if !IsFailedFinishCondition(schema.AnyToString(fin["reason"]), schema.AnyToString(fin["message"])) {
+			if fin := findLastMetaCondition(wl.Status.Conditions, kueuev1beta2.WorkloadFinished); fin != nil && fin.Status == metav1.ConditionTrue {
+				if !IsFailedFinishCondition(fin.Reason, fin.Message) {
 					finished[cluster]++
 				}
 			}
@@ -467,7 +574,7 @@ func QueryMultiKueueStatus(ctx context.Context, federation *MultiKueueFederation
 		wg.Add(1)
 		go func(ow OrderedWorkerHandle) {
 			defer wg.Done()
-			var preWLs []map[string]any
+			var preWLs []*kueuev1beta2.Workload
 			if opts.PreloadedWorkerWorkloads != nil {
 				preWLs = opts.PreloadedWorkerWorkloads[ow.Spec.ClusterName]
 			}
@@ -508,7 +615,7 @@ func CaptureFederationEndSnapshots(
 	evalEpoch float64,
 	offlineWorkers, unreachableWorkers []string,
 	timeout time.Duration,
-) map[string]map[string]any {
+) map[string]*k8sclient.ClusterSnapshot {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
@@ -532,20 +639,18 @@ func CaptureFederationEndSnapshots(
 		}
 	}
 
-	results := make(map[string]map[string]any, len(targets))
+	results := make(map[string]*k8sclient.ClusterSnapshot, len(targets))
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, t := range targets {
 		wg.Add(1)
 		go func(t capTarget) {
 			defer wg.Done()
-			var snap map[string]any
+			var snap *k8sclient.ClusterSnapshot
 			if cc := t.mgr.ChamberClient(); cc != nil {
 				snap = cc.CaptureClusterSaturationSnapshot(ctx, evalEpoch, t.isWorker, timeout, nil, nil)
-				if snap != nil {
-					if _, has := snap["capturedAtEpoch"]; !has {
-						snap["capturedAtEpoch"] = evalEpoch
-					}
+				if snap != nil && snap.CapturedAtEpoch == 0 && evalEpoch != 0 {
+					snap.CapturedAtEpoch = evalEpoch
 				}
 			}
 			mu.Lock()

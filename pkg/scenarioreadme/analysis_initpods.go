@@ -22,6 +22,10 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -73,11 +77,11 @@ func maxMatchPods(wf *ParsedWorkload) int {
 
 func resolveT0LQCQ(
 	wf *ParsedWorkload,
-	lqsByKey map[schema.NamespaceNameKey]map[string]any,
-	cqsByName map[string]map[string]any,
+	lqsByKey map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue,
+	cqsByName map[string]*kueuev1beta2.ClusterQueue,
 	manageJobsWithoutQueueName bool,
-	namespacesByName map[string]map[string]any,
-	kueueConfig map[string]any,
+	namespacesByName map[string]*corev1.Namespace,
+	kueueConfig *unstructured.Unstructured,
 ) (string, string) {
 	ns := wf.Namespace
 	lqName := ""
@@ -104,7 +108,7 @@ func resolveT0LQCQ(
 
 	if lqName != "" && cqName == "" {
 		if lqDoc := lqsByKey[schema.NamespaceNameKey{Namespace: ns, Name: lqName}]; lqDoc != nil {
-			cqName = schema.AsString(schema.AsMap(lqDoc["spec"])["clusterQueue"])
+			cqName = string(lqDoc.Spec.ClusterQueue)
 		}
 	}
 
@@ -112,7 +116,7 @@ func resolveT0LQCQ(
 
 	if lqName == "" && cqName != "" {
 		for _, k := range sortedLQKeys {
-			if k.Namespace == ns && schema.AsString(schema.AsMap(lqsByKey[k]["spec"])["clusterQueue"]) == cqName {
+			if k.Namespace == ns && lqsByKey[k] != nil && string(lqsByKey[k].Spec.ClusterQueue) == cqName {
 				lqName = k.Name
 				break
 			}
@@ -128,8 +132,8 @@ func resolveT0LQCQ(
 		}
 		if len(nsLQs) == 1 {
 			lqName = nsLQs[0].Name
-			if cqName == "" {
-				cqName = schema.AsString(schema.AsMap(lqsByKey[nsLQs[0]]["spec"])["clusterQueue"])
+			if cqName == "" && lqsByKey[nsLQs[0]] != nil {
+				cqName = string(lqsByKey[nsLQs[0]].Spec.ClusterQueue)
 			}
 		}
 	}
@@ -220,16 +224,11 @@ func isActiveT0Workload(wf *ParsedWorkload, effectiveStartEp float64) bool {
 	return true
 }
 
-func parseAggregatedPodCount(pl map[string]any) int {
-	raw := pl["aggregatedPodCount"]
-	if raw == nil {
+func parseAggregatedPodCount(pl *schema.ScrapedPodPayload) int {
+	if pl == nil || pl.AggregatedPodCount <= 0 {
 		return 0
 	}
-	cnt, ok := schema.AsInt(raw)
-	if !ok || cnt <= 0 {
-		return 0
-	}
-	return cnt
+	return int(pl.AggregatedPodCount)
 }
 
 type initialPodStats struct {
@@ -272,11 +271,11 @@ func formatParsedResourceProfile(reqs map[string]float64) string {
 	return strings.Join(parts, ", ")
 }
 
-func formatRawResourceProfile(rawReq map[string]any) string {
+func formatRawResourceProfile(rawReq map[string]string) string {
 	keys := slices.Sorted(maps.Keys(rawReq))
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf("`%s: %s`", k, schema.AnyToString(rawReq[k])))
+		parts = append(parts, fmt.Sprintf("`%s: %s`", k, rawReq[k]))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -318,7 +317,7 @@ func (s *initialPodStats) recordSynthesized(wfNS string, count int, reqs map[str
 	}
 }
 
-func collectInitialPodStats(qualifying []schema.InitialPodEntry, effectiveStartEp float64) *initialPodStats {
+func collectInitialPodStats(qualifying []schema.ScrapedPodEntry, effectiveStartEp float64) *initialPodStats {
 	stats := newInitialPodStats()
 	for _, entry := range qualifying {
 		pl := entry.Payload
@@ -333,12 +332,22 @@ func collectInitialPodStats(qualifying []schema.InitialPodEntry, effectiveStartE
 		stats.observedRealPods += podWeight
 		stats.nsCounts[entry.Namespace] += podWeight
 
-		placement := firstNonEmpty(pl["placement"], schema.AsMap(pl["spec"])["nodeName"])
+		placement := ""
+		var rawReq schema.FlexStringMap
+		var podSpec *corev1.PodSpec
+		if pl != nil {
+			nodeName := ""
+			if pl.Spec != nil {
+				nodeName = pl.Spec.NodeName
+				podSpec = pl.Spec
+			}
+			placement = firstNonEmpty(pl.Placement, nodeName)
+			rawReq = pl.ResourceRequest
+		}
 		if placement != "" {
 			stats.nodesUsed[placement] += podWeight
 		}
 
-		rawReq := schema.AsMap(pl["resourceRequest"])
 		parsedSingle := make(map[string]float64)
 		if len(rawReq) > 0 {
 			if !isAggregate {
@@ -348,7 +357,10 @@ func collectInitialPodStats(qualifying []schema.InitialPodEntry, effectiveStartE
 				parsedSingle[rk] = schema.ParseK8sQuantity(rv, rk)
 			}
 		} else {
-			pReqs := schema.ExtractPodSpecResources(schema.AsMap(pl["spec"]), false)
+			pReqs := map[string]float64{}
+			if podSpec != nil {
+				pReqs = schema.ExtractTypedPodResources(&corev1.Pod{Spec: *podSpec}, false)
+			}
 			if !isAggregate {
 				stats.podProfiles[formatParsedResourceProfile(pReqs)]++
 			}
@@ -391,16 +403,16 @@ type initialPodSummary struct {
 }
 
 func summarizeInitialPods(
-	podNewEvents map[schema.NamespaceNameKey]schema.InitialPodEvent,
+	podNewEvents map[schema.NamespaceNameKey]schema.ScrapedPodEvent,
 	podDeleteEpochs map[schema.NamespaceNameKey]float64,
-	podIncarnations []schema.InitialPodEntry,
+	podIncarnations []schema.ScrapedPodEntry,
 	t0Epoch, tFirstUnadmitted *float64,
 	admittedAtStart, unadmitted []*ParsedWorkload,
 	earliestAdmitByNS map[string]float64,
-	lqsByKey map[schema.NamespaceNameKey]map[string]any,
-	cqsByName map[string]map[string]any,
-	kueueConfig map[string]any,
-	namespacesByName map[string]map[string]any,
+	lqsByKey map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue,
+	cqsByName map[string]*kueuev1beta2.ClusterQueue,
+	kueueConfig *unstructured.Unstructured,
+	namespacesByName map[string]*corev1.Namespace,
 	totalNodeCount int,
 ) (*initialPodSummary, error) {
 	effectiveStartEp := 0.0
@@ -437,14 +449,14 @@ func summarizeInitialPods(
 	}
 
 	initWin := 1.0
-	var incsArg []schema.InitialPodEntry
+	var incsArg []schema.ScrapedPodEntry
 	if len(podIncarnations) > 0 {
 		incsArg = podIncarnations
 	}
-	qualifying, _, err := schema.FilterInitialRunningPods(
+	qualifying, _, err := schema.FilterInitialScrapedPods(
 		podNewEvents,
 		podDeleteEpochs,
-		schema.FilterInitialRunningPodsOptions{
+		schema.FilterInitialScrapedPodsOptions{
 			T0Epoch:                  effectiveStartEp,
 			EffectiveStartEpoch:      effectiveStartEp,
 			InitialWindowSec:         &initWin,

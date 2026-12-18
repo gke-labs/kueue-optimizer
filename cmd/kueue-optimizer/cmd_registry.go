@@ -59,11 +59,46 @@ func runRegistryCmd(ctx context.Context, args []string, stdout, stderr io.Writer
 	return dispatchSubcommand(ctx, "registry subcommand", registryRootUsage, args, stdout, stderr, registrySubcommands)
 }
 
+type registryJSONError struct {
+	Error     string `json:"error"`
+	Namespace string `json:"namespace"`
+	Running   bool   `json:"running"`
+}
+
+type registryJSONNotFound struct {
+	Message   string `json:"message"`
+	Namespace string `json:"namespace"`
+	Running   bool   `json:"running"`
+}
+
+type registryMemoryUsageJSON struct {
+	usage *chamber.RegistryMemoryUsage
+}
+
+func (m registryMemoryUsageJSON) MarshalJSON() ([]byte, error) {
+	if m.usage == nil {
+		return []byte("{}"), nil
+	}
+	return json.Marshal(m.usage)
+}
+
+type registryJSONStatus struct {
+	Endpoint         string                       `json:"endpoint"`
+	Error            *string                      `json:"error,omitempty"`
+	Images           []chamber.RegistryImageEntry `json:"images"`
+	MemoryUsage      registryMemoryUsageJSON      `json:"memory_usage"`
+	MemoryUsageError *string                      `json:"memory_usage_error,omitempty"`
+	Namespace        string                       `json:"namespace"`
+	NodePort         int                          `json:"node_port"`
+	ReadyReplicas    int                          `json:"ready_replicas"`
+	Running          bool                         `json:"running"`
+}
+
 func writeRegistryJSONError(stdout io.Writer, namespace, errMsg string) {
-	raw, _ := json.MarshalIndent(map[string]any{
-		"namespace": namespace,
-		"running":   false,
-		"error":     errMsg,
+	raw, _ := json.MarshalIndent(registryJSONError{
+		Error:     errMsg,
+		Namespace: namespace,
+		Running:   false,
 	}, "", "  ")
 	fmt.Fprintln(stdout, string(raw))
 }
@@ -279,10 +314,10 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 	if dep == nil {
 		msg := fmt.Sprintf("No per-chamber registry found in namespace '%s'.", mgr.ChamberNamespace)
 		if asJSON {
-			raw, _ := json.MarshalIndent(map[string]any{
-				"namespace": mgr.ChamberNamespace,
-				"running":   false,
-				"message":   msg,
+			raw, _ := json.MarshalIndent(registryJSONNotFound{
+				Message:   msg,
+				Namespace: mgr.ChamberNamespace,
+				Running:   false,
 			}, "", "  ")
 			fmt.Fprintln(stdout, string(raw))
 		} else {
@@ -311,24 +346,22 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 	regPort := mgr.EffectiveRegistryPort()
 
 	if asJSON {
-		var memJSON any = map[string]any{}
-		if memUsage != nil {
-			memJSON = memUsage
-		}
-		payload := map[string]any{
-			"namespace":      mgr.ChamberNamespace,
-			"running":        readyReplicas > 0,
-			"ready_replicas": readyReplicas,
-			"endpoint":       fmt.Sprintf("localhost:%d", regPort),
-			"node_port":      regPort,
-			"memory_usage":   memJSON,
-			"images":         images,
+		payload := registryJSONStatus{
+			Endpoint:      fmt.Sprintf("localhost:%d", regPort),
+			Images:        images,
+			MemoryUsage:   registryMemoryUsageJSON{usage: memUsage},
+			Namespace:     mgr.ChamberNamespace,
+			NodePort:      regPort,
+			ReadyReplicas: readyReplicas,
+			Running:       readyReplicas > 0,
 		}
 		if readyReplicas > 0 && memErr != nil {
-			payload["memory_usage_error"] = memErr.Error()
+			msg := memErr.Error()
+			payload.MemoryUsageError = &msg
 		}
 		if listErr != nil {
-			payload["error"] = fmt.Sprintf("failed to list chamber registry images: %v", listErr)
+			msg := fmt.Sprintf("failed to list chamber registry images: %v", listErr)
+			payload.Error = &msg
 		}
 		raw, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Fprintln(stdout, string(raw))

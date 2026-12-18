@@ -16,7 +16,6 @@ package chamber
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,6 +23,10 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -43,8 +46,22 @@ func StripDescriptions(obj any) {
 	stripDescriptions(obj, false)
 }
 
+type yamlLabelSelectorReq struct {
+	Key      string   `yaml:"key"`
+	Operator string   `yaml:"operator"`
+	Values   []string `yaml:"values"`
+}
+
 func stripDescriptions(obj any, inProperties bool) {
 	switch tv := obj.(type) {
+	case *unstructured.Unstructured:
+		if tv != nil {
+			stripDescriptions(tv.Object, inProperties)
+		}
+	case []*unstructured.Unstructured:
+		for _, item := range tv {
+			stripDescriptions(item, false)
+		}
 	case map[string]any:
 		if !inProperties {
 			if _, isStr := tv["description"].(string); isStr {
@@ -75,12 +92,17 @@ func RewriteWebhookClientConfig(whCfg map[string]any, caBundle string, port int)
 }
 
 // RewriteExternalNameService converts a cluster-internal Service into an ExternalName Service.
-func RewriteExternalNameService(doc map[string]any, externalName string) {
-	spec := schema.EnsureMap(doc, "spec")
-	delete(spec, "ports")
-	delete(spec, "selector")
-	spec["type"] = "ExternalName"
-	spec["externalName"] = externalName
+func RewriteExternalNameService(doc *unstructured.Unstructured, externalName string) {
+	if doc == nil {
+		return
+	}
+	if doc.Object == nil {
+		doc.Object = map[string]any{}
+	}
+	unstructured.RemoveNestedField(doc.Object, "spec", "ports")
+	unstructured.RemoveNestedField(doc.Object, "spec", "selector")
+	_ = unstructured.SetNestedField(doc.Object, string(corev1.ServiceTypeExternalName), "spec", "type")
+	_ = unstructured.SetNestedField(doc.Object, externalName, "spec", "externalName")
 }
 
 // SetNamespace updates the target namespace across Kustomize manifests and optional Prometheus scrape interval.
@@ -137,24 +159,27 @@ func RenderKWOKNodes(nodeCount, nodeCPU, nodeMemoryGB int) (string, error) {
 		return ApacheYAMLHeader, nil
 	}
 
-	docs := make([]map[string]any, 0, nodeCount)
+	nodes := make([]*corev1.Node, 0, nodeCount)
 	for i := 0; i < nodeCount; i++ {
 		name := fmt.Sprintf("kwok-node-%d", i)
 		cidr := fmt.Sprintf("10.244.%d.0/24", i)
-		resources := map[string]any{
-			"cpu":    strconv.Itoa(nodeCPU),
-			"memory": fmt.Sprintf("%dGi", nodeMemoryGB),
-			"pods":   "110",
+		resources := corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse(strconv.Itoa(nodeCPU)),
+			corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", nodeMemoryGB)),
+			corev1.ResourcePods:   resource.MustParse("110"),
 		}
-		docs = append(docs, map[string]any{
-			"apiVersion": "v1",
-			"kind":       "Node",
-			"metadata": map[string]any{
-				"annotations": map[string]any{
+		nodes = append(nodes, &corev1.Node{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: corev1.SchemeGroupVersion.String(),
+				Kind:       "Node",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name,
+				Annotations: map[string]string{
 					"kwok.x-k8s.io/node":           "fake",
 					"node.alpha.kubernetes.io/ttl": "0",
 				},
-				"labels": map[string]any{
+				Labels: map[string]string{
 					"beta.kubernetes.io/arch":       "amd64",
 					"beta.kubernetes.io/os":         "linux",
 					"kubernetes.io/arch":            "amd64",
@@ -164,32 +189,32 @@ func RenderKWOKNodes(nodeCount, nodeCPU, nodeMemoryGB int) (string, error) {
 					"node-role.kubernetes.io/agent": "",
 					"type":                          "kwok",
 				},
-				"name": name,
 			},
-			"spec": map[string]any{
-				"podCIDR":  cidr,
-				"podCIDRs": []any{cidr},
+			Spec: corev1.NodeSpec{
+				PodCIDR:  cidr,
+				PodCIDRs: []string{cidr},
 			},
-			"status": map[string]any{
-				"allocatable": maps.Clone(resources),
-				"capacity":    maps.Clone(resources),
-				"nodeInfo": map[string]any{
-					"architecture":     "amd64",
-					"kubeProxyVersion": "fake",
-					"kubeletVersion":   "fake",
-					"operatingSystem":  "linux",
+			Status: corev1.NodeStatus{
+				Allocatable: resources.DeepCopy(),
+				Capacity:    resources,
+				NodeInfo: corev1.NodeSystemInfo{
+					Architecture:     "amd64",
+					KubeProxyVersion: "fake",
+					KubeletVersion:   "fake",
+					OperatingSystem:  "linux",
 				},
 			},
 		})
 	}
-	return ApacheYAMLHeader + schema.DocsToPrettyYAML(docs), nil
+	rendered, err := nodesToPrettyYAML(nodes)
+	if err != nil {
+		return "", err
+	}
+	return ApacheYAMLHeader + rendered, nil
 }
 
-func isHeartbeatStageDoc(doc map[string]any) bool {
-	if doc == nil {
-		return false
-	}
-	return schema.AsString(doc["kind"]) == "Stage" && schema.MetaName(doc) == "node-heartbeat-with-lease"
+func isHeartbeatStageDoc(doc *unstructured.Unstructured) bool {
+	return doc != nil && doc.GetKind() == "Stage" && doc.GetName() == "node-heartbeat-with-lease"
 }
 
 // PatchKWOKHeartbeatStageDocs parses upstream KWOK heartbeat Stage YAML and injects
@@ -236,10 +261,10 @@ func PatchKWOKHeartbeatStageDocs(rawYAML string) ([]*yaml.Node, bool, error) {
 			}
 		}
 		if !alreadyPresent {
-			entry, encErr := encodeValueToNode(map[string]any{
-				"key":      nodeFailedSelectorKey,
-				"operator": "NotIn",
-				"values":   []any{"true"},
+			entry, encErr := encodeValueToNode(yamlLabelSelectorReq{
+				Key:      nodeFailedSelectorKey,
+				Operator: string(metav1.LabelSelectorOpNotIn),
+				Values:   []string{"true"},
 			})
 			if encErr != nil {
 				return nil, false, encErr
@@ -306,7 +331,7 @@ func UpdateKWOKHeartbeat(stagesPath, upstreamHeartbeatYAML string) error {
 		insertIdx := len(outChunks)
 		for i, chunk := range outChunks {
 			docs, _ := parseYAMLDocsStrict(chunk)
-			if len(docs) == 1 && schema.AsString(docs[0]["kind"]) == "Stage" && schema.MetaName(docs[0]) == "node-initialize" {
+			if len(docs) == 1 && docs[0].GetKind() == "Stage" && docs[0].GetName() == "node-initialize" {
 				insertIdx = i + 1
 				break
 			}

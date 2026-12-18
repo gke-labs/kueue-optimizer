@@ -23,7 +23,11 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -76,23 +80,34 @@ func PrintMultiKueueDryRun(mkBundle *MultiKueueScenarioBundle, opts TestrunnerOp
 	fmt.Fprintln(out, rule)
 
 	limit := opts.DryRunLimit
-	sliceDocs := func(docs []map[string]any) []map[string]any {
-		if limit > 0 && len(docs) > limit {
-			return docs[:limit]
+	dumpRuntimeObjectsYAML := func(docs []runtime.Object) (int, string, error) {
+		sample := docs
+		if limit > 0 && len(sample) > limit {
+			sample = sample[:limit]
 		}
-		return docs
+		uDocs := make([]*unstructured.Unstructured, 0, len(sample))
+		for _, d := range sample {
+			if isNilRuntimeObject(d) {
+				continue
+			}
+			if u, err := schema.ObjectToUnstructuredForSSA(d, false); err == nil && u != nil {
+				uDocs = append(uDocs, u)
+			}
+		}
+		yamlStr, err := chamber.DumpYAMLDocs(uDocs)
+		return len(sample), yamlStr, err
 	}
-	sampleMgrDocs := sliceDocs(mgrB.PrereqAndQueueDocs)
-	fmt.Fprintf(out, "# === Management prerequisite & queue objects (showing %d of %d) ===\n", len(sampleMgrDocs), len(mgrB.PrereqAndQueueDocs))
-	if yamlStr, err := chamber.DumpYAMLDocs(sampleMgrDocs); err == nil {
-		fmt.Fprint(out, yamlStr)
+	sampleMgrCnt, mgrYAML, mgrYAMLErr := dumpRuntimeObjectsYAML(mgrB.PrereqAndQueueDocs)
+	fmt.Fprintf(out, "# === Management prerequisite & queue objects (showing %d of %d) ===\n", sampleMgrCnt, len(mgrB.PrereqAndQueueDocs))
+	if mgrYAMLErr == nil {
+		fmt.Fprint(out, mgrYAML)
 	}
 	if len(mgrB.ScheduledWorkflows) > 0 {
 		n := len(mgrB.ScheduledWorkflows)
 		if limit > 0 && n > limit {
 			n = limit
 		}
-		wfDocs := make([]map[string]any, n)
+		wfDocs := make([]*unstructured.Unstructured, n)
 		for i := 0; i < n; i++ {
 			wfDocs[i] = mgrB.ScheduledWorkflows[i].Manifest
 		}
@@ -103,10 +118,10 @@ func PrintMultiKueueDryRun(mkBundle *MultiKueueScenarioBundle, opts TestrunnerOp
 	}
 	for _, ws := range topo.Workers {
 		wb := mkBundle.Workers[ws.ClusterName]
-		sampleW := sliceDocs(wb.Bundle.PrereqAndQueueDocs)
-		fmt.Fprintf(out, "---\n# === Worker '%s' prerequisite & queue objects (showing %d of %d; %d KWOK Node(s)) ===\n", ws.ClusterName, len(sampleW), len(wb.Bundle.PrereqAndQueueDocs), len(wb.Bundle.Nodes))
-		if yamlStr, err := chamber.DumpYAMLDocs(sampleW); err == nil {
-			fmt.Fprint(out, yamlStr)
+		sampleWCnt, wYAML, wYAMLErr := dumpRuntimeObjectsYAML(wb.Bundle.PrereqAndQueueDocs)
+		fmt.Fprintf(out, "---\n# === Worker '%s' prerequisite & queue objects (showing %d of %d; %d KWOK Node(s)) ===\n", ws.ClusterName, sampleWCnt, len(wb.Bundle.PrereqAndQueueDocs), len(wb.Bundle.Nodes))
+		if wYAMLErr == nil {
+			fmt.Fprint(out, wYAML)
 		}
 	}
 }
@@ -280,7 +295,7 @@ func hotSwapReusedChambersKueueImage(ctx context.Context, opts TestrunnerOptions
 	})
 }
 
-func lookupManagerSnapshot(preCollected map[string]map[string]any) map[string]any {
+func lookupManagerSnapshot(preCollected map[string]*k8sclient.ClusterSnapshot) *k8sclient.ClusterSnapshot {
 	if snap := preCollected[schema.ManagerSnapshotKey]; snap != nil {
 		return snap
 	}
@@ -293,7 +308,7 @@ func reportMultiKueueMetrics(
 	federation *chamber.MultiKueueFederation,
 	mkBundle *MultiKueueScenarioBundle,
 	replayResult ReplayResult,
-	cachedSnapshots, endSnapshots map[string]map[string]any,
+	cachedSnapshots, endSnapshots map[string]*k8sclient.ClusterSnapshot,
 	offlineWorkers, unreachableWorkers map[string]bool,
 	workerOutageEpochs map[string]float64,
 	workerOutageIntervals map[string][]metrics.OutageInterval,
@@ -308,7 +323,7 @@ func reportMultiKueueMetrics(
 	for w := range unreachableWorkers {
 		allOffline[w] = true
 	}
-	preCollected := make(map[string]map[string]any)
+	preCollected := make(map[string]*k8sclient.ClusterSnapshot)
 	for k, v := range cachedSnapshots {
 		if v != nil {
 			preCollected[k] = v

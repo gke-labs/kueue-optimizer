@@ -23,6 +23,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func writeJSONL(t *testing.T, path string, events []map[string]any) {
@@ -323,8 +325,8 @@ func TestLoaderInvariantsSynthetic(t *testing.T) {
 
 	// L1: CQ admissionChecksStrategy stripped
 	for _, doc := range bundle.PrereqAndQueueDocs {
-		if asString(doc["kind"]) == "ClusterQueue" {
-			if _, exists := asMap(doc["spec"])["admissionChecksStrategy"]; exists {
+		if cq, ok := doc.(*kueuev1beta2.ClusterQueue); ok {
+			if cq.Spec.AdmissionChecksStrategy != nil {
 				t.Fatalf("expected non-MultiKueue admissionChecksStrategy to be stripped from CQ")
 			}
 		}
@@ -465,7 +467,10 @@ func TestLoaderPodSetChunkingAndSkipInitialOffsetConvergence(t *testing.T) {
 		t.Fatalf("expected 10 heterogeneous PodSets to chunk into 2 InitialWorkloads (<=8 each), got %d", len(bundle.InitialWorkloads))
 	}
 	for _, iwl := range bundle.InitialWorkloads {
-		psCount := len(asSlice(asMap(iwl.WorkloadManifest["spec"])["podSets"]))
+		psCount := 0
+		if iwl.WorkloadManifest != nil {
+			psCount = len(iwl.WorkloadManifest.Spec.PodSets)
+		}
 		if psCount > 8 {
 			t.Fatalf("chunk %s exceeded Kueue 8-PodSet limit: got %d", iwl.WorkloadName, psCount)
 		}

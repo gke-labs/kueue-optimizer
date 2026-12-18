@@ -164,7 +164,7 @@ type ChamberManager struct {
 	pollInterval            time.Duration
 	promBaseURLOverride     string
 	registryBaseURLOverride string
-	deployChamberHook       func(ctx context.Context, initialNodes []map[string]any, setInitialNodes bool) error
+	deployChamberHook       func(ctx context.Context, initialNodes []*corev1.Node, setInitialNodes bool) error
 	closeAPIServerPFHook    func(pf *k8sclient.ServicePortForward)
 }
 

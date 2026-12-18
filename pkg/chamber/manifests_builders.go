@@ -15,11 +15,17 @@
 package chamber
 
 import (
-	"encoding/base64"
 	"fmt"
 	"maps"
 	"strconv"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -40,7 +46,7 @@ type KWOKNodeOptions struct {
 }
 
 // BuildKWOKNodeManifest builds a simulated KWOK Node manifest with annotations for Stage/node-initialize.
-func BuildKWOKNodeManifest(opts KWOKNodeOptions) map[string]any {
+func BuildKWOKNodeManifest(opts KWOKNodeOptions) *corev1.Node {
 	pods := opts.Pods
 	if pods <= 0 {
 		pods = 110
@@ -58,7 +64,7 @@ func BuildKWOKNodeManifest(opts KWOKNodeOptions) map[string]any {
 		cidr = fmt.Sprintf("10.%d.%d.0/24", octet2, octet3)
 	}
 
-	annotations := map[string]any{
+	annotations := map[string]string{
 		"kwok.x-k8s.io/node":                 "fake",
 		"node.alpha.kubernetes.io/ttl":       "0",
 		"kueue-optimizer.gke.io/node-cpu":    strconv.Itoa(opts.CPU),
@@ -69,11 +75,9 @@ func BuildKWOKNodeManifest(opts KWOKNodeOptions) map[string]any {
 		annotations["kueue-optimizer.gke.io/node-accel-resource"] = opts.AccelResource
 		annotations["kueue-optimizer.gke.io/node-accel-count"] = strconv.Itoa(opts.AccelCount)
 	}
-	for k, v := range opts.ExtraAnnotations {
-		annotations[k] = v
-	}
+	maps.Copy(annotations, opts.ExtraAnnotations)
 
-	labels := map[string]any{
+	labels := map[string]string{
 		"beta.kubernetes.io/arch":          "amd64",
 		"beta.kubernetes.io/os":            "linux",
 		"kubernetes.io/arch":               "amd64",
@@ -84,136 +88,141 @@ func BuildKWOKNodeManifest(opts KWOKNodeOptions) map[string]any {
 		"type":                             "kwok",
 		"kueue-optimizer.gke.io/node-role": role,
 	}
-	for k, v := range opts.ExtraLabels {
-		labels[k] = v
-	}
+	maps.Copy(labels, opts.ExtraLabels)
 
-	resources := map[string]any{
-		"cpu":    strconv.Itoa(opts.CPU),
-		"memory": fmt.Sprintf("%dGi", opts.MemGi),
-		"pods":   strconv.Itoa(pods),
+	resources := corev1.ResourceList{
+		corev1.ResourceCPU:    resource.MustParse(strconv.Itoa(opts.CPU)),
+		corev1.ResourceMemory: resource.MustParse(fmt.Sprintf("%dGi", opts.MemGi)),
+		corev1.ResourcePods:   resource.MustParse(strconv.Itoa(pods)),
 	}
 	if opts.AccelResource != "" && opts.AccelCount > 0 {
-		resources[opts.AccelResource] = strconv.Itoa(opts.AccelCount)
+		resources[corev1.ResourceName(opts.AccelResource)] = resource.MustParse(strconv.Itoa(opts.AccelCount))
 	}
 
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata": map[string]any{
-			"name":        opts.Name,
-			"annotations": annotations,
-			"labels":      labels,
+	return &corev1.Node{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "Node",
 		},
-		"spec": map[string]any{
-			"podCIDR":  cidr,
-			"podCIDRs": []any{cidr},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        opts.Name,
+			Annotations: annotations,
+			Labels:      labels,
 		},
-		"status": map[string]any{
-			"allocatable": maps.Clone(resources),
-			"capacity":    maps.Clone(resources),
-			"nodeInfo": map[string]any{
-				"architecture":     "amd64",
-				"kubeProxyVersion": "fake",
-				"kubeletVersion":   "fake",
-				"operatingSystem":  "linux",
+		Spec: corev1.NodeSpec{
+			PodCIDR:  cidr,
+			PodCIDRs: []string{cidr},
+		},
+		Status: corev1.NodeStatus{
+			Allocatable: resources.DeepCopy(),
+			Capacity:    resources,
+			NodeInfo: corev1.NodeSystemInfo{
+				Architecture:     "amd64",
+				KubeProxyVersion: "fake",
+				KubeletVersion:   "fake",
+				OperatingSystem:  "linux",
 			},
 		},
 	}
 }
 
 // BuildNamespaceManifest builds a Kubernetes Namespace manifest.
-func BuildNamespaceManifest(name, partOf string, excludeFromKueue bool, extraLabels map[string]string) map[string]any {
+func BuildNamespaceManifest(name, partOf string, excludeFromKueue bool, extraLabels map[string]string) *corev1.Namespace {
 	if partOf == "" {
 		partOf = schema.ChamberPartOfLabelValue
 	}
-	labels := map[string]any{
+	labels := map[string]string{
 		"app.kubernetes.io/part-of": partOf,
 	}
 	if excludeFromKueue {
 		labels["kueue.x-k8s.io/exclude"] = "true"
 		labels["kueue-optimizer.gke.io/kueue-exclude"] = "true"
 	}
-	for k, v := range extraLabels {
-		labels[k] = v
-	}
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Namespace",
-		"metadata": map[string]any{
-			"name":   name,
-			"labels": labels,
+	maps.Copy(labels, extraLabels)
+	return &corev1.Namespace{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "Namespace",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   name,
+			Labels: labels,
 		},
 	}
 }
 
 // BuildResourceFlavorManifest builds a Kueue v1beta2 ResourceFlavor manifest.
-func BuildResourceFlavorManifest(name string, nodeLabels map[string]string) map[string]any {
+func BuildResourceFlavorManifest(name string, nodeLabels map[string]string) *kueuev1beta2.ResourceFlavor {
 	if name == "" {
 		name = schema.DefaultFlavorName
 	}
-	nl := map[string]any{}
+	nl := map[string]string{}
 	if nodeLabels == nil {
 		nl["type"] = "kwok"
 	} else {
-		for k, v := range nodeLabels {
-			nl[k] = v
-		}
+		maps.Copy(nl, nodeLabels)
 	}
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "ResourceFlavor",
-		"metadata":   map[string]any{"name": name},
-		"spec": map[string]any{
-			"nodeLabels": nl,
+	return &kueuev1beta2.ResourceFlavor{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "ResourceFlavor",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: kueuev1beta2.ResourceFlavorSpec{
+			NodeLabels: nl,
 		},
 	}
 }
 
 // BuildWorkloadPriorityClassManifest builds a Kueue v1beta2 WorkloadPriorityClass manifest.
-func BuildWorkloadPriorityClassManifest(name string, value int) map[string]any {
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "WorkloadPriorityClass",
-		"metadata":   map[string]any{"name": name},
-		"value":      value,
+func BuildWorkloadPriorityClassManifest(name string, value int) *kueuev1beta2.WorkloadPriorityClass {
+	return &kueuev1beta2.WorkloadPriorityClass{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "WorkloadPriorityClass",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Value:      int32(value),
 	}
 }
 
 // BuildPriorityClassManifest builds a Kubernetes scheduling.k8s.io/v1 PriorityClass manifest.
-func BuildPriorityClassManifest(name string, value int, globalDefault bool, description string) map[string]any {
-	doc := map[string]any{
-		"apiVersion":    "scheduling.k8s.io/v1",
-		"kind":          "PriorityClass",
-		"metadata":      map[string]any{"name": name},
-		"value":         value,
-		"globalDefault": globalDefault,
+func BuildPriorityClassManifest(name string, value int, globalDefault bool, description string) *schedulingv1.PriorityClass {
+	return &schedulingv1.PriorityClass{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: schedulingv1.SchemeGroupVersion.String(),
+			Kind:       "PriorityClass",
+		},
+		ObjectMeta:    metav1.ObjectMeta{Name: name},
+		Value:         int32(value),
+		GlobalDefault: globalDefault,
+		Description:   description,
 	}
-	if description != "" {
-		doc["description"] = description
-	}
-	return doc
 }
 
 // BuildRuntimeClassManifest builds a Kubernetes node.k8s.io/v1 RuntimeClass manifest.
-func BuildRuntimeClassManifest(name, handler string) map[string]any {
+func BuildRuntimeClassManifest(name, handler string) *nodev1.RuntimeClass {
 	if handler == "" {
 		handler = "runc"
 	}
-	return map[string]any{
-		"apiVersion": "node.k8s.io/v1",
-		"kind":       "RuntimeClass",
-		"metadata":   map[string]any{"name": name},
-		"handler":    handler,
+	return &nodev1.RuntimeClass{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: nodev1.SchemeGroupVersion.String(),
+			Kind:       "RuntimeClass",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Handler:    handler,
 	}
 }
 
 // BuildCohortManifest builds a Kueue v1beta2 Cohort manifest.
-func BuildCohortManifest(name string) map[string]any {
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "Cohort",
-		"metadata":   map[string]any{"name": name},
+func BuildCohortManifest(name string) *kueuev1beta2.Cohort {
+	return &kueuev1beta2.Cohort{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "Cohort",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
 	}
 }
 
@@ -234,79 +243,87 @@ type ClusterQueueOptions struct {
 	CohortName        string
 	EnablePreemption  bool
 	EnableFairSharing bool
-	FairSharingWeight any
+	FairSharingWeight *resource.Quantity
 	AdmissionChecks   []string
 }
 
 // BuildClusterQueueManifest builds a Kueue v1beta2 ClusterQueue manifest.
-func BuildClusterQueueManifest(opts ClusterQueueOptions) (map[string]any, error) {
+func BuildClusterQueueManifest(opts ClusterQueueOptions) (*kueuev1beta2.ClusterQueue, error) {
 	strategy := opts.QueueingStrategy
 	if strategy == "" {
-		strategy = "StrictFIFO"
+		strategy = string(kueuev1beta2.StrictFIFO)
 	}
 	flavor := opts.FlavorName
 	if flavor == "" {
 		flavor = schema.DefaultFlavorName
 	}
-	covered := make([]any, 0, len(opts.Resources))
-	resList := make([]any, 0, len(opts.Resources))
+
+	covered := make([]corev1.ResourceName, 0, len(opts.Resources))
+	resList := make([]kueuev1beta2.ResourceQuota, 0, len(opts.Resources))
 	for _, r := range opts.Resources {
-		covered = append(covered, r.Name)
-		entry := map[string]any{
-			"name":         r.Name,
-			"nominalQuota": r.NominalQuota,
+		nominal, err := resource.ParseQuantity(r.NominalQuota)
+		if err != nil {
+			return nil, fmt.Errorf("ClusterQueue %q resource %q invalid nominalQuota %q: %w", opts.Name, r.Name, r.NominalQuota, err)
+		}
+		covered = append(covered, corev1.ResourceName(r.Name))
+		entry := kueuev1beta2.ResourceQuota{
+			Name:         corev1.ResourceName(r.Name),
+			NominalQuota: nominal,
 		}
 		if r.BorrowingLimit != "" {
-			entry["borrowingLimit"] = r.BorrowingLimit
+			q, err := resource.ParseQuantity(r.BorrowingLimit)
+			if err != nil {
+				return nil, fmt.Errorf("ClusterQueue %q resource %q invalid borrowingLimit %q: %w", opts.Name, r.Name, r.BorrowingLimit, err)
+			}
+			entry.BorrowingLimit = &q
 		}
 		if r.LendingLimit != "" {
-			entry["lendingLimit"] = r.LendingLimit
+			q, err := resource.ParseQuantity(r.LendingLimit)
+			if err != nil {
+				return nil, fmt.Errorf("ClusterQueue %q resource %q invalid lendingLimit %q: %w", opts.Name, r.Name, r.LendingLimit, err)
+			}
+			entry.LendingLimit = &q
 		}
 		resList = append(resList, entry)
 	}
 
-	spec := map[string]any{
-		"namespaceSelector": map[string]any{},
-		"queueingStrategy":  strategy,
-		"resourceGroups": []any{
-			map[string]any{
-				"coveredResources": covered,
-				"flavors": []any{
-					map[string]any{
-						"name":      flavor,
-						"resources": resList,
+	spec := kueuev1beta2.ClusterQueueSpec{
+		NamespaceSelector: &metav1.LabelSelector{},
+		QueueingStrategy:  kueuev1beta2.QueueingStrategy(strategy),
+		CohortName:        kueuev1beta2.CohortReference(opts.CohortName),
+		ResourceGroups: []kueuev1beta2.ResourceGroup{
+			{
+				CoveredResources: covered,
+				Flavors: []kueuev1beta2.FlavorQuotas{
+					{
+						Name:      kueuev1beta2.ResourceFlavorReference(flavor),
+						Resources: resList,
 					},
 				},
 			},
 		},
 	}
-	if opts.CohortName != "" {
-		spec["cohortName"] = opts.CohortName
-	}
-	if opts.EnableFairSharing {
-		w := opts.FairSharingWeight
-		if w == nil {
-			w = 1
-		}
-		spec["fairSharing"] = map[string]any{"weight": w}
-	} else if opts.FairSharingWeight != nil {
-		spec["fairSharing"] = map[string]any{"weight": opts.FairSharingWeight}
+	if opts.FairSharingWeight != nil {
+		w := opts.FairSharingWeight.DeepCopy()
+		spec.FairSharing = &kueuev1beta2.FairSharing{Weight: &w}
+	} else if opts.EnableFairSharing {
+		spec.FairSharing = &kueuev1beta2.FairSharing{Weight: resource.NewQuantity(1, resource.DecimalSI)}
 	}
 	if opts.EnablePreemption {
-		preempt := map[string]any{
-			"withinClusterQueue":  "LowerPriority",
-			"reclaimWithinCohort": "Any",
+		preempt := &kueuev1beta2.ClusterQueuePreemption{
+			WithinClusterQueue:  kueuev1beta2.PreemptionPolicyLowerPriority,
+			ReclaimWithinCohort: kueuev1beta2.PreemptionPolicyAny,
 		}
 		if !opts.EnableFairSharing {
-			preempt["borrowWithinCohort"] = map[string]any{
-				"policy": "LowerPriority",
+			preempt.BorrowWithinCohort = &kueuev1beta2.BorrowWithinCohort{
+				Policy: kueuev1beta2.BorrowWithinCohortPolicyLowerPriority,
 			}
 		}
-		spec["preemption"] = preempt
+		spec.Preemption = preempt
 	}
 	if len(opts.AdmissionChecks) > 0 {
 		seen := make(map[string]bool, len(opts.AdmissionChecks))
-		checks := make([]any, 0, len(opts.AdmissionChecks))
+		checks := make([]kueuev1beta2.AdmissionCheckStrategyRule, 0, len(opts.AdmissionChecks))
 		for _, ac := range opts.AdmissionChecks {
 			acName := strings.TrimSpace(ac)
 			if acName == "" {
@@ -316,72 +333,82 @@ func BuildClusterQueueManifest(opts ClusterQueueOptions) (map[string]any, error)
 				return nil, fmt.Errorf("duplicate AdmissionCheck name in ClusterQueue %q: %q", opts.Name, acName)
 			}
 			seen[acName] = true
-			checks = append(checks, map[string]any{"name": acName})
+			checks = append(checks, kueuev1beta2.AdmissionCheckStrategyRule{
+				Name: kueuev1beta2.AdmissionCheckReference(acName),
+			})
 		}
 		if len(checks) > 64 {
 			return nil, fmt.Errorf("ClusterQueue %q specifies %d admissionChecks (Kueue CRD maximum is 64)", opts.Name, len(checks))
 		}
 		if len(checks) > 0 {
-			spec["admissionChecksStrategy"] = map[string]any{"admissionChecks": checks}
+			spec.AdmissionChecksStrategy = &kueuev1beta2.AdmissionChecksStrategy{AdmissionChecks: checks}
 		}
 	}
 
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "ClusterQueue",
-		"metadata":   map[string]any{"name": opts.Name},
-		"spec":       spec,
+	return &kueuev1beta2.ClusterQueue{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "ClusterQueue",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: opts.Name},
+		Spec:       spec,
 	}, nil
 }
 
 // BuildLocalQueueManifest builds a Kueue v1beta2 LocalQueue manifest.
-func BuildLocalQueueManifest(name, namespace, clusterQueue string) map[string]any {
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "LocalQueue",
-		"metadata": map[string]any{
-			"name":      name,
-			"namespace": namespace,
+func BuildLocalQueueManifest(name, namespace, clusterQueue string) *kueuev1beta2.LocalQueue {
+	return &kueuev1beta2.LocalQueue{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "LocalQueue",
 		},
-		"spec": map[string]any{
-			"clusterQueue": clusterQueue,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+		},
+		Spec: kueuev1beta2.LocalQueueSpec{
+			ClusterQueue: kueuev1beta2.ClusterQueueReference(clusterQueue),
 		},
 	}
 }
 
 // BuildMultiKueueKubeconfigSecretManifest builds an Opaque Secret storing a worker kubeconfig under key "kubeconfig".
-func BuildMultiKueueKubeconfigSecretManifest(name, kubeconfigYAML, namespace string) map[string]any {
+func BuildMultiKueueKubeconfigSecretManifest(name, kubeconfigYAML, namespace string) *corev1.Secret {
 	if namespace == "" {
 		namespace = "kueue-system"
 	}
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]any{
-			"name":      name,
-			"namespace": namespace,
-			"labels": map[string]any{
+	return &corev1.Secret{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: corev1.SchemeGroupVersion.String(),
+			Kind:       "Secret",
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels: map[string]string{
 				"app.kubernetes.io/part-of": schema.MultiKueuePartOfLabelValue,
 			},
 		},
-		"type": "Opaque",
-		"data": map[string]any{
-			"kubeconfig": base64.StdEncoding.EncodeToString([]byte(kubeconfigYAML)),
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			kueuev1beta2.MultiKueueConfigSecretKey: []byte(kubeconfigYAML),
 		},
 	}
 }
 
 // BuildMultiKueueClusterManifest builds a Kueue v1beta2 MultiKueueCluster manifest referencing a Secret.
-func BuildMultiKueueClusterManifest(name, secretName string) map[string]any {
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "MultiKueueCluster",
-		"metadata":   map[string]any{"name": name},
-		"spec": map[string]any{
-			"clusterSource": map[string]any{
-				"kubeConfig": map[string]any{
-					"locationType": "Secret",
-					"location":     secretName,
+func BuildMultiKueueClusterManifest(name, secretName string) *kueuev1beta2.MultiKueueCluster {
+	return &kueuev1beta2.MultiKueueCluster{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "MultiKueueCluster",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: kueuev1beta2.MultiKueueClusterSpec{
+			ClusterSource: kueuev1beta2.ClusterSource{
+				KubeConfig: &kueuev1beta2.KubeConfig{
+					LocationType: kueuev1beta2.SecretLocationType,
+					Location:     secretName,
 				},
 			},
 		},
@@ -389,9 +416,9 @@ func BuildMultiKueueClusterManifest(name, secretName string) map[string]any {
 }
 
 // BuildMultiKueueConfigManifest builds a Kueue v1beta2 MultiKueueConfig manifest (1..20 unique clusters).
-func BuildMultiKueueConfigManifest(name string, clusters []string) (map[string]any, error) {
+func BuildMultiKueueConfigManifest(name string, clusters []string) (*kueuev1beta2.MultiKueueConfig, error) {
 	seen := make(map[string]bool, len(clusters))
-	clean := make([]any, 0, len(clusters))
+	clean := make([]string, 0, len(clusters))
 	for _, c := range clusters {
 		cname := strings.TrimSpace(c)
 		if cname == "" {
@@ -406,31 +433,35 @@ func BuildMultiKueueConfigManifest(name string, clusters []string) (map[string]a
 	if len(clean) < 1 || len(clean) > 20 {
 		return nil, fmt.Errorf("MultiKueueConfig %q must specify between 1 and 20 unique clusters, got %d", name, len(clean))
 	}
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "MultiKueueConfig",
-		"metadata":   map[string]any{"name": name},
-		"spec": map[string]any{
-			"clusters": clean,
+	return &kueuev1beta2.MultiKueueConfig{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "MultiKueueConfig",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: kueuev1beta2.MultiKueueConfigSpec{
+			Clusters: clean,
 		},
 	}, nil
 }
 
 // BuildMultiKueueAdmissionCheckManifest builds a Kueue v1beta2 AdmissionCheck for MultiKueue.
-func BuildMultiKueueAdmissionCheckManifest(name, configName, controllerName string) map[string]any {
+func BuildMultiKueueAdmissionCheckManifest(name, configName, controllerName string) *kueuev1beta2.AdmissionCheck {
 	if controllerName == "" {
-		controllerName = "kueue.x-k8s.io/multikueue"
+		controllerName = kueuev1beta2.MultiKueueControllerName
 	}
-	return map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "AdmissionCheck",
-		"metadata":   map[string]any{"name": name},
-		"spec": map[string]any{
-			"controllerName": controllerName,
-			"parameters": map[string]any{
-				"apiGroup": "kueue.x-k8s.io",
-				"kind":     "MultiKueueConfig",
-				"name":     configName,
+	return &kueuev1beta2.AdmissionCheck{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+			Kind:       "AdmissionCheck",
+		},
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec: kueuev1beta2.AdmissionCheckSpec{
+			ControllerName: controllerName,
+			Parameters: &kueuev1beta2.AdmissionCheckParametersReference{
+				APIGroup: kueuev1beta2.SchemeGroupVersion.Group,
+				Kind:     "MultiKueueConfig",
+				Name:     configName,
 			},
 		},
 	}

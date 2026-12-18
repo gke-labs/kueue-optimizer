@@ -21,6 +21,11 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -42,7 +47,7 @@ type ApplyScenarioQueuesOptions struct {
 func ApplyScenarioQueuesAndWait(
 	ctx context.Context,
 	client *k8sclient.ChamberClient,
-	prereqAndQueueDocs []map[string]any,
+	prereqAndQueueDocs []runtime.Object,
 	opts ApplyScenarioQueuesOptions,
 ) (time.Time, error) {
 	timeout := opts.Timeout
@@ -53,11 +58,17 @@ func ApplyScenarioQueuesAndWait(
 
 	cqNames := make(map[string]bool)
 	lqKeys := make(map[[2]string]bool)
-	var nsDocs, otherPrereqDocs, cqLQDocs []map[string]any
+	var nsDocs, otherPrereqDocs, cqLQDocs []runtime.Object
 	for _, d := range prereqAndQueueDocs {
-		kind := asString(d["kind"])
-		meta := asMap(d["metadata"])
-		name := asString(meta["name"])
+		if isNilRuntimeObject(d) {
+			continue
+		}
+		kind := runtimeObjectKind(d)
+		var name, ns string
+		if acc, err := meta.Accessor(d); err == nil {
+			name = acc.GetName()
+			ns = acc.GetNamespace()
+		}
 		switch kind {
 		case "Namespace":
 			nsDocs = append(nsDocs, d)
@@ -65,9 +76,8 @@ func ApplyScenarioQueuesAndWait(
 			cqNames[name] = true
 			cqLQDocs = append(cqLQDocs, d)
 		case "LocalQueue":
-			ns := asString(meta["namespace"])
 			if ns == "" {
-				ns = "default"
+				ns = schema.DefaultNamespace
 			}
 			lqKeys[[2]string{ns, name}] = true
 			cqLQDocs = append(cqLQDocs, d)
@@ -76,10 +86,10 @@ func ApplyScenarioQueuesAndWait(
 		}
 	}
 
-	if err := client.ApplyManifestsParallel(ctx, nsDocs, 16, ""); err != nil {
+	if err := client.ApplyObjectsParallel(ctx, nsDocs, 16, ""); err != nil {
 		return time.Time{}, err
 	}
-	if err := client.ApplyManifestsParallel(ctx, otherPrereqDocs, 16, ""); err != nil {
+	if err := client.ApplyObjectsParallel(ctx, otherPrereqDocs, 16, ""); err != nil {
 		return time.Time{}, err
 	}
 
@@ -156,19 +166,25 @@ func ApplyScenarioQueuesAndWait(
 		bootstrapManifests, heldPodKeys := HoldFiniteT0PodCompletion(allBootstrapPods)
 		if opts.HoldFiniteT0Pods {
 			for i, p := range allBootstrapPods {
-				if !p.IsInfinite {
-					ensureMap(ensureMap(bootstrapManifests[i], "metadata"), "annotations")[FiniteT0HoldAnnotation] = "true"
+				if !p.IsInfinite && bootstrapManifests[i] != nil {
+					if bootstrapManifests[i].Annotations == nil {
+						bootstrapManifests[i].Annotations = make(map[string]string)
+					}
+					bootstrapManifests[i].Annotations[FiniteT0HoldAnnotation] = "true"
 				}
 			}
 		}
 		opts.HoldState.Set(heldPodKeys, opts.HoldFiniteT0Pods && len(heldPodKeys) > 0)
-		if err := client.ApplyManifestsParallel(ctx, bootstrapManifests, 16, ""); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, client, bootstrapManifests, 16, ""); err != nil {
 			return time.Time{}, err
 		}
 		podKeys := make([][2]string, 0, len(allBootstrapPods))
 		hasFinite := false
 		for _, p := range allBootstrapPods {
-			pn := asString(asMap(p.Manifest["metadata"])["name"])
+			pn := ""
+			if p.Manifest != nil {
+				pn = p.Manifest.Name
+			}
 			if pn == "" {
 				pn = p.Name
 			}
@@ -191,44 +207,53 @@ func ApplyScenarioQueuesAndWait(
 		}
 	}
 
-	if err := client.ApplyManifestsParallel(ctx, cqLQDocs, 16, ""); err != nil {
+	if err := client.ApplyObjectsParallel(ctx, cqLQDocs, 16, ""); err != nil {
 		return t0PodsStarted, err
 	}
 	if len(cqNames) == 0 && len(lqKeys) == 0 {
 		return t0PodsStarted, nil
 	}
 
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	waitStart := time.Now()
 	deadline := waitStart.Add(timeout)
 	for time.Now().Before(deadline) {
-		if ctx != nil && ctx.Err() != nil {
-			return t0PodsStarted, ctx.Err()
+		if baseCtx.Err() != nil {
+			return t0PodsStarted, baseCtx.Err()
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			break
 		}
-		reqOpts := k8sclient.DefaultRequestOptions()
-		if rem < reqOpts.Timeout {
-			reqOpts.Timeout = rem
+		reqTimeout := min(rem, defaultRunnerClientTimeout)
+		reqCtx, cancel := context.WithTimeout(baseCtx, reqTimeout)
+		cqList, cqErr := client.Kueue().KueueV1beta2().ClusterQueues().List(reqCtx, metav1.ListOptions{})
+		var lqList *kueuev1beta2.LocalQueueList
+		var lqErr error
+		if cqErr == nil {
+			lqList, lqErr = client.Kueue().KueueV1beta2().LocalQueues(metav1.NamespaceAll).List(reqCtx, metav1.ListOptions{})
 		}
-		cqs, cqErr := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", reqOpts)
-		lqs, lqErr := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/localqueues", reqOpts)
-		if cqErr == nil && lqErr == nil {
+		cancel()
+		if cqErr == nil && lqErr == nil && cqList != nil && lqList != nil {
 			activeCQs := make(map[string]bool)
-			for _, it := range cqs {
-				if schema.HasConditionTrue(it, "Active") {
-					activeCQs[schema.MetaName(it)] = true
+			for i := range cqList.Items {
+				it := &cqList.Items[i]
+				if schema.HasMetaConditionTrue(it.Status.Conditions, "Active") {
+					activeCQs[it.Name] = true
 				}
 			}
 			activeLQs := make(map[[2]string]bool)
-			for _, it := range lqs {
-				if schema.HasConditionTrue(it, "Active") {
-					ns := schema.MetaNamespace(it)
+			for i := range lqList.Items {
+				it := &lqList.Items[i]
+				if schema.HasMetaConditionTrue(it.Status.Conditions, "Active") {
+					ns := it.Namespace
 					if ns == "" {
-						ns = "default"
+						ns = schema.DefaultNamespace
 					}
-					activeLQs[[2]string{ns, schema.MetaName(it)}] = true
+					activeLQs[[2]string{ns, it.Name}] = true
 				}
 			}
 			allOK := true
@@ -266,21 +291,32 @@ func ApplyScenarioQueuesAndWait(
 	}
 
 	var diagParts []string
-	if cqs, err := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/clusterqueues", k8sclient.DefaultRequestOptions()); err == nil {
-		cqByN := make(map[string]map[string]any, len(cqs))
-		for _, it := range cqs {
-			cqByN[schema.MetaName(it)] = it
+	cqDiagCtx, cqDiagCancel := withDefaultClientTimeout(ctx)
+	cqList, cqDiagErr := client.Kueue().KueueV1beta2().ClusterQueues().List(cqDiagCtx, metav1.ListOptions{})
+	cqDiagCancel()
+	if cqDiagErr == nil && cqList != nil {
+		cqByN := make(map[string]*kueuev1beta2.ClusterQueue, len(cqList.Items))
+		for i := range cqList.Items {
+			it := &cqList.Items[i]
+			cqByN[it.Name] = it
 		}
 		for _, cqN := range sortedMapKeys(cqNames) {
-			if obj := cqByN[cqN]; !schema.HasConditionTrue(obj, "Active") {
-				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", cqN, schema.SummarizeObjectCondition(obj, "Active")))
+			obj := cqByN[cqN]
+			if obj == nil {
+				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: missing", cqN))
+			} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
+				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", cqN, schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
 			}
 		}
 	}
-	if acs, err := client.ListItems(ctx, "/apis/kueue.x-k8s.io/v1beta2/admissionchecks", k8sclient.DefaultRequestOptions()); err == nil {
-		for _, acIt := range acs {
-			if !schema.HasConditionTrue(acIt, "Active") {
-				diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", schema.MetaName(acIt), schema.SummarizeObjectCondition(acIt, "Active")))
+	acDiagCtx, acDiagCancel := withDefaultClientTimeout(ctx)
+	acList, acDiagErr := client.Kueue().KueueV1beta2().AdmissionChecks().List(acDiagCtx, metav1.ListOptions{})
+	acDiagCancel()
+	if acDiagErr == nil && acList != nil {
+		for i := range acList.Items {
+			acIt := &acList.Items[i]
+			if !schema.HasMetaConditionTrue(acIt.Status.Conditions, "Active") {
+				diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acIt.Name, schema.SummarizeMetaCondition(acIt.Status.Conditions, "Active")))
 			}
 		}
 	}
@@ -341,9 +377,12 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 		}
 	}
 	var discoveredNS []string
-	if items, listErr := client.ListItems(ctx, "/api/v1/namespaces", k8sclient.DefaultRequestOptions()); listErr == nil {
-		for _, it := range items {
-			rawNS := schema.MetaName(it)
+	nsCtx, nsCancel := withDefaultClientTimeout(ctx)
+	nsList, listErr := client.Clientset().CoreV1().Namespaces().List(nsCtx, metav1.ListOptions{})
+	nsCancel()
+	if listErr == nil && nsList != nil {
+		for i := range nsList.Items {
+			rawNS := nsList.Items[i].Name
 			if rawNS == "" || (schema.SystemNamespaces[rawNS] && rawNS != "default") {
 				continue
 			}
@@ -378,7 +417,11 @@ func CleanupScenarioWorkloads(ctx context.Context, mgr *chamber.ChamberManager, 
 	seenDel := make(map[string]bool)
 	var nsToDelete []string
 	for _, nsDoc := range bundle.Namespaces {
-		name, err := schema.ValidateDNSLabel(schema.MetaName(nsDoc), "scenario namespace")
+		rawName := ""
+		if nsDoc != nil {
+			rawName = nsDoc.Name
+		}
+		name, err := schema.ValidateDNSLabel(rawName, "scenario namespace")
 		if err != nil {
 			return err
 		}

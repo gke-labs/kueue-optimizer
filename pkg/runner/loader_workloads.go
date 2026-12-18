@@ -17,6 +17,8 @@ package runner
 import (
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -47,7 +49,7 @@ type scheduleWorkflowsResult struct {
 }
 
 func scheduleWorkflows(
-	workflowEvents []map[string]any,
+	workflowEvents []schema.WorkflowEvent,
 	workflowEventEpochs []float64,
 	knownParents map[schema.OwnerKindNameKey]bool,
 	execIndex *schema.ExecutionTimeIndex,
@@ -85,14 +87,14 @@ func scheduleWorkflows(
 	}
 
 	for idx, ev := range workflowEvents {
-		evType := asString(ev["eventType"])
-		evTSStr := asString(ev["timestamp"])
+		evType := ev.EventType
+		evTSStr := ev.Timestamp
 		evEpoch := workflowEventEpochs[idx]
-		wlState := asString(ev["workloadState"])
-		pl := asMap(ev["payload"])
-		kind := asString(pl["objectKind"])
-		name := asString(pl["name"])
-		origNS := asString(pl["namespace"])
+		wlState := ev.WorkloadState
+		pl := ev.Payload
+		kind := pl.ObjectKind
+		name := pl.Name
+		origNS := pl.Namespace
 		if origNS == "" {
 			origNS = "default"
 		}
@@ -100,21 +102,20 @@ func scheduleWorkflows(
 		if opts.OverrideWorkloadNamespace != "" {
 			ns = opts.OverrideWorkloadNamespace
 		}
-		lqName := asString(pl["localQueueName"])
-		rawObj := copyStringAnyMap(asMap(pl["object"]))
-		rawMeta := copyStringAnyMap(asMap(rawObj["metadata"]))
-		if asString(rawMeta["name"]) == "" {
+		lqName := pl.LocalQueueName
+		rawObj := ensureUnstructuredObject(copyUnstructured(pl.Object))
+		rawMeta := schema.EnsureMap(rawObj.Object, "metadata")
+		if schema.FormatScalar(rawMeta["name"]) == "" {
 			rawMeta["name"] = name
 		}
-		if asString(rawMeta["namespace"]) == "" {
+		if schema.FormatScalar(rawMeta["namespace"]) == "" {
 			rawMeta["namespace"] = origNS
 		}
-		rawObj["metadata"] = rawMeta
 		evAssigned, evMKOrigin, evPrebuilt, evScrapedWL, evMKOriginUID := extractMultiKueueWorkflowFields(pl, rawObj)
 
-		rawCreation := asString(pl["creationTime"])
+		rawCreation := pl.CreationTime
 		if rawCreation == "" {
-			rawCreation = asString(rawMeta["creationTimestamp"])
+			rawCreation = schema.FormatScalar(rawMeta["creationTimestamp"])
 		}
 		var evCreationEp *float64
 		if strings.TrimSpace(rawCreation) != "" {
@@ -123,7 +124,7 @@ func scheduleWorkflows(
 			}
 		}
 
-		isChild, parentJS := schema.IsChildWorkflowOwnedByTrackedParent(rawObj, kind, ns, knownParents)
+		isChild, parentJS := schema.IsChildWorkflowOwnedByTrackedParentObj(rawObj, kind, ns, knownParents)
 		if isChild {
 			if evType == "New" {
 				skippedChildCount++
@@ -133,7 +134,7 @@ func scheduleWorkflows(
 
 		pgName := ""
 		if kind == "Pod" {
-			pgName = getPodMetaAnnotationOrLabel(rawMeta, "kueue.x-k8s.io/pod-group-name")
+			pgName = unstructuredAnnotationOrLabel(rawObj, "kueue.x-k8s.io/pod-group-name")
 		}
 
 		if evType == "Deleted" {
@@ -176,14 +177,14 @@ func scheduleWorkflows(
 		}
 
 		if wlState == "" {
-			if asBool(asMap(rawObj["spec"])["suspend"]) {
+			if suspend, ok, _ := unstructured.NestedBool(rawObj.Object, "spec", "suspend"); ok && suspend {
 				wlState = "NotAdmitted"
 			} else {
 				wlState = "Admitted"
 			}
 		}
 
-		if !schema.HasKueueQueueOrDomain(rawObj, lqName, false) && pgName == "" {
+		if !schema.HasKueueQueueOrDomain(rawObj.Object, lqName, false) && pgName == "" {
 			infoChk := execIndex.Lookup(origNS, kind, name, &schema.LookupOptions{
 				ParentJobSetName: parentJS,
 				CreationEpoch:    evCreationEp,
@@ -223,7 +224,7 @@ func scheduleWorkflows(
 						CreationEpoch:  evCreationEp,
 						RawObj:         rawObj,
 						LQName:         lqName,
-						MemberObjs:     map[string]map[string]any{},
+						MemberObjs:     map[string]*unstructured.Unstructured{},
 					}
 					incarnationsByKey[pgKey] = append(incarnationsByKey[pgKey], curPG)
 					activeIncByKey[pgKey] = curPG
@@ -256,11 +257,9 @@ func scheduleWorkflows(
 				incarnationKeyOrder = append(incarnationKeyOrder, key)
 			}
 			var initRR *int
-			if kind == "Deployment" && pl["readyReplicas"] != nil {
-				if iv, ok := parseIntAny(pl["readyReplicas"]); ok {
-					v := max(0, iv)
-					initRR = &v
-				}
+			if kind == "Deployment" && pl.ReadyReplicas != nil {
+				v := max(0, int(*pl.ReadyReplicas))
+				initRR = &v
 			}
 			curInc = &workflowIncarnation{
 				IncID:                len(incarnationsByKey[key]),
@@ -274,7 +273,7 @@ func scheduleWorkflows(
 				CreationEpoch:        evCreationEp,
 				RawObj:               rawObj,
 				LQName:               lqName,
-				MemberObjs:           map[string]map[string]any{},
+				MemberObjs:           map[string]*unstructured.Unstructured{},
 				ReadyReplicas:        initRR,
 				AssignedClusterName:  evAssigned,
 				MultiKueueOrigin:     evMKOrigin,
@@ -317,27 +316,30 @@ func scheduleWorkflows(
 					curInc.RawObj = rawObj
 					curInc.LastPreparedManifest = updDoc
 					curInc.LastSpecDigest = updDigest
-					if pl["readyReplicas"] != nil {
-						if iv, ok := parseIntAny(pl["readyReplicas"]); ok {
-							v := max(0, iv)
-							curInc.ReadyReplicas = &v
-						}
+					if pl.ReadyReplicas != nil {
+						v := max(0, int(*pl.ReadyReplicas))
+						curInc.ReadyReplicas = &v
 					}
 				} else if updDigest != curInc.LastSpecDigest {
-					updTypes := classifyDeploymentSpecUpdate(curInc.LastPreparedManifest, updDoc, pl["updateTypes"])
+					updTypes := classifyDeploymentSpecUpdate(curInc.LastPreparedManifest, updDoc, pl.UpdateTypes)
 					curInc.LastPreparedManifest = updDoc
 					curInc.LastSpecDigest = updDigest
-					updSpec := asMap(updDoc["spec"])
 					updRep := 1
-					if updSpec != nil && updSpec["replicas"] != nil {
-						updRep = asInt(updSpec["replicas"], 1)
+					updPaused := false
+					var appliedUpdName string
+					if updDoc != nil && updDoc.Object != nil {
+						if updSpec := schema.AsMap(updDoc.Object["spec"]); updSpec != nil {
+							if updSpec["replicas"] != nil {
+								updRep = schema.ParseIntOr(updSpec["replicas"], 1)
+							}
+							updPaused, _ = schema.AsBool(updSpec["paused"])
+						}
+						appliedUpdName = updDoc.GetName()
 					}
-					updPaused := asBool(updSpec["paused"])
-					updTplHash := asString(pl["templateHash"])
+					updTplHash := pl.TemplateHash
 					if updTplHash == "" {
 						updTplHash = extractDeploymentTemplateHash(updDoc)
 					}
-					appliedUpdName := asString(asMap(updDoc["metadata"])["name"])
 					if appliedUpdName == "" {
 						appliedUpdName = name
 					}

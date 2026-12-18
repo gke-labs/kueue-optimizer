@@ -16,20 +16,23 @@ package k8sclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"maps"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-// PreAdmittedWorkload pairs a Kueue Workload object manifest with its /status payload.
+// PreAdmittedWorkload pairs a typed Kueue Workload object with its /status payload.
 type PreAdmittedWorkload struct {
-	Workload map[string]any
-	Status   map[string]any
+	Workload *kueuev1beta2.Workload
+	Status   kueuev1beta2.WorkloadStatus
 }
 
 // WaitForPodsRunning polls until all specified [namespace, podName] pairs reach Running
@@ -52,16 +55,16 @@ func (c *ChamberClient) WaitForPodsRunning(
 	for _, k := range podKeys {
 		ns := strings.TrimSpace(k[0])
 		if ns == "" {
-			ns = "default"
+			ns = schema.DefaultNamespace
 		}
 		target[[2]string{ns, k[1]}] = struct{}{}
 		uniqueNS[ns] = struct{}{}
 	}
 
-	podsPath := "/api/v1/pods"
+	listNS := metav1.NamespaceAll
 	if len(uniqueNS) == 1 {
 		for ns := range uniqueNS {
-			podsPath = fmt.Sprintf("/api/v1/namespaces/%s/pods", url.PathEscape(ns))
+			listNS = ns
 		}
 	}
 
@@ -70,42 +73,41 @@ func (c *ChamberClient) WaitForPodsRunning(
 	lastReady := make(map[[2]string]struct{})
 
 	for {
-		reqCtx, cancel, opts, ok := pollRequestContextAndOpts(ctx, deadline)
+		reqCtx, cancel, ok := pollRequestContext(ctx, deadline)
 		if !ok {
 			if ctx != nil && ctx.Err() != nil {
 				return ctx.Err()
 			}
 			break
 		}
-		items, err := c.ListItems(reqCtx, podsPath, opts)
+		podList, err := c.clientset.CoreV1().Pods(listNS).List(reqCtx, metav1.ListOptions{})
 		cancel()
 		if err == nil {
 			readyKeys := make(map[[2]string]struct{}, len(target))
 			var failedPods []string
-			for _, it := range items {
-				ns := schema.MetaNamespace(it)
+			for i := range podList.Items {
+				pod := &podList.Items[i]
+				ns := pod.Namespace
 				if ns == "" {
-					ns = "default"
+					ns = schema.DefaultNamespace
 				}
-				pKey := [2]string{ns, schema.MetaName(it)}
+				pKey := [2]string{ns, pod.Name}
 				if _, wanted := target[pKey]; !wanted {
 					continue
 				}
-				st := schema.AsMap(it["status"])
-				phase := schema.AsString(st["phase"])
-				switch phase {
-				case "Failed":
-					reason := schema.AsString(st["reason"])
-					msg := schema.AsString(st["message"])
+				switch pod.Status.Phase {
+				case corev1.PodFailed:
+					reason := pod.Status.Reason
+					msg := pod.Status.Message
 					detail := ""
 					if reason != "" || msg != "" {
 						detail = fmt.Sprintf(" (%s: %s)", reason, msg)
 					}
 					failedPods = append(failedPods, fmt.Sprintf("%s/%s%s", pKey[0], pKey[1], detail))
-				case "Succeeded":
+				case corev1.PodSucceeded:
 					readyKeys[pKey] = struct{}{}
-				case "Running":
-					if !requireReady || schema.HasConditionTrue(it, "Ready") {
+				case corev1.PodRunning:
+					if !requireReady || schema.HasPodConditionTrue(pod.Status.Conditions, corev1.PodReady) {
 						readyKeys[pKey] = struct{}{}
 					}
 				}
@@ -163,29 +165,45 @@ func (c *ChamberClient) WaitForPodsRunning(
 
 // ApplyPreAdmittedWorkload SSA-applies a Kueue Workload object and immediately
 // Server-Side Applies its /status subresource under fieldManager "kueue-admission".
-func (c *ChamberClient) ApplyPreAdmittedWorkload(ctx context.Context, wlDoc, statusObj map[string]any) error {
-	if err := c.SSAApplyDoc(ctx, wlDoc, ""); err != nil {
+func (c *ChamberClient) ApplyPreAdmittedWorkload(ctx context.Context, wl *kueuev1beta2.Workload, status kueuev1beta2.WorkloadStatus) error {
+	if wl == nil {
+		return errors.New("workload must not be nil")
+	}
+	apiVersion := strings.TrimSpace(wl.APIVersion)
+	if apiVersion == "" {
+		apiVersion = kueuev1beta2.SchemeGroupVersion.String()
+	}
+	kind := strings.TrimSpace(wl.Kind)
+	if kind == "" {
+		kind = "Workload"
+	}
+	wlToApply := wl
+	if wl.APIVersion != apiVersion || wl.Kind != kind {
+		wlCopy := *wl
+		wlCopy.APIVersion = apiVersion
+		wlCopy.Kind = kind
+		wlToApply = &wlCopy
+	}
+	if err := c.SSAApply(ctx, wlToApply, ""); err != nil {
 		return err
 	}
-	ns := strings.TrimSpace(schema.MetaNamespace(wlDoc))
+	ns := strings.TrimSpace(wl.Namespace)
 	if ns == "" {
 		ns = c.WorkloadNamespace()
 	}
-	name := strings.TrimSpace(schema.MetaName(wlDoc))
-	apiVersion := strings.TrimSpace(schema.AsString(wlDoc["apiVersion"]))
-	if apiVersion == "" {
-		apiVersion = "kueue.x-k8s.io/v1beta2"
-	}
-	ssaStatusDoc := map[string]any{
-		"apiVersion": apiVersion,
-		"kind":       "Workload",
-		"metadata": map[string]any{
-			"name":      name,
-			"namespace": ns,
+	name := strings.TrimSpace(wl.Name)
+	statusObj := &kueuev1beta2.Workload{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: apiVersion,
+			Kind:       "Workload",
 		},
-		"status": statusObj,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: ns,
+		},
+		Status: status,
 	}
-	return c.SSAPatchStatus(ctx, ssaStatusDoc, kueueAdmissionManager)
+	return c.SSAPatchStatus(ctx, statusObj, kueueAdmissionManager)
 }
 
 // ApplyPreAdmittedWorkloadsParallel concurrently applies multiple pre-admitted Kueue Workloads and their /status.
@@ -200,13 +218,6 @@ func (c *ChamberClient) ApplyPreAdmittedWorkloadsParallel(ctx context.Context, i
 	return schema.RunBounded(ctx, items, limit, func(ctx context.Context, it PreAdmittedWorkload) error {
 		return c.ApplyPreAdmittedWorkload(ctx, it.Workload, it.Status)
 	})
-}
-
-func cloneMapOrEmpty(v any) map[string]any {
-	if m, ok := v.(map[string]any); ok && m != nil {
-		return maps.Clone(m)
-	}
-	return map[string]any{}
 }
 
 func isSubset(sub, sup map[string]struct{}) bool {

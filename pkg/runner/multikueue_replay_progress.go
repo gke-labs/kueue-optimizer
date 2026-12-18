@@ -24,6 +24,9 @@ import (
 	"sync"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
@@ -195,12 +198,31 @@ type detailedWorkloadPoll struct {
 	WorkloadByOwner map[[3]string]string
 	Present         map[[2]string]bool
 	Evicted         map[[2]string]bool
-	RawWorkloads    []map[string]any
+	RawWorkloads    []*kueuev1beta2.Workload
+}
+
+func mkListWorkloadsNoRetry(ctx context.Context, client *k8sclient.ChamberClient, ns string) (*kueuev1beta2.WorkloadList, error) {
+	if client == nil || client.Kueue() == nil {
+		return nil, fmt.Errorf("chamber kueue client is nil")
+	}
+	kueueAPI := client.Kueue().KueueV1beta2()
+	if rc := kueueAPI.RESTClient(); rc != nil {
+		out := &kueuev1beta2.WorkloadList{}
+		req := rc.Get()
+		if ns != "" {
+			req = req.Namespace(ns)
+		}
+		if err := req.Resource("workloads").VersionedParams(&metav1.ListOptions{}, metav1.ParameterCodec).MaxRetries(0).Do(ctx).Into(out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	return kueueAPI.Workloads(ns).List(ctx, metav1.ListOptions{})
 }
 
 func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, namespaces []string, fastFail bool, timeout time.Duration) (*detailedWorkloadPoll, error) {
 	var (
-		workloads []map[string]any
+		workloads []*kueuev1beta2.Workload
 		err       error
 	)
 	if wc := mgr.WatchCache(); !fastFail && wc != nil && wc.IsHealthy() {
@@ -214,20 +236,39 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		}
 	} else {
 		client := mgr.ChamberClient()
-		if client == nil {
+		if client == nil || client.Kueue() == nil {
 			return nil, fmt.Errorf("chamber client is nil")
 		}
-		path := kueueAPI + "/workloads"
+		listNS := metav1.NamespaceAll
 		if len(namespaces) == 1 {
-			path = fmt.Sprintf("%s/namespaces/%s/workloads", kueueAPI, namespaces[0])
+			listNS = namespaces[0]
 		}
-		reqOpts := k8sclient.DefaultRequestOptions()
+		reqCtx := ctx
+		if reqCtx == nil {
+			reqCtx = context.Background()
+		}
+		var (
+			cancel context.CancelFunc = func() {}
+			wlList *kueuev1beta2.WorkloadList
+		)
 		if fastFail {
-			reqOpts = k8sclient.FastFailRequestOptions(timeout)
+			reqCtx, cancel = k8sclient.WithFastFailTimeout(reqCtx, timeout)
+			wlList, err = mkListWorkloadsNoRetry(reqCtx, client, listNS)
+		} else {
+			if _, hasDeadline := reqCtx.Deadline(); !hasDeadline {
+				reqCtx, cancel = context.WithTimeout(reqCtx, 30*time.Second)
+			}
+			wlList, err = client.Kueue().KueueV1beta2().Workloads(listNS).List(reqCtx, metav1.ListOptions{})
 		}
-		workloads, err = client.ListItems(ctx, path, reqOpts)
+		cancel()
 		if err != nil {
 			return nil, err
+		}
+		if wlList != nil {
+			workloads = make([]*kueuev1beta2.Workload, len(wlList.Items))
+			for i := range wlList.Items {
+				workloads[i] = &wlList.Items[i]
+			}
 		}
 	}
 
@@ -244,29 +285,31 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 	}
 	type ownerRank struct {
 		notDeleting int
-		cts         string
+		cts         time.Time
 		name        string
 	}
 	ranked := make(map[[3]string]ownerRank)
 	for _, wl := range workloads {
-		meta := asMap(wl["metadata"])
-		ns := asString(meta["namespace"])
+		if wl == nil {
+			continue
+		}
+		ns := wl.Namespace
 		if ns == "" {
 			ns = "default"
 		}
-		name := asString(meta["name"])
+		name := wl.Name
 		if name == "" || (len(nsFilter) > 0 && !nsFilter[ns]) {
 			continue
 		}
 		wk := [2]string{ns, name}
 		res.Present[wk] = true
 
-		finCond := schema.GetCondition(wl, "Finished")
-		finTrue := finCond != nil && asString(finCond["status"]) == "True"
-		finSucceeded := finTrue && asString(finCond["reason"]) == "Succeeded"
+		finCond := mkLastMetaCondition(wl.Status.Conditions, "Finished")
+		finTrue := finCond != nil && finCond.Status == metav1.ConditionTrue
+		finSucceeded := finTrue && finCond.Reason == "Succeeded"
 		isDeactivated := schema.IsWorkloadDeactivated(wl)
-		isGroupWL := asString(asMap(meta["annotations"])["kueue.x-k8s.io/is-group-workload"]) == "true"
-		isEvictedOrPreempted := schema.HasConditionTrue(wl, "Evicted") || schema.HasConditionTrue(wl, "Preempted")
+		isGroupWL := wl.Annotations["kueue.x-k8s.io/is-group-workload"] == "true"
+		isEvictedOrPreempted := schema.HasMetaConditionTrue(wl.Status.Conditions, "Evicted") || schema.HasMetaConditionTrue(wl.Status.Conditions, "Preempted")
 
 		if isEvictedOrPreempted && !finSucceeded {
 			res.Evicted[wk] = true
@@ -276,18 +319,17 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		}
 
 		notDeleting := 1
-		if meta["deletionTimestamp"] != nil {
+		if wl.DeletionTimestamp != nil {
 			notDeleting = 0
 		}
-		r := ownerRank{notDeleting: notDeleting, cts: asString(meta["creationTimestamp"]), name: name}
-		for _, rawRef := range asSlice(meta["ownerReferences"]) {
-			ref := asMap(rawRef)
-			if ref == nil || asString(ref["name"]) == "" {
+		r := ownerRank{notDeleting: notDeleting, cts: wl.CreationTimestamp.Time, name: name}
+		for _, ref := range wl.OwnerReferences {
+			if ref.Name == "" {
 				continue
 			}
-			ok := [3]string{ns, asString(ref["kind"]), asString(ref["name"])}
+			ok := [3]string{ns, ref.Kind, ref.Name}
 			prev, exists := ranked[ok]
-			if !exists || r.notDeleting > prev.notDeleting || (r.notDeleting == prev.notDeleting && (r.cts > prev.cts || (r.cts == prev.cts && r.name > prev.name))) {
+			if !exists || r.notDeleting > prev.notDeleting || (r.notDeleting == prev.notDeleting && (r.cts.After(prev.cts) || (r.cts.Equal(prev.cts) && r.name > prev.name))) {
 				ranked[ok] = r
 			}
 		}
@@ -359,7 +401,7 @@ type multiKueueReplaySession struct {
 	errOut            io.Writer
 
 	health        *workerHealth
-	nodeTimelines map[string][]map[string]any
+	nodeTimelines map[string][]k8sclient.NodeCapacityPoint
 
 	t0HeldTemplateWorkers        map[string]bool
 	t0HeldTemplateWLsByWorker    map[string]map[[2]string]bool
@@ -404,7 +446,7 @@ type multiKueueReplaySession struct {
 	startEpoch    float64
 	t0Start       time.Time
 
-	lastPolledWorkloads map[string][]map[string]any
+	lastPolledWorkloads map[string][]*kueuev1beta2.Workload
 	lastPollAt          time.Time
 	mgrPollFailures     int
 
@@ -452,7 +494,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		out:                          out,
 		errOut:                       errOut,
 		health:                       newWorkerHealth(),
-		nodeTimelines:                make(map[string][]map[string]any),
+		nodeTimelines:                make(map[string][]k8sclient.NodeCapacityPoint),
 		t0HeldTemplateWorkers:        make(map[string]bool),
 		t0HeldTemplateWLsByWorker:    make(map[string]map[[2]string]bool),
 		mgrT0LiveWorkloadBySynthetic: make(map[[2]string][2]string),
@@ -475,12 +517,12 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		deferredOfflineDeletes:       make(map[string][]ScheduledWorkflowDeletion),
 		skippedOfflineKeys:           make(map[string]map[OwnerKey]bool),
 		stopReason:                   StopReasonCompleted,
-		lastPolledWorkloads:          make(map[string][]map[string]any),
+		lastPolledWorkloads:          make(map[string][]*kueuev1beta2.Workload),
 		workerOutageCh:               make(map[string]chan struct{}),
 	}
 	for k, v := range opts.CachedSnapshots {
 		if v != nil {
-			s.health.SetSnapshot(k, deepCopyMap(v))
+			s.health.SetSnapshot(k, mkCloneClusterSnapshot(v))
 		}
 	}
 	for k, v := range opts.OfflineWorkers {
@@ -602,7 +644,10 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 			}
 		}
 		for _, sw := range b.ScheduledWorkflows {
-			k := asString(sw.Manifest["kind"])
+			k := ""
+			if sw.Manifest != nil {
+				k = sw.Manifest.GetKind()
+			}
 			if k == "" {
 				k = sw.ObjectKind
 			}
@@ -614,10 +659,10 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		initAlloc := make(map[string]map[string]float64)
 		liveAlloc := make(map[string]map[string]float64)
 		for _, nd := range b.Nodes {
-			if nName := schema.MetaName(nd); nName != "" {
+			if nd != nil && nd.Name != "" {
 				if nAlloc := ExtractNodeAlloc(nd); len(nAlloc) > 0 {
-					initAlloc[nName] = nAlloc
-					liveAlloc[nName] = maps.Clone(nAlloc)
+					initAlloc[nd.Name] = nAlloc
+					liveAlloc[nd.Name] = maps.Clone(nAlloc)
 				}
 			}
 		}

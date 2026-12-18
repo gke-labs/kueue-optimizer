@@ -20,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -49,13 +51,13 @@ func jobParallelismAndWaves(jobSpec map[string]any) (parallelism, completions, w
 	parallelism = 1
 	if jobSpec != nil {
 		if rawP, has := jobSpec["parallelism"]; has && rawP != nil {
-			parallelism = max(0, asInt(rawP, 1))
+			parallelism = max(0, schema.ParseIntOr(rawP, 1))
 		}
 	}
 	hasCompletions := jobSpec != nil && jobSpec["completions"] != nil
 	completions = parallelism
 	if hasCompletions {
-		completions = max(0, asInt(jobSpec["completions"], 1))
+		completions = max(0, schema.ParseIntOr(jobSpec["completions"], 1))
 	}
 	if parallelism <= 0 || (hasCompletions && completions <= 0) {
 		return 0, completions, 1
@@ -71,9 +73,9 @@ func jobParallelismAndWaves(jobSpec map[string]any) (parallelism, completions, w
 // sanitizing metadata, scaling deadlines/delays, translating unsupported CRDs, and stamping pod durations.
 // Returns (preparedManifest, totalPodCount).
 func InjectPodExecutionTimeAndSanitizeWorkflow(
-	rawObj map[string]any,
+	rawObj *unstructured.Unstructured,
 	opts SanitizeWorkflowOptions,
-) (map[string]any, int) {
+) (*unstructured.Unstructured, int) {
 	effSpeedup := max(1e-6, opts.Speedup)
 	if opts.Speedup == 0 {
 		effSpeedup = 1.0
@@ -83,16 +85,17 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		minPodDur = 0.05
 	}
 
-	obj := deepCopyMap(rawObj)
-	delete(obj, "status")
-	kind := asString(obj["kind"])
-	origManagedBy := asString(asMap(obj["spec"])["managedBy"])
+	obj := ensureUnstructuredObject(copyUnstructured(rawObj))
+	delete(obj.Object, "status")
+	kind := schema.FormatScalar(obj.Object["kind"])
+	origManagedBy := schema.FormatScalar(schema.AsMap(obj.Object["spec"])["managedBy"])
 
-	meta := cleanMetadata(asMap(obj["metadata"]), true, false)
-	if opts.OverrideNamespace != "" && asString(meta["namespace"]) != "" {
+	cleanUnstructuredMetadata(obj, true)
+	meta := schema.EnsureMap(obj.Object, "metadata")
+	if opts.OverrideNamespace != "" && schema.FormatScalar(meta["namespace"]) != "" {
 		meta["namespace"] = opts.OverrideNamespace
 	}
-	ann := copyStringAnyMap(asMap(meta["annotations"]))
+	ann := schema.EnsureMap(meta, "annotations")
 	for k := range schema.LeakedRuntimeAnnotations {
 		delete(ann, k)
 	}
@@ -104,7 +107,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 			delete(ann, k)
 		}
 	}
-	normalizeWorkflowName(meta, ann, maxWorkflowNameLen(obj, kind))
+	normalizeWorkflowName(obj, maxWorkflowNameLen(obj, kind))
 
 	if kind == "Deployment" {
 		delete(ann, "kueue-optimizer.gke.io/pod-execution-time-seconds")
@@ -134,9 +137,9 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 	if hasTopScaledStartup {
 		ann["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = topScaledStartup
 	}
-	topNeverReady := strings.ToLower(asString(ann["kueue-optimizer.gke.io/pod-never-ready"])) == "true"
+	topNeverReady := strings.ToLower(schema.FormatScalar(ann["kueue-optimizer.gke.io/pod-never-ready"])) == "true"
 
-	labels := copyStringAnyMap(asMap(meta["labels"]))
+	labels := schema.EnsureMap(meta, "labels")
 	if !opts.PreserveMultiKueue {
 		for _, mkKey := range MultiKueueWorkloadMetaKeys {
 			delete(ann, mkKey)
@@ -149,7 +152,6 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 	meta["annotations"] = ann
 	labels["kueue-optimizer.gke.io/testrunner"] = "true"
 	meta["labels"] = labels
-	obj["metadata"] = meta
 
 	if opts.TranslateUnsupportedCRDs && (kind == "LeaderWorkerSet" || kind == "RayJob" || kind == "RayCluster") {
 		pauseImg := opts.PauseImageOverride
@@ -158,13 +160,13 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		}
 		obj = TranslateUnsupportedWorkflowToJobSet(obj, kind, pauseImg, opts.PreserveMultiKueue, opts.LocalQueueName, true)
 		kind = "JobSet"
-		meta = asMap(obj["metadata"])
-		ann = asMap(meta["annotations"])
-		labels = asMap(meta["labels"])
+		meta = schema.EnsureMap(obj.Object, "metadata")
+		ann = schema.EnsureMap(meta, "annotations")
+		labels = schema.EnsureMap(meta, "labels")
 	}
 
-	spec := ensureMap(obj, "spec")
-	if !opts.PreserveMultiKueue && (asString(spec["managedBy"]) == MultiKueueControllerName || origManagedBy == MultiKueueControllerName) {
+	spec := schema.EnsureMap(obj.Object, "spec")
+	if !opts.PreserveMultiKueue && (schema.FormatScalar(spec["managedBy"]) == MultiKueueControllerName || origManagedBy == MultiKueueControllerName) {
 		delete(spec, "managedBy")
 		ann["kueue-optimizer.gke.io/stripped-managed-by"] = MultiKueueControllerName
 	}
@@ -175,7 +177,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		}
 		ScaleActiveDeadlineSeconds(podSpec, effSpeedup, dlRawDur, dlCompDur)
 		if kind == "Job" || kind == "JobSet" {
-			rp := asString(podSpec["restartPolicy"])
+			rp := schema.FormatScalar(podSpec["restartPolicy"])
 			if rp != "Never" && rp != "OnFailure" {
 				podSpec["restartPolicy"] = "Never"
 			}
@@ -184,18 +186,17 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 				podSpec["restartPolicy"] = "Never"
 			}
 		}
-		schedName := strings.TrimSpace(asString(podSpec["schedulerName"]))
+		schedName := strings.TrimSpace(schema.FormatScalar(podSpec["schedulerName"]))
 		if schedName != "" && schedName != "default-scheduler" {
 			delete(podSpec, "schedulerName")
 		}
-		if asString(podSpec["priorityClassName"]) != "" {
+		if schema.FormatScalar(podSpec["priorityClassName"]) != "" {
 			delete(podSpec, "priority")
 		}
-		if gates := asSlice(podSpec["schedulingGates"]); gates != nil {
+		if gates := schema.AsSlice(podSpec["schedulingGates"]); gates != nil {
 			var kept []any
 			for _, g := range gates {
-				gm := asMap(g)
-				if gm != nil && asString(gm["name"]) == "kueue.x-k8s.io/topology" {
+				if gm := schema.AsMap(g); gm != nil && schema.FormatScalar(gm["name"]) == "kueue.x-k8s.io/topology" {
 					continue
 				}
 				kept = append(kept, g)
@@ -206,13 +207,13 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 				delete(podSpec, "schedulingGates")
 			}
 		}
-		if overheadBlk := asMap(podSpec["overhead"]); len(overheadBlk) > 0 && asString(podSpec["runtimeClassName"]) == "" {
+		if overheadBlk := schema.AsMap(podSpec["overhead"]); len(overheadBlk) > 0 && schema.FormatScalar(podSpec["runtimeClassName"]) == "" {
 			podSpec["runtimeClassName"] = overheadRuntimeClassName(overheadBlk)
 		}
-		tolerations := append([]any(nil), asSlice(podSpec["tolerations"])...)
+		tolerations := append([]any(nil), schema.AsSlice(podSpec["tolerations"])...)
 		hasKWOKTol := false
 		for _, t := range tolerations {
-			if tm := asMap(t); tm != nil && asString(tm["key"]) == "kwok.x-k8s.io/node" {
+			if tm := schema.AsMap(t); tm != nil && schema.FormatScalar(tm["key"]) == "kwok.x-k8s.io/node" {
 				hasKWOKTol = true
 				break
 			}
@@ -228,21 +229,21 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		podSpec["tolerations"] = tolerations
 
 		for _, cListKey := range []string{"containers", "initContainers"} {
-			for _, cItem := range asSlice(podSpec[cListKey]) {
-				c := asMap(cItem)
+			for _, cItem := range schema.AsSlice(podSpec[cListKey]) {
+				c := schema.AsMap(cItem)
 				if c == nil {
 					continue
 				}
 				if opts.PauseImageOverride != "" {
 					c["image"] = opts.PauseImageOverride
-				} else if asString(c["image"]) == "" {
+				} else if schema.FormatScalar(c["image"]) == "" {
 					c["image"] = schema.DefaultPauseImage
 				}
-				resBlk := asMap(c["resources"])
+				resBlk := schema.AsMap(c["resources"])
 				if resBlk == nil {
 					continue
 				}
-				reqsBlk := asMap(resBlk["requests"])
+				reqsBlk := schema.AsMap(resBlk["requests"])
 				if reqsBlk == nil {
 					continue
 				}
@@ -250,17 +251,15 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 					if rk != "cpu" && rk != "memory" && rk != "ephemeral-storage" && rk != "pods" &&
 						(strings.Contains(rk, "/") || strings.HasPrefix(rk, "hugepages-")) {
 						limsVal, hasLims := resBlk["limits"]
-						var limsBlk map[string]any
+						limsBlk := schema.AsMap(limsVal)
 						if !hasLims || limsVal == nil {
-							limsBlk = map[string]any{}
-							resBlk["limits"] = limsBlk
-						} else {
-							limsBlk = asMap(limsVal)
+							limsBlk = schema.EnsureMap(resBlk, "limits")
 						}
 						if limsBlk != nil {
 							if _, exists := limsBlk[rk]; !exists {
 								limsBlk[rk] = rv
 							}
+							resBlk["limits"] = limsBlk
 						}
 					}
 				}
@@ -268,12 +267,16 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		}
 	}
 
-	stripTemplateMetadata := func(rawMeta map[string]any, cleanServerFields, stripNonDep, promoteKueueLabels bool) (map[string]any, map[string]any, map[string]any) {
-		tMeta := rawMeta
-		if cleanServerFields {
-			tMeta = cleanMetadata(rawMeta, true, false)
+	sanitizeTemplateMetadata := func(tMeta map[string]any, cleanServerFields, stripNonDep, promoteKueueLabels, keepEmptyAnnotations, applyTiming bool, extraExecStr string, isDeployment bool) {
+		if tMeta == nil {
+			return
 		}
-		tAnn := copyStringAnyMap(asMap(tMeta["annotations"]))
+		if cleanServerFields {
+			cleanMetadataMapInPlace(tMeta, true)
+		} else {
+			normalizeMetadataStringMaps(tMeta)
+		}
+		tAnn := schema.EnsureMap(tMeta, "annotations")
 		for k := range schema.LeakedRuntimeAnnotations {
 			delete(tAnn, k)
 		}
@@ -285,7 +288,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 				delete(tAnn, k)
 			}
 		}
-		tLabels := copyStringAnyMap(asMap(tMeta["labels"]))
+		tLabels := schema.EnsureMap(tMeta, "labels")
 		if !opts.PreserveMultiKueue {
 			for _, mkKey := range MultiKueueWorkloadMetaKeys {
 				delete(tAnn, mkKey)
@@ -294,17 +297,16 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		}
 		if promoteKueueLabels {
 			for _, kLbl := range []string{"kueue.x-k8s.io/queue-name", "kueue.x-k8s.io/priority-class"} {
-				if strings.TrimSpace(asString(labels[kLbl])) == "" {
-					promoted := strings.TrimSpace(asString(tLabels[kLbl]))
+				if strings.TrimSpace(schema.FormatScalar(labels[kLbl])) == "" {
+					promoted := strings.TrimSpace(schema.FormatScalar(tLabels[kLbl]))
 					if promoted == "" {
-						promoted = strings.TrimSpace(asString(tAnn[kLbl]))
+						promoted = strings.TrimSpace(schema.FormatScalar(tAnn[kLbl]))
 					}
 					if promoted == "" {
-						promoted = strings.TrimSpace(asString(ann[kLbl]))
+						promoted = strings.TrimSpace(schema.FormatScalar(ann[kLbl]))
 					}
 					if promoted != "" {
 						labels[kLbl] = promoted
-						meta["labels"] = labels
 					}
 				}
 			}
@@ -313,33 +315,38 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 			delete(tLabels, rLbl)
 		}
 		delete(tLabels, "kueue-optimizer.gke.io/initial-pod")
-		return tMeta, tAnn, tLabels
-	}
-
-	finalizeTemplateMetadata := func(tMeta, tAnn, tLabels map[string]any, keepEmptyAnnotations bool) {
-		if len(tAnn) > 0 || keepEmptyAnnotations {
-			tMeta["annotations"] = tAnn
-		} else {
+		if isDeployment {
+			delete(tAnn, "kueue-optimizer.gke.io/pod-execution-time-seconds")
+			tAnn["kueue-optimizer.gke.io/long-running-pod"] = "true"
+			tAnn["kueue-optimizer.gke.io/infinite-duration"] = "true"
+			if depAppliedName := schema.FormatScalar(meta["name"]); depAppliedName != "" {
+				tAnn["kueue-optimizer.gke.io/deployment-name"] = depAppliedName
+			}
+		} else if applyTiming {
+			if extraExecStr != "" {
+				tAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = extraExecStr
+			} else {
+				tAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = opts.ExecStr
+			}
+		}
+		if applyTiming {
+			if tplDelay, ok := scaleStartupDelay(tAnn); ok {
+				tAnn["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = tplDelay
+			} else if hasTopScaledStartup {
+				tAnn["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = topScaledStartup
+			}
+			if topNeverReady {
+				tAnn["kueue-optimizer.gke.io/pod-never-ready"] = "true"
+			}
+			for k, v := range opts.ExtraPodAnnotations {
+				tAnn[k] = v
+			}
+		}
+		if len(tAnn) == 0 && !keepEmptyAnnotations {
 			delete(tMeta, "annotations")
 		}
-		if len(tLabels) > 0 {
-			tMeta["labels"] = tLabels
-		} else {
+		if len(tLabels) == 0 {
 			delete(tMeta, "labels")
-		}
-	}
-
-	applyPodTimingAnnotations := func(tAnn map[string]any) {
-		if tplDelay, ok := scaleStartupDelay(tAnn); ok {
-			tAnn["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = tplDelay
-		} else if hasTopScaledStartup {
-			tAnn["kueue-optimizer.gke.io/pod-startup-delay-seconds"] = topScaledStartup
-		}
-		if topNeverReady {
-			tAnn["kueue-optimizer.gke.io/pod-never-ready"] = "true"
-		}
-		for k, v := range opts.ExtraPodAnnotations {
-			tAnn[k] = v
 		}
 	}
 
@@ -369,14 +376,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		if tpl == nil {
 			return
 		}
-		tMeta, tAnn, tLabels := stripTemplateMetadata(ensureMap(tpl, "metadata"), false, true, false)
-		if overrideExecStr != "" {
-			tAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = overrideExecStr
-		} else {
-			tAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"] = opts.ExecStr
-		}
-		applyPodTimingAnnotations(tAnn)
-		finalizeTemplateMetadata(tMeta, tAnn, tLabels, true)
+		sanitizeTemplateMetadata(schema.EnsureMap(tpl, "metadata"), false, true, false, true, true, overrideExecStr, false)
 		rawDur := opts.RawDurationSec
 		if dlRawDur != nil {
 			rawDur = *dlRawDur
@@ -385,30 +385,30 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		if dlCompDur != nil {
 			compDur = *dlCompDur
 		}
-		patchPodSpec(ensureMap(tpl, "spec"), &rawDur, &compDur)
+		patchPodSpec(schema.EnsureMap(tpl, "spec"), &rawDur, &compDur)
 	}
 
 	patchRayClusterSpec := func(rcs map[string]any) int {
 		added := 0
-		if headGrp := asMap(rcs["headGroupSpec"]); headGrp != nil {
-			patchPodTemplate(ensureMap(headGrp, "template"), "", nil, nil)
+		if headGrp := schema.AsMap(rcs["headGroupSpec"]); headGrp != nil {
+			patchPodTemplate(schema.EnsureMap(headGrp, "template"), "", nil, nil)
 			added++
 		}
-		for _, wgItem := range asSlice(rcs["workerGroupSpecs"]) {
-			wg := asMap(wgItem)
+		for _, wgItem := range schema.AsSlice(rcs["workerGroupSpecs"]) {
+			wg := schema.AsMap(wgItem)
 			if wg == nil {
 				continue
 			}
 			wgRep := 1
 			if wg["replicas"] != nil {
-				wgRep = max(0, asInt(wg["replicas"], 1))
+				wgRep = max(0, schema.ParseIntOr(wg["replicas"], 1))
 			}
 			wgHosts := 1
 			if wg["numOfHosts"] != nil {
-				wgHosts = max(1, asInt(wg["numOfHosts"], 1))
+				wgHosts = max(1, schema.ParseIntOr(wg["numOfHosts"], 1))
 			}
 			added += wgRep * wgHosts
-			patchPodTemplate(ensureMap(wg, "template"), "", nil, nil)
+			patchPodTemplate(schema.EnsureMap(wg, "template"), "", nil, nil)
 		}
 		return added
 	}
@@ -422,26 +422,25 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		delete(spec, "ttlSecondsAfterFinished")
 		maxJSRawDur := opts.RawDurationSec
 		maxJSCompDur := opts.CompressedDurationSec
-		rjs := asSlice(spec["replicatedJobs"])
+		rjs := schema.AsSlice(spec["replicatedJobs"])
 		if len(rjs) > 0 {
 			explicitZeroReplicas = true
 		}
 		for _, rjItem := range rjs {
-			rj := asMap(rjItem)
+			rj := schema.AsMap(rjItem)
 			if rj == nil {
 				continue
 			}
 			replicas := 1
 			if rj["replicas"] != nil {
-				replicas = max(0, asInt(rj["replicas"], 1))
+				replicas = max(0, schema.ParseIntOr(rj["replicas"], 1))
 			}
-			jobTpl := ensureMap(rj, "template")
-			if jRawMeta := asMap(jobTpl["metadata"]); jRawMeta != nil {
-				jMeta, jAnn, jLabels := stripTemplateMetadata(jRawMeta, true, true, false)
-				finalizeTemplateMetadata(jMeta, jAnn, jLabels, false)
-				jobTpl["metadata"] = jMeta
+			jobTpl := schema.EnsureMap(rj, "template")
+			if jRawMeta := schema.AsMap(jobTpl["metadata"]); jRawMeta != nil {
+				sanitizeTemplateMetadata(jRawMeta, true, true, false, false, false, "", false)
+				jobTpl["metadata"] = jRawMeta
 			}
-			jobTplSpec := ensureMap(jobTpl, "spec")
+			jobTplSpec := schema.EnsureMap(jobTpl, "spec")
 			delete(jobTplSpec, "ttlSecondsAfterFinished")
 			parallelism, _, rjExecStr, rjRawDur, rjCompDur, rjPodRawDur, rjPodCompDur := computeWaveTiming(jobTplSpec)
 			if replicas > 0 && parallelism > 0 {
@@ -455,7 +454,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 			}
 			ScaleActiveDeadlineSeconds(jobTplSpec, effSpeedup, &rjRawDur, &rjCompDur)
 			totalPods += replicas * parallelism
-			patchPodTemplate(ensureMap(jobTplSpec, "template"), rjExecStr, &rjPodRawDur, &rjPodCompDur)
+			patchPodTemplate(schema.EnsureMap(jobTplSpec, "template"), rjExecStr, &rjPodRawDur, &rjPodCompDur)
 		}
 		ScaleActiveDeadlineSeconds(spec, effSpeedup, &maxJSRawDur, &maxJSCompDur)
 
@@ -474,45 +473,38 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		}
 		ScaleActiveDeadlineSeconds(spec, effSpeedup, &jobRawDur, &jobCompDur)
 		totalPods += parallelism
-		patchPodTemplate(ensureMap(spec, "template"), jobExecStr, &podRawDur, &podCompDur)
+		patchPodTemplate(schema.EnsureMap(spec, "template"), jobExecStr, &podRawDur, &podCompDur)
 
 	case "Deployment":
 		replicas := 1
 		if spec["replicas"] != nil {
-			replicas = max(0, asInt(spec["replicas"], 1))
+			replicas = max(0, schema.ParseIntOr(spec["replicas"], 1))
 		}
-		spec["replicas"] = replicas
-		spec["paused"] = asBool(spec["paused"])
+		spec["replicas"] = int64(replicas)
+		paused, _ := schema.AsBool(spec["paused"])
+		spec["paused"] = paused
 		totalPods += replicas
-		tpl := ensureMap(spec, "template")
-		tMeta, tAnn, tLabels := stripTemplateMetadata(ensureMap(tpl, "metadata"), false, false, true)
-		delete(tAnn, "kueue-optimizer.gke.io/pod-execution-time-seconds")
-		tAnn["kueue-optimizer.gke.io/long-running-pod"] = "true"
-		tAnn["kueue-optimizer.gke.io/infinite-duration"] = "true"
-		if depAppliedName := asString(meta["name"]); depAppliedName != "" {
-			tAnn["kueue-optimizer.gke.io/deployment-name"] = depAppliedName
-		}
-		applyPodTimingAnnotations(tAnn)
-		finalizeTemplateMetadata(tMeta, tAnn, tLabels, true)
-		tplSpec := ensureMap(tpl, "spec")
+		tpl := schema.EnsureMap(spec, "template")
+		sanitizeTemplateMetadata(schema.EnsureMap(tpl, "metadata"), false, false, true, true, true, "", true)
+		tplSpec := schema.EnsureMap(tpl, "spec")
 		patchPodSpec(tplSpec, nil, nil)
 		tplSpec["restartPolicy"] = "Always"
 
 	case "LeaderWorkerSet":
 		replicas := 1
 		if spec["replicas"] != nil {
-			replicas = max(0, asInt(spec["replicas"], 1))
+			replicas = max(0, schema.ParseIntOr(spec["replicas"], 1))
 		}
 		if replicas == 0 {
 			explicitZeroReplicas = true
 		}
-		lwt := ensureMap(spec, "leaderWorkerTemplate")
-		size := max(1, asInt(lwt["size"], 1))
+		lwt := schema.EnsureMap(spec, "leaderWorkerTemplate")
+		size := max(1, schema.ParseIntOr(lwt["size"], 1))
 		totalPods += replicas * size
-		if lt := asMap(lwt["leaderTemplate"]); lt != nil {
+		if lt := schema.AsMap(lwt["leaderTemplate"]); lt != nil {
 			patchPodTemplate(lt, "", nil, nil)
 		}
-		if wt := asMap(lwt["workerTemplate"]); wt != nil {
+		if wt := schema.AsMap(lwt["workerTemplate"]); wt != nil {
 			patchPodTemplate(wt, "", nil, nil)
 		}
 
@@ -523,12 +515,12 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		compD := opts.CompressedDurationSec
 		ScaleActiveDeadlineSeconds(spec, effSpeedup, &rawD, &compD)
 		rcsPods := 0
-		if rcs := asMap(spec["rayClusterSpec"]); rcs != nil {
+		if rcs := schema.AsMap(spec["rayClusterSpec"]); rcs != nil {
 			rcsPods = patchRayClusterSpec(rcs)
 		}
 		totalPods += rcsPods
-		subMode := strings.TrimSpace(asString(spec["submissionMode"]))
-		if subTpl := asMap(spec["submitterPodTemplate"]); len(subTpl) > 0 && (subMode == "" || subMode == "K8sJobMode" || rcsPods == 0) {
+		subMode := strings.TrimSpace(schema.FormatScalar(spec["submissionMode"]))
+		if subTpl := schema.AsMap(spec["submitterPodTemplate"]); len(subTpl) > 0 && (subMode == "" || subMode == "K8sJobMode" || rcsPods == 0) {
 			patchPodTemplate(subTpl, "", nil, nil)
 			totalPods++
 		}

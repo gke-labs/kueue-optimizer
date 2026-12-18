@@ -27,6 +27,8 @@ import (
 	"sort"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -42,16 +44,18 @@ type k8sObjKey struct {
 	name      string
 }
 
-func extractObjKey(doc map[string]any) (k8sObjKey, error) {
-	kind := schema.AsString(doc["kind"])
+func extractObjKey(doc *unstructured.Unstructured) (k8sObjKey, error) {
+	if doc == nil {
+		return k8sObjKey{}, fmt.Errorf("document missing required 'kind' field")
+	}
+	kind := doc.GetKind()
 	if strings.TrimSpace(kind) == "" {
 		return k8sObjKey{}, fmt.Errorf("document missing required 'kind' field")
 	}
-	meta := schema.AsMap(doc["metadata"])
 	return k8sObjKey{
 		kind:      kind,
-		namespace: schema.AsString(meta["namespace"]),
-		name:      schema.AsString(meta["name"]),
+		namespace: doc.GetNamespace(),
+		name:      doc.GetName(),
 	}, nil
 }
 
@@ -87,8 +91,8 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 		return fmt.Errorf("no *.yaml files found in %s", optionDir)
 	}
 
-	overrides := make(map[k8sObjKey]map[string]any)
-	var configOverride map[string]any
+	overrides := make(map[k8sObjKey]*unstructured.Unstructured)
+	var configOverride *unstructured.Unstructured
 
 	for _, yml := range yamlFiles {
 		raw, rErr := os.ReadFile(yml)
@@ -100,7 +104,7 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 			return fmt.Errorf("parse %s: %w", yml, pErr)
 		}
 		for _, doc := range docs {
-			if len(doc) == 0 {
+			if doc == nil || len(doc.Object) == 0 {
 				continue
 			}
 			key, kErr := extractObjKey(doc)
@@ -162,32 +166,42 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 			lineNo++
 			trimmed := bytes.TrimSpace(rawLine)
 			if len(trimmed) > 0 {
-				var ev map[string]any
+				var ev map[string]json.RawMessage
 				dec := json.NewDecoder(bytes.NewReader(trimmed))
-				dec.UseNumber()
 				if err := dec.Decode(&ev); err != nil {
 					return fmt.Errorf("%s:%d: decode JSON: %w", baseInfra, lineNo, err)
 				}
-				payload := schema.AsMap(ev["payload"])
-				if payload == nil {
+				rawPayload := bytes.TrimSpace(ev["payload"])
+				if len(rawPayload) == 0 || rawPayload[0] != '{' {
 					return fmt.Errorf("%s:%d: event missing object 'payload'", baseInfra, lineNo)
 				}
-				key, kErr := extractObjKey(payload)
+				var payload unstructured.Unstructured
+				pDec := json.NewDecoder(bytes.NewReader(rawPayload))
+				pDec.UseNumber()
+				if err := pDec.Decode(&payload.Object); err != nil {
+					return fmt.Errorf("%s:%d: decode JSON: %w", baseInfra, lineNo, err)
+				}
+				key, kErr := extractObjKey(&payload)
 				if kErr != nil {
 					return fmt.Errorf("%s:%d: %w", baseInfra, lineNo, kErr)
 				}
+				var replacement *unstructured.Unstructured
 				if key.kind == "Configuration" && configOverride != nil {
-					ev["payload"] = configOverride
+					replacement = configOverride
 					matchedConfig = true
 				} else if ov, exists := overrides[key]; exists {
-					replacement := schema.DeepCopyMap(ov)
-					if origMeta := schema.AsMap(payload["metadata"]); origMeta != nil {
-						if uid, hasUID := origMeta["uid"]; hasUID {
-							schema.EnsureMap(replacement, "metadata")["uid"] = uid
-						}
+					replacement = schema.CloneUnstructured(ov)
+					if uid, hasUID, _ := unstructured.NestedFieldNoCopy(payload.Object, "metadata", "uid"); hasUID {
+						schema.EnsureMap(replacement.Object, "metadata")["uid"] = uid
 					}
-					ev["payload"] = replacement
 					matchedKeys[key] = true
+				}
+				if replacement != nil {
+					rawReplacement, mErr := schema.MarshalJSONNoEscape(replacement.Object)
+					if mErr != nil {
+						return fmt.Errorf("%s:%d: encode JSON: %w", baseInfra, lineNo, mErr)
+					}
+					ev["payload"] = rawReplacement
 				}
 
 				encoded, mErr := schema.MarshalJSONNoEscape(ev)

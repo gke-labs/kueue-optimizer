@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -282,8 +283,8 @@ func ToCleanYAML(val any) string {
 	return out
 }
 
-// DocsToPrettyYAML renders a slice of Kubernetes manifest maps as a multi-document YAML stream.
-func DocsToPrettyYAML(docs []map[string]any) string {
+// docsToPrettyYAML renders a slice of Kubernetes manifest maps as a multi-document YAML stream.
+func docsToPrettyYAML(docs []map[string]any) string {
 	if len(docs) == 0 {
 		return ""
 	}
@@ -328,10 +329,10 @@ func ObjToPrettyYAML(obj any) string {
 		if parsed, err := decodeNormalizedJSON([]byte(stripped)); err == nil {
 			switch v := parsed.(type) {
 			case map[string]any:
-				return DocsToPrettyYAML([]map[string]any{v})
+				return docsToPrettyYAML([]map[string]any{v})
 			case []any:
 				if docs, ok := normalizeDocsSlice(v); ok {
-					return DocsToPrettyYAML(docs)
+					return docsToPrettyYAML(docs)
 				}
 			}
 		}
@@ -360,7 +361,7 @@ func ObjToPrettyYAML(obj any) string {
 		}
 		if len(anyDocs) > 0 {
 			if allMaps {
-				return DocsToPrettyYAML(docs)
+				return docsToPrettyYAML(docs)
 			}
 			parts := make([]string, len(anyDocs))
 			for i, d := range anyDocs {
@@ -380,15 +381,15 @@ func ObjToPrettyYAML(obj any) string {
 	}
 	switch v := obj.(type) {
 	case map[string]any:
-		return DocsToPrettyYAML([]map[string]any{v})
+		return docsToPrettyYAML([]map[string]any{v})
 	case []map[string]any:
 		if len(v) > 0 {
-			return DocsToPrettyYAML(v)
+			return docsToPrettyYAML(v)
 		}
 		return "[]\n"
 	case []any:
 		if docs, ok := normalizeDocsSlice(v); ok {
-			return DocsToPrettyYAML(docs)
+			return docsToPrettyYAML(docs)
 		}
 		return ToCleanYAML(v) + "\n"
 	}
@@ -399,7 +400,7 @@ func ObjToPrettyYAML(obj any) string {
 			items[i] = rv.Index(i).Interface()
 		}
 		if docs, ok := normalizeDocsSlice(items); ok {
-			return DocsToPrettyYAML(docs)
+			return docsToPrettyYAML(docs)
 		}
 	}
 	return ToCleanYAML(obj) + "\n"
@@ -428,4 +429,102 @@ func DescribeK8sObjHeader(obj any) string {
 		return fmt.Sprintf("%s %s", kind, name)
 	}
 	return kind
+}
+
+// decodeYAMLDocuments decodes a single- or multi-document YAML stream into normalized
+// JSON-compatible object maps (safe for unstructured.Unstructured and json.Marshal).
+// Empty, null, or comment-only documents are skipped.
+func decodeYAMLDocuments(yamlText string) ([]map[string]any, error) {
+	dec := yaml.NewDecoder(strings.NewReader(yamlText))
+	var docs []map[string]any
+	for {
+		var node yaml.Node
+		err := dec.Decode(&node)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse YAML document: %w", err)
+		}
+		if node.Kind == 0 {
+			continue
+		}
+		var raw any
+		if err := node.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("decode YAML document: %w", err)
+		}
+		if raw == nil {
+			continue
+		}
+		normalized := normalizeYAMLValue(raw)
+		m, ok := normalized.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("YAML document must be a mapping, got %T", raw)
+		}
+		if len(m) == 0 {
+			continue
+		}
+		docs = append(docs, m)
+	}
+	return docs, nil
+}
+
+// normalizeYAMLValue recursively converts yaml.v3 decoded values into types accepted by
+// k8s.io/apimachinery/pkg/apis/meta/v1/unstructured and encoding/json.
+func normalizeYAMLValue(v any) any {
+	switch tv := v.(type) {
+	case nil, bool, string, float64, int64:
+		return tv
+	case int:
+		return int64(tv)
+	case int8:
+		return int64(tv)
+	case int16:
+		return int64(tv)
+	case int32:
+		return int64(tv)
+	case uint:
+		if uint64(tv) <= math.MaxInt64 {
+			return int64(tv)
+		}
+		return float64(tv)
+	case uint8:
+		return int64(tv)
+	case uint16:
+		return int64(tv)
+	case uint32:
+		return int64(tv)
+	case uint64:
+		if tv <= math.MaxInt64 {
+			return int64(tv)
+		}
+		return float64(tv)
+	case float32:
+		return float64(tv)
+	case time.Time:
+		if tv.Nanosecond() != 0 {
+			return tv.UTC().Format(time.RFC3339Nano)
+		}
+		return tv.UTC().Format(time.RFC3339)
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = normalizeYAMLValue(val)
+		}
+		return out
+	case map[any]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[fmt.Sprint(k)] = normalizeYAMLValue(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, elem := range tv {
+			out[i] = normalizeYAMLValue(elem)
+		}
+		return out
+	default:
+		return tv
+	}
 }

@@ -15,16 +15,16 @@
 package runner
 
 import (
-	"context"
-	"fmt"
 	"math"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -228,135 +228,53 @@ func ComputeT0AdmissionAgeOffsets(rawAges []float64) []float64 {
 	return cleaned
 }
 
-// ExtractNodeAlloc extracts positive non-ephemeral allocatable/capacity quantities from a Node manifest.
-func ExtractNodeAlloc(nodeDoc map[string]any) map[string]float64 {
-	if nodeDoc == nil {
+// ExtractNodeAlloc extracts positive non-ephemeral allocatable/capacity quantities from a Node.
+func ExtractNodeAlloc(node *corev1.Node) map[string]float64 {
+	if node == nil {
 		return nil
 	}
-	stBlk := asMap(nodeDoc["status"])
-	if stBlk == nil {
+	alloc := node.Status.Allocatable
+	if len(alloc) == 0 {
+		alloc = node.Status.Capacity
+	}
+	if len(alloc) == 0 {
 		return nil
 	}
-	allocBlk := asMap(stBlk["allocatable"])
-	if len(allocBlk) == 0 {
-		allocBlk = asMap(stBlk["capacity"])
-	}
-	if len(allocBlk) == 0 {
-		return nil
-	}
-	out := schema.ParseResourceQuantityMap(allocBlk)
-	delete(out, "ephemeral-storage")
+	out := schema.ParseResourceList(alloc)
+	delete(out, string(corev1.ResourceEphemeralStorage))
 	return out
 }
 
-// ExtractCQFlavorsAndCohort extracts the cohort name and referenced flavor names from a ClusterQueue doc.
-func ExtractCQFlavorsAndCohort(cqDoc map[string]any) (string, map[string]bool) {
+// ExtractCQFlavorsAndCohort extracts the cohort name and referenced flavor names from a ClusterQueue.
+func ExtractCQFlavorsAndCohort(cq *kueuev1beta2.ClusterQueue) (string, map[string]bool) {
 	flavors := make(map[string]bool)
-	if cqDoc == nil {
+	if cq == nil {
 		return "", flavors
 	}
-	spec := asMap(cqDoc["spec"])
-	if spec == nil {
-		return "", flavors
-	}
-	cohort := strings.TrimSpace(asString(spec["cohortName"]))
-	if cohort == "" {
-		cohort = strings.TrimSpace(asString(spec["cohort"]))
-	}
-	_, allFlvs := extractCQResourceGroupFlavors(cqDoc)
+	cohort := strings.TrimSpace(string(cq.Spec.CohortName))
+	_, allFlvs := extractCQResourceGroupFlavors(cq)
 	for _, fn := range allFlvs {
 		flavors[fn] = true
 	}
 	return cohort, flavors
 }
 
-// ExtractCohortParent returns the parent cohort name from a Cohort doc (spec.parentName or legacy spec.parent).
-func ExtractCohortParent(cohortDoc map[string]any) string {
-	if cohortDoc == nil {
+// ExtractCohortParent returns the parent cohort name from a Cohort.
+func ExtractCohortParent(cohort *kueuev1beta2.Cohort) string {
+	if cohort == nil {
 		return ""
 	}
-	spec := asMap(cohortDoc["spec"])
-	if spec == nil {
-		return ""
-	}
-	return strings.TrimSpace(firstNonEmpty(asString(spec["parentName"]), asString(spec["parent"])))
-}
-
-// CheckedAPIRequest executes an API request against client and returns an error on unexpected non-2xx responses.
-func CheckedAPIRequest(
-	ctx context.Context,
-	client *k8sclient.ChamberClient,
-	method, path string,
-	body any,
-	contentType string,
-	ignoreNotFound bool,
-	reqContext string,
-) (int, []byte, error) {
-	if client == nil {
-		return 0, nil, fmt.Errorf("%s: chamber client is nil", reqContext)
-	}
-	status, rawResp, err := client.APIRequest(ctx, method, path, body, contentType, k8sclient.DefaultRequestOptions())
-	if err != nil {
-		if ignoreNotFound && (status == 404 || k8sclient.IsStatusNotFound(err)) {
-			return 404, rawResp, nil
-		}
-		if reqContext != "" {
-			return status, rawResp, fmt.Errorf("%s: %w", reqContext, err)
-		}
-		return status, rawResp, err
-	}
-	if (status >= 200 && status < 300) || (ignoreNotFound && status == 404) {
-		return status, rawResp, nil
-	}
-	respTxt := strings.TrimSpace(string(rawResp))
-	if len(respTxt) > 500 {
-		respTxt = respTxt[:500]
-	}
-	prefix := ""
-	if reqContext != "" {
-		prefix = reqContext + ": "
-	}
-	return status, rawResp, fmt.Errorf("%s%s %s failed with HTTP %d: %s", prefix, method, path, status, respTxt)
-}
-
-func deleteRESTPath(apiVersion, kind, namespace, name string) (string, error) {
-	return k8sclient.ResourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, "")
-}
-
-func shallowCopyWorkloadDoc(wlDoc map[string]any) map[string]any {
-	if wlDoc == nil {
-		return nil
-	}
-	out := make(map[string]any, len(wlDoc))
-	for k, v := range wlDoc {
-		out[k] = v
-	}
-	if st := asMap(out["status"]); st != nil {
-		stCp := make(map[string]any, len(st))
-		for k, v := range st {
-			stCp[k] = v
-		}
-		if conds := asSlice(stCp["conditions"]); conds != nil {
-			condsCp := make([]any, len(conds))
-			for i, c := range conds {
-				if cm := asMap(c); cm != nil {
-					condsCp[i] = copyStringAnyMap(cm)
-				} else {
-					condsCp[i] = c
-				}
-			}
-			stCp["conditions"] = condsCp
-		}
-		out["status"] = stCp
-	}
-	return out
+	return strings.TrimSpace(string(cohort.Spec.ParentName))
 }
 
 func itemPodGroupName(item ScheduledWorkflow) string {
 	if item.ObjectKind != "Pod" || item.Manifest == nil {
 		return ""
 	}
-	return getPodMetaAnnotationOrLabel(asMap(item.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name")
+	if val := strings.TrimSpace(item.Manifest.GetAnnotations()["kueue.x-k8s.io/pod-group-name"]); val != "" {
+		return val
+	}
+	return strings.TrimSpace(item.Manifest.GetLabels()["kueue.x-k8s.io/pod-group-name"])
 }
 
 func canReuseSnapRawWorkloads(snap chamber.ClusterStatusSnapshot) bool {

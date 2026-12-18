@@ -21,12 +21,117 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"reflect"
 	"sort"
+	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+const (
+	defaultRunnerClientTimeout = 30 * time.Second
+	defaultFastFailProbeTime   = 5 * time.Second
+)
+
+func withDefaultClientTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, defaultRunnerClientTimeout)
+}
+
+func isNilRuntimeObject(obj runtime.Object) bool {
+	if obj == nil {
+		return true
+	}
+	rv := reflect.ValueOf(obj)
+	return rv.Kind() == reflect.Pointer && rv.IsNil()
+}
+
+func runtimeObjectKind(doc runtime.Object) string {
+	if isNilRuntimeObject(doc) {
+		return ""
+	}
+	if u, ok := doc.(*unstructured.Unstructured); ok {
+		return u.GetKind()
+	}
+	if k := doc.GetObjectKind().GroupVersionKind().Kind; k != "" {
+		return k
+	}
+	switch doc.(type) {
+	case *corev1.Namespace:
+		return "Namespace"
+	case *corev1.Node:
+		return "Node"
+	case *corev1.Pod:
+		return "Pod"
+	case *corev1.Secret:
+		return "Secret"
+	case *nodev1.RuntimeClass:
+		return "RuntimeClass"
+	case *schedulingv1.PriorityClass:
+		return "PriorityClass"
+	case *kueuev1beta2.Topology:
+		return "Topology"
+	case *kueuev1beta2.ResourceFlavor:
+		return "ResourceFlavor"
+	case *kueuev1beta2.Cohort:
+		return "Cohort"
+	case *kueuev1beta2.WorkloadPriorityClass:
+		return "WorkloadPriorityClass"
+	case *kueuev1beta2.MultiKueueCluster:
+		return "MultiKueueCluster"
+	case *kueuev1beta2.MultiKueueConfig:
+		return "MultiKueueConfig"
+	case *kueuev1beta2.AdmissionCheck:
+		return "AdmissionCheck"
+	case *kueuev1beta2.ClusterQueue:
+		return "ClusterQueue"
+	case *kueuev1beta2.LocalQueue:
+		return "LocalQueue"
+	case *kueuev1beta2.Workload:
+		return "Workload"
+	}
+	return ""
+}
+
+func hasOwnerRef(refs []metav1.OwnerReference, kind, name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range refs {
+		if kind != "" && refs[i].Kind != kind {
+			continue
+		}
+		if refs[i].Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+func extractNodeAllocFromUnstructured(u *unstructured.Unstructured) map[string]float64 {
+	node, err := schema.FromUnstructured[corev1.Node](u)
+	if err != nil || node == nil {
+		return nil
+	}
+	return ExtractNodeAlloc(node)
+}
 
 // replaySignalGuard installs OS signal handlers and provides non-blocking checks and interruptible sleeps.
 type replaySignalGuard struct {
@@ -121,31 +226,64 @@ func buildQueueTrackers(bundle *ScenarioBundle) *clusterQueueTrackers {
 		return qt
 	}
 	for _, doc := range bundle.PrereqAndQueueDocs {
-		name := schema.MetaName(doc)
-		if name == "" {
+		if isNilRuntimeObject(doc) {
 			continue
 		}
-		switch asString(doc["kind"]) {
-		case "LocalQueue":
-			ns := schema.MetaNamespace(doc)
+		switch d := doc.(type) {
+		case *kueuev1beta2.LocalQueue:
+			if d.Name == "" {
+				continue
+			}
+			ns := d.Namespace
 			if ns == "" {
-				ns = "default"
+				ns = schema.DefaultNamespace
 			}
-			if cqRef := asString(asMap(doc["spec"])["clusterQueue"]); cqRef != "" {
-				qt.LQToCQ[[2]string{ns, name}] = cqRef
+			if cqRef := string(d.Spec.ClusterQueue); cqRef != "" {
+				qt.LQToCQ[[2]string{ns, d.Name}] = cqRef
 			}
-		case "ClusterQueue":
-			qt.CQToCohort[name], qt.CQToFlavors[name] = ExtractCQFlavorsAndCohort(doc)
-		case "Cohort":
-			if parent := ExtractCohortParent(doc); parent != "" {
-				qt.CohortParent[name] = parent
+		case *kueuev1beta2.ClusterQueue:
+			if d.Name == "" {
+				continue
+			}
+			qt.CQToCohort[d.Name], qt.CQToFlavors[d.Name] = ExtractCQFlavorsAndCohort(d)
+		case *kueuev1beta2.Cohort:
+			if d.Name == "" {
+				continue
+			}
+			if parent := ExtractCohortParent(d); parent != "" {
+				qt.CohortParent[d.Name] = parent
+			}
+		case *unstructured.Unstructured:
+			name := d.GetName()
+			if name == "" {
+				continue
+			}
+			switch d.GetKind() {
+			case "LocalQueue":
+				ns := d.GetNamespace()
+				if ns == "" {
+					ns = schema.DefaultNamespace
+				}
+				if cqRef, _, _ := unstructured.NestedString(d.Object, "spec", "clusterQueue"); cqRef != "" {
+					qt.LQToCQ[[2]string{ns, name}] = cqRef
+				}
+			case "ClusterQueue":
+				if cq, err := schema.FromUnstructured[kueuev1beta2.ClusterQueue](d); err == nil && cq != nil {
+					qt.CQToCohort[name], qt.CQToFlavors[name] = ExtractCQFlavorsAndCohort(cq)
+				}
+			case "Cohort":
+				if cohort, err := schema.FromUnstructured[kueuev1beta2.Cohort](d); err == nil && cohort != nil {
+					if parent := ExtractCohortParent(cohort); parent != "" {
+						qt.CohortParent[name] = parent
+					}
+				}
 			}
 		}
 	}
 	return qt
 }
 
-func buildNodeCapacitySnapshot(liveAlloc map[string]map[string]float64, epoch float64) map[string]any {
+func buildNodeCapacitySnapshot(liveAlloc map[string]map[string]float64, epoch float64) k8sclient.NodeCapacityPoint {
 	totals := make(map[string]float64)
 	for _, allocMap := range liveAlloc {
 		for rk, rv := range allocMap {
@@ -154,11 +292,10 @@ func buildNodeCapacitySnapshot(liveAlloc map[string]map[string]float64, epoch fl
 			}
 		}
 	}
-	capAny := make(map[string]any, len(totals))
-	for rk, rv := range totals {
-		capAny[rk] = rv
+	return k8sclient.NodeCapacityPoint{
+		Epoch:    epoch,
+		Capacity: totals,
 	}
-	return map[string]any{"epoch": epoch, "capacity": capAny}
 }
 
 // applyNodeInfraCapacityUpdate updates liveAlloc after an executed Node infra event and returns
@@ -184,7 +321,7 @@ func applyNodeInfraCapacityUpdate(
 		}
 	case "New":
 		if ie.Manifest != nil {
-			if newAlloc := ExtractNodeAlloc(ie.Manifest); len(newAlloc) > 0 && !maps.Equal(newAlloc, liveAlloc[ie.Name]) {
+			if newAlloc := extractNodeAllocFromUnstructured(ie.Manifest); len(newAlloc) > 0 && !maps.Equal(newAlloc, liveAlloc[ie.Name]) {
 				liveAlloc[ie.Name] = newAlloc
 				return true
 			}
@@ -193,7 +330,7 @@ func applyNodeInfraCapacityUpdate(
 		_, exists := liveAlloc[ie.Name]
 		if ie.HasExplicitCapacity && ie.Manifest != nil {
 			if !requireExistingOnUpdate || exists {
-				if newAlloc := ExtractNodeAlloc(ie.Manifest); len(newAlloc) > 0 && !maps.Equal(newAlloc, liveAlloc[ie.Name]) {
+				if newAlloc := extractNodeAllocFromUnstructured(ie.Manifest); len(newAlloc) > 0 && !maps.Equal(newAlloc, liveAlloc[ie.Name]) {
 					liveAlloc[ie.Name] = newAlloc
 					return true
 				}
@@ -219,32 +356,56 @@ func vanishedSyntheticWLName(kind, name string, inc int) string {
 func probeParentVanished(
 	ctx context.Context,
 	client *k8sclient.ChamberClient,
-	reqOpts k8sclient.RequestOptions,
+	fastFail bool,
+	timeout time.Duration,
 	apiVersion, kind, namespace, appliedName string,
 	memberPodNames []string,
 ) bool {
+	if client == nil {
+		return false
+	}
+	makeCtx := func() (context.Context, context.CancelFunc) {
+		if fastFail {
+			to := timeout
+			if to <= 0 {
+				to = defaultFastFailProbeTime
+			}
+			return k8sclient.WithFastFailTimeout(ctx, to)
+		}
+		if timeout > 0 {
+			base := ctx
+			if base == nil {
+				base = context.Background()
+			}
+			return context.WithTimeout(base, timeout)
+		}
+		return withDefaultClientTimeout(ctx)
+	}
 	if kind == "PodGroup" && len(memberPodNames) > 0 {
+		if client.Clientset() == nil {
+			return false
+		}
 		for _, mpName := range memberPodNames {
-			mpPath, err := deleteRESTPath("v1", "Pod", namespace, mpName)
-			if err != nil {
+			cleanName := strings.TrimSpace(mpName)
+			if cleanName == "" {
 				return false
 			}
-			stMP, _, _ := client.APIRequest(ctx, "GET", mpPath, nil, "", reqOpts)
-			if stMP != 404 {
+			reqCtx, cancel := makeCtx()
+			_, err := client.Clientset().CoreV1().Pods(namespace).Get(reqCtx, cleanName, metav1.GetOptions{})
+			cancel()
+			if !k8sclient.IsStatusNotFound(err) {
 				return false
 			}
 		}
 		return true
 	}
-	parentPath, err := deleteRESTPath(apiVersion, kind, namespace, appliedName)
-	if err != nil {
+	if strings.TrimSpace(appliedName) == "" {
 		return false
 	}
-	stParent, _, err := client.APIRequest(ctx, "GET", parentPath, nil, "", reqOpts)
-	if err != nil && stParent == 0 {
-		return false
-	}
-	return stParent == 404
+	reqCtx, cancel := makeCtx()
+	_, err := client.GetUnstructured(reqCtx, apiVersion, kind, namespace, appliedName)
+	cancel()
+	return k8sclient.IsStatusNotFound(err)
 }
 
 func collectSortedEvictedT0Keys(
@@ -271,12 +432,15 @@ func collectSortedEvictedT0Keys(
 	return detected
 }
 
-func appliedNameAndKind(manifest map[string]any, fallbackName, fallbackKind string) (string, string) {
-	name := schema.MetaName(manifest)
+func appliedNameAndKind(manifest *unstructured.Unstructured, fallbackName, fallbackKind string) (string, string) {
+	var name, kind string
+	if manifest != nil {
+		name = manifest.GetName()
+		kind = manifest.GetKind()
+	}
 	if name == "" {
 		name = fallbackName
 	}
-	kind := asString(manifest["kind"])
 	if kind == "" {
 		kind = fallbackKind
 	}
@@ -284,17 +448,26 @@ func appliedNameAndKind(manifest map[string]any, fallbackName, fallbackKind stri
 }
 
 func deleteT0WorkloadPods(ctx context.Context, client *k8sclient.ChamberClient, ns string, pods []InitialPodSpec) error {
+	if len(pods) == 0 {
+		return nil
+	}
+	if client == nil || client.Clientset() == nil {
+		return fmt.Errorf("Delete t0 Pod in '%s': chamber client is nil", ns)
+	}
+	delOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
 	for _, pSpec := range pods {
-		pmName := schema.MetaName(pSpec.Manifest)
+		pmName := ""
+		if pSpec.Manifest != nil {
+			pmName = pSpec.Manifest.Name
+		}
 		if pmName == "" {
 			pmName = pSpec.Name
 		}
-		if _, _, err := CheckedAPIRequest(
-			ctx, client, "DELETE",
-			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s?gracePeriodSeconds=0", ns, pmName),
-			nil, "", true, fmt.Sprintf("Delete t0 Pod '%s/%s'", ns, pmName),
-		); err != nil {
-			return err
+		reqCtx, cancel := withDefaultClientTimeout(ctx)
+		err := client.Clientset().CoreV1().Pods(ns).Delete(reqCtx, pmName, delOpts)
+		cancel()
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("Delete t0 Pod '%s/%s': %w", ns, pmName, err)
 		}
 	}
 	return nil
@@ -340,11 +513,11 @@ func applyWorkflowsInChunks(
 			break
 		}
 		chunk := items[idx:min(len(items), idx+chunkSize)]
-		docs := make([]map[string]any, len(chunk))
+		docs := make([]*unstructured.Unstructured, len(chunk))
 		for i, x := range chunk {
 			docs[i] = x.Manifest
 		}
-		if err := client.ApplyManifestsParallel(ctx, docs, maxWorkers, ""); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, client, docs, maxWorkers, ""); err != nil {
 			return applied, err
 		}
 		applied = append(applied, chunk...)

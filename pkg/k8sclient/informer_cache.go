@@ -34,6 +34,11 @@ import (
 	"k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueueclientset "sigs.k8s.io/kueue/client-go/clientset/versioned"
+	kueuelisters "sigs.k8s.io/kueue/client-go/listers/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 type trackedInformer struct {
@@ -338,8 +343,8 @@ type ClusterWatchCache struct {
 	cqInf     *trackedInformer
 	jsInf     *trackedInformer
 	podLister corelisters.PodLister
-	wlLister  cache.GenericLister
-	cqLister  cache.GenericLister
+	wlLister  kueuelisters.WorkloadLister
+	cqLister  kueuelisters.ClusterQueueLister
 	jsLister  cache.GenericLister
 
 	mu       sync.Mutex
@@ -352,15 +357,20 @@ type ClusterWatchCache struct {
 
 // NewClusterWatchCache creates a SharedInformer-backed watch cache attached to a ChamberClient.
 func NewClusterWatchCache(cc *ChamberClient, watchJobSets bool) (*ClusterWatchCache, error) {
-	if cc == nil || cc.Clientset() == nil || cc.Dynamic() == nil {
-		return nil, fmt.Errorf("ChamberClient with typed and dynamic clients is required")
+	if cc == nil || cc.Clientset() == nil || cc.Kueue() == nil || cc.Dynamic() == nil {
+		return nil, fmt.Errorf("ChamberClient with Kubernetes, Kueue, and dynamic clients is required")
 	}
-	return NewClusterWatchCacheFromClients(cc.Clientset(), cc.Dynamic(), watchJobSets), nil
+	return NewClusterWatchCacheFromClients(cc.Clientset(), cc.Kueue(), cc.Dynamic(), watchJobSets), nil
 }
 
 // NewClusterWatchCacheFromClients creates a ClusterWatchCache directly from client-go interfaces
 // (usable with both live clients and client-go fake clients in unit tests).
-func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interface, watchJobSets bool) *ClusterWatchCache {
+func NewClusterWatchCacheFromClients(
+	cs kubernetes.Interface,
+	kueue kueueclientset.Interface,
+	dyn dynamic.Interface,
+	watchJobSets bool,
+) *ClusterWatchCache {
 	w := &ClusterWatchCache{
 		stopCh:   make(chan struct{}),
 		hasJobSt: watchJobSets,
@@ -413,8 +423,35 @@ func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interf
 	)
 	podLister := corelisters.NewPodLister(podInf.informer.GetIndexer())
 
-	wlInf, wlLister := newDynamicTrackedInformer("workloads", dyn, WorkloadV1Beta2GVR, onWatchOpen, onWatchTerminated, onWatchError)
-	cqInf, cqLister := newDynamicTrackedInformer("clusterqueues", dyn, ClusterQueueV1Beta2GVR, onWatchOpen, onWatchTerminated, onWatchError)
+	wlInf := newTrackedInformer(
+		"workloads",
+		&kueuev1beta2.Workload{},
+		onWatchOpen,
+		onWatchTerminated,
+		onWatchError,
+		func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			return kueue.KueueV1beta2().Workloads(metav1.NamespaceAll).List(ctx, opts)
+		},
+		func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			return kueue.KueueV1beta2().Workloads(metav1.NamespaceAll).Watch(ctx, opts)
+		},
+	)
+	wlLister := kueuelisters.NewWorkloadLister(wlInf.informer.GetIndexer())
+
+	cqInf := newTrackedInformer(
+		"clusterqueues",
+		&kueuev1beta2.ClusterQueue{},
+		onWatchOpen,
+		onWatchTerminated,
+		onWatchError,
+		func(ctx context.Context, opts metav1.ListOptions) (runtime.Object, error) {
+			return kueue.KueueV1beta2().ClusterQueues().List(ctx, opts)
+		},
+		func(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			return kueue.KueueV1beta2().ClusterQueues().Watch(ctx, opts)
+		},
+	)
+	cqLister := kueuelisters.NewClusterQueueLister(cqInf.informer.GetIndexer())
 
 	w.podInf = podInf
 	w.wlInf = wlInf
@@ -595,48 +632,72 @@ func (w *ClusterWatchCache) ListPods(namespace string) ([]*corev1.Pod, error) {
 	return w.podLister.Pods(namespace).List(labels.Everything())
 }
 
-func listUnstructuredMaps(lister cache.GenericLister, namespace string) ([]map[string]any, error) {
+// ListWorkloads returns deep-copied cached typed Kueue Workload objects (all namespaces when namespace == "").
+func (w *ClusterWatchCache) ListWorkloads(namespace string) ([]*kueuev1beta2.Workload, error) {
+	if !w.IsHealthy() {
+		return nil, fmt.Errorf("watch cache not synced or unhealthy")
+	}
 	var (
-		objs []runtime.Object
-		err  error
+		items []*kueuev1beta2.Workload
+		err   error
 	)
 	if namespace == "" {
-		objs, err = lister.List(labels.Everything())
+		items, err = w.wlLister.List(labels.Everything())
 	} else {
-		objs, err = lister.ByNamespace(namespace).List(labels.Everything())
+		items, err = w.wlLister.Workloads(namespace).List(labels.Everything())
 	}
 	if err != nil {
 		return nil, err
 	}
-	out := make([]map[string]any, 0, len(objs))
-	for _, o := range objs {
-		if u, ok := o.(*unstructured.Unstructured); ok && u != nil && u.Object != nil {
-			out = append(out, u.DeepCopy().Object)
+	out := make([]*kueuev1beta2.Workload, 0, len(items))
+	for _, item := range items {
+		if item != nil {
+			out = append(out, item.DeepCopy())
 		}
 	}
 	return out, nil
 }
 
-// ListWorkloads returns deep-copied cached Kueue Workload objects as maps (all namespaces when namespace == "").
-func (w *ClusterWatchCache) ListWorkloads(namespace string) ([]map[string]any, error) {
+// ListClusterQueues returns deep-copied cached typed Kueue ClusterQueue objects.
+func (w *ClusterWatchCache) ListClusterQueues() ([]*kueuev1beta2.ClusterQueue, error) {
 	if !w.IsHealthy() {
 		return nil, fmt.Errorf("watch cache not synced or unhealthy")
 	}
-	return listUnstructuredMaps(w.wlLister, namespace)
-}
-
-// ListClusterQueues returns deep-copied cached Kueue ClusterQueue objects as maps.
-func (w *ClusterWatchCache) ListClusterQueues() ([]map[string]any, error) {
-	if !w.IsHealthy() {
-		return nil, fmt.Errorf("watch cache not synced or unhealthy")
+	items, err := w.cqLister.List(labels.Everything())
+	if err != nil {
+		return nil, err
 	}
-	return listUnstructuredMaps(w.cqLister, "")
+	out := make([]*kueuev1beta2.ClusterQueue, 0, len(items))
+	for _, item := range items {
+		if item != nil {
+			out = append(out, item.DeepCopy())
+		}
+	}
+	return out, nil
 }
 
-// ListJobSets returns deep-copied cached JobSet objects as maps (all namespaces when namespace == "").
-func (w *ClusterWatchCache) ListJobSets(namespace string) ([]map[string]any, error) {
+// ListJobSets returns deep-copied cached JobSet objects (all namespaces when namespace == "").
+func (w *ClusterWatchCache) ListJobSets(namespace string) ([]*unstructured.Unstructured, error) {
 	if !w.IsHealthy() || w.jsLister == nil {
 		return nil, fmt.Errorf("jobset watch cache not synced or unhealthy")
 	}
-	return listUnstructuredMaps(w.jsLister, namespace)
+	var (
+		objs []runtime.Object
+		err  error
+	)
+	if namespace == "" {
+		objs, err = w.jsLister.List(labels.Everything())
+	} else {
+		objs, err = w.jsLister.ByNamespace(namespace).List(labels.Everything())
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*unstructured.Unstructured, 0, len(objs))
+	for _, o := range objs {
+		if u, ok := o.(*unstructured.Unstructured); ok && u != nil && u.Object != nil {
+			out = append(out, schema.CloneUnstructured(u))
+		}
+	}
+	return out, nil
 }

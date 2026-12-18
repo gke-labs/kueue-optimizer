@@ -33,6 +33,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 )
 
 func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
@@ -43,23 +45,25 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "kwok-node-0"}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-0", Namespace: "workloads"}, Status: corev1.PodStatus{Phase: corev1.PodRunning}},
 	)
+	kueueCS := kueuefake.NewSimpleClientset(
+		&kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq-main", Labels: map[string]string{"keep": "yes"}}},
+		&kueuev1beta2.Workload{ObjectMeta: metav1.ObjectMeta{Name: "wl-1", Namespace: "workloads", Labels: map[string]string{"keep": "yes"}}},
+	)
 	scheme := runtime.NewScheme()
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
-		WorkloadV1Beta2GVR:     "WorkloadList",
-		ClusterQueueV1Beta2GVR: "ClusterQueueList",
-		JobSetV1Alpha2GVR:      "JobSetList",
+		JobSetV1Alpha2GVR: "JobSetList",
 	},
 		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue",
-			"metadata": map[string]any{"name": "cq-main"},
-		}},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "Workload",
-			"metadata": map[string]any{"name": "wl-1", "namespace": "workloads"},
+			"apiVersion": "jobset.x-k8s.io/v1alpha2", "kind": "JobSet",
+			"metadata": map[string]any{"name": "js-1", "namespace": "workloads"},
 		}},
 	)
 
-	wc := NewClusterWatchCacheFromClients(cs, dyn, true)
+	if _, err := NewClusterWatchCache(&ChamberClient{clientset: cs, dynamic: dyn}, false); err == nil {
+		t.Fatal("expected NewClusterWatchCache error when Kueue() is nil")
+	}
+
+	wc := NewClusterWatchCacheFromClients(cs, kueueCS, dyn, true)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("ClusterWatchCache.Start: %v", err)
 	}
@@ -72,20 +76,41 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 		t.Fatalf("ListPods = (%+v, %v)", pods, err)
 	}
 	cqs, err := wc.ListClusterQueues()
-	if err != nil || len(cqs) != 1 {
+	if err != nil || len(cqs) != 1 || cqs[0].Name != "cq-main" {
 		t.Fatalf("ListClusterQueues = (%+v, %v)", cqs, err)
 	}
-	// Verify DeepCopy isolation: mutating returned map must not corrupt informer store.
-	cqs[0]["mutated"] = "bad"
+	// Verify DeepCopy isolation: mutating returned objects must not corrupt informer stores.
+	cqs[0].Labels["mutated"] = "bad"
 	cqs2, err := wc.ListClusterQueues()
 	if err != nil || len(cqs2) != 1 {
 		t.Fatalf("second ListClusterQueues = (%+v, %v)", cqs2, err)
 	}
-	if _, leaked := cqs2[0]["mutated"]; leaked {
-		t.Fatalf("informer store corrupted by caller mutation")
+	if _, leaked := cqs2[0].Labels["mutated"]; leaked {
+		t.Fatalf("ClusterQueue informer store corrupted by caller mutation")
 	}
-	if wls, err := wc.ListWorkloads("workloads"); err != nil || len(wls) != 1 {
+	wls, err := wc.ListWorkloads("workloads")
+	if err != nil || len(wls) != 1 || wls[0].Name != "wl-1" {
 		t.Fatalf("ListWorkloads = (%+v, %v)", wls, err)
+	}
+	wls[0].Labels["mutated"] = "bad"
+	wls2, err := wc.ListWorkloads("workloads")
+	if err != nil || len(wls2) != 1 {
+		t.Fatalf("second ListWorkloads = (%+v, %v)", wls2, err)
+	}
+	if _, leaked := wls2[0].Labels["mutated"]; leaked {
+		t.Fatalf("Workload informer store corrupted by caller mutation")
+	}
+	jss, err := wc.ListJobSets("workloads")
+	if err != nil || len(jss) != 1 || jss[0].GetName() != "js-1" {
+		t.Fatalf("ListJobSets = (%+v, %v)", jss, err)
+	}
+	jss[0].Object["mutated"] = "bad"
+	jss2, err := wc.ListJobSets("workloads")
+	if err != nil || len(jss2) != 1 {
+		t.Fatalf("second ListJobSets = (%+v, %v)", jss2, err)
+	}
+	if _, leaked := jss2[0].Object["mutated"]; leaked {
+		t.Fatalf("JobSet informer store corrupted by caller mutation")
 	}
 
 	// Mutate live state via client-go and confirm informer receives events without extra LIST calls.
@@ -96,10 +121,9 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create pod-1: %v", err)
 	}
-	_, err = dyn.Resource(WorkloadV1Beta2GVR).Namespace("workloads").Create(ctx, &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "Workload",
-		"metadata": map[string]any{"name": "wl-2", "namespace": "workloads"},
-	}}, metav1.CreateOptions{})
+	_, err = kueueCS.KueueV1beta2().Workloads("workloads").Create(ctx, &kueuev1beta2.Workload{
+		ObjectMeta: metav1.ObjectMeta{Name: "wl-2", Namespace: "workloads"},
+	}, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("create wl-2: %v", err)
 	}
@@ -163,21 +187,18 @@ func TestClusterWatchCacheSplitBrainAndQuietRecovery(t *testing.T) {
 
 	// 1. Split-brain isolation: if Workloads watch fails, Pod events must NOT clear IsHealthy().
 	cs := fake.NewSimpleClientset()
-	scheme := runtime.NewScheme()
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
-		WorkloadV1Beta2GVR:     "WorkloadList",
-		ClusterQueueV1Beta2GVR: "ClusterQueueList",
-	})
+	kueueCS := kueuefake.NewSimpleClientset()
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	var failWLWatch atomic.Bool
 	failWLWatch.Store(true)
-	dyn.PrependWatchReactor("workloads", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+	kueueCS.PrependWatchReactor("workloads", func(_ k8stesting.Action) (bool, watch.Interface, error) {
 		if failWLWatch.Load() {
 			return true, nil, errors.New("simulated workload watch outage")
 		}
 		return false, nil, nil
 	})
 
-	wc := NewClusterWatchCacheFromClients(cs, dyn, false)
+	wc := NewClusterWatchCacheFromClients(cs, kueueCS, dyn, false)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("ClusterWatchCache.Start: %v", err)
 	}
@@ -238,8 +259,7 @@ func (w *fakeRoundTripperWrapper) WrappedRoundTripper() http.RoundTripper {
 	return w.rt
 }
 
-func TestChamberClientCloseIdleConnectionsUnwrapsWrappersAndStopsAPIRequestReconnect(t *testing.T) {
-	baseRaw := &fakeIdleClosingTransport{}
+func TestChamberClientCloseIdleConnectionsUnwrapsWrappersAndStopsReconnect(t *testing.T) {
 	baseWrapped := &fakeIdleClosingTransport{}
 	var reconnectCalls atomic.Int32
 
@@ -257,30 +277,24 @@ func TestChamberClientCloseIdleConnectionsUnwrapsWrappersAndStopsAPIRequestRecon
 	if err != nil {
 		t.Fatalf("NewChamberClientFromConfig: %v", err)
 	}
-	cc.httpClient.Transport = &fakeRoundTripperWrapper{rt: &fakeRoundTripperWrapper{rt: baseRaw}}
 	cc.retryBaseDelay = time.Millisecond
 	cc.reconnectBackoffDelay = time.Millisecond
 
 	cc.CloseIdleConnections()
-	if got := baseRaw.closed.Load(); got == 0 {
-		t.Errorf("CloseIdleConnections did not unwrap raw httpClient RoundTripperWrapper (calls=%d)", got)
-	}
 	if got := baseWrapped.closed.Load(); got == 0 {
 		t.Errorf("CloseIdleConnections did not unwrap client-go wrapped RoundTripperWrapper (calls=%d)", got)
 	}
 
-	// After Close(), APIRequest must NOT invoke reconnectFn even when AllowReconnect=true.
+	// After Close(), client-go requests must NOT invoke reconnectFn.
 	cc.Close()
 	if !cc.IsClosed() {
 		t.Fatalf("expected IsClosed() == true after Close()")
 	}
-	_, _, _ = cc.APIRequest(context.Background(), http.MethodGet, "/readyz", nil, "", RequestOptions{
-		MaxAttempts:    2,
-		Timeout:        50 * time.Millisecond,
-		AllowReconnect: true,
-	})
+	reqCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _ = cc.Clientset().CoreV1().Nodes().List(reqCtx, metav1.ListOptions{})
 	if got := reconnectCalls.Load(); got != 0 {
-		t.Errorf("APIRequest invoked reconnectFn %d time(s) after Close(), want 0", got)
+		t.Errorf("client-go request invoked reconnectFn %d time(s) after Close(), want 0", got)
 	}
 }
 
@@ -383,11 +397,8 @@ func TestHealthTrackingWatchCleanEOFErrorAndRaceImmunity(t *testing.T) {
 	csRace := fake.NewSimpleClientset(
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-race", Namespace: "default"}},
 	)
-	schemeRace := runtime.NewScheme()
-	dynRace := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(schemeRace, map[k8sschema.GroupVersionResource]string{
-		WorkloadV1Beta2GVR:     "WorkloadList",
-		ClusterQueueV1Beta2GVR: "ClusterQueueList",
-	})
+	kueueRace := kueuefake.NewSimpleClientset()
+	dynRace := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	inWatch := make(chan struct{})
 	releaseWatch := make(chan struct{})
 	var watchCalls atomic.Int32
@@ -400,7 +411,7 @@ func TestHealthTrackingWatchCleanEOFErrorAndRaceImmunity(t *testing.T) {
 		}
 		return true, nil, errors.New("block subsequent pod watch so stale gen cannot recover")
 	})
-	wcRace := NewClusterWatchCacheFromClients(csRace, dynRace, false)
+	wcRace := NewClusterWatchCacheFromClients(csRace, kueueRace, dynRace, false)
 	startDone := make(chan error, 1)
 	go func() {
 		startDone <- wcRace.Start(ctx, 5*time.Second)
@@ -419,12 +430,9 @@ func TestHealthTrackingWatchCleanEOFErrorAndRaceImmunity(t *testing.T) {
 
 	// 6. Concurrent Stop() during Start() never leaves HasSynced()==true or IsHealthy()==true.
 	cs := fake.NewSimpleClientset()
-	scheme := runtime.NewScheme()
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
-		WorkloadV1Beta2GVR:     "WorkloadList",
-		ClusterQueueV1Beta2GVR: "ClusterQueueList",
-	})
-	wc := NewClusterWatchCacheFromClients(cs, dyn, false)
+	kueueStop := kueuefake.NewSimpleClientset()
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	wc := NewClusterWatchCacheFromClients(cs, kueueStop, dyn, false)
 	wc.Stop()
 	if err := wc.Start(ctx, time.Second); err == nil {
 		t.Fatalf("expected Start after Stop to fail")
@@ -569,11 +577,8 @@ func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.
 	// EOF (err == nil) and would normally loop on WatchWithContext without re-listing.
 	// MarkUnhealthy() must force a full List (with ResourceVersion=="") -> store.Replace().
 	cs := fake.NewSimpleClientset()
-	scheme := runtime.NewScheme()
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
-		WorkloadV1Beta2GVR:     "WorkloadList",
-		ClusterQueueV1Beta2GVR: "ClusterQueueList",
-	})
+	kueueCS := kueuefake.NewSimpleClientset()
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 
 	var listCalls atomic.Int32
 	cs.PrependReactor("list", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
@@ -602,7 +607,7 @@ func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.
 		return true, watch.NewFake(), nil
 	})
 
-	wc := NewClusterWatchCacheFromClients(cs, dyn, false)
+	wc := NewClusterWatchCacheFromClients(cs, kueueCS, dyn, false)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("ClusterWatchCache.Start: %v", err)
 	}
@@ -673,10 +678,8 @@ func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.
 
 	// 2. Stop() during WaitForCacheSync immediately unblocks Start() instead of waiting syncTimeout.
 	csHang := fake.NewSimpleClientset()
-	dynHang := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
-		WorkloadV1Beta2GVR:     "WorkloadList",
-		ClusterQueueV1Beta2GVR: "ClusterQueueList",
-	})
+	kueueHang := kueuefake.NewSimpleClientset()
+	dynHang := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	inList := make(chan struct{})
 	releaseList := make(chan struct{})
 	var listOnce atomic.Bool
@@ -687,7 +690,7 @@ func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.
 		<-releaseList
 		return true, &corev1.PodList{}, nil
 	})
-	wcHang := NewClusterWatchCacheFromClients(csHang, dynHang, false)
+	wcHang := NewClusterWatchCacheFromClients(csHang, kueueHang, dynHang, false)
 	startErrCh := make(chan error, 1)
 	startAt := time.Now()
 	go func() {

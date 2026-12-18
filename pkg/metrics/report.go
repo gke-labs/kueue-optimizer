@@ -49,7 +49,7 @@ type SingleChamberReportOptions struct {
 	HostClient        *k8sclient.HostClient
 	HostKubeconfig    string
 	PromClientFactory func(ctx context.Context, opts PrometheusClientOptions) PromQuerier
-	Snapshot          map[string]any
+	Snapshot          *k8sclient.ClusterSnapshot
 }
 
 // SingleChamberReportMetadata holds top-level run metadata in single-chamber JSON reports.
@@ -348,9 +348,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 			opts.RootDir,
 		)
 	}
-	typedSnap := k8sclient.DecodeTypedClusterSnapshot(clusterSnapshot)
-	legacyPrioNames := extractLegacyPriorityClassNames(clusterSnapshot)
-	priorityValues := ExtractPriorityClassValues(typedSnap, legacyPrioNames)
+	priorityValues := ExtractPriorityClassValues(clusterSnapshot)
 
 	quotaUtilRows, fairness := ReportAggregatedQuotaUtilizationWithFairness(rangeByName, opts.StartEpoch, &endEpochPtr)
 	var waitTimeResetWarnings []string
@@ -361,7 +359,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		priorityValues,
 		&waitTimeResetWarnings,
 	)
-	exactWait := ComputeExactWorkloadWaitTimes(typedSnap, opts.StartEpoch, opts.EndEpoch, legacyPrioNames)
+	exactWait := ComputeExactWorkloadWaitTimes(clusterSnapshot, opts.StartEpoch, opts.EndEpoch)
 	exactWaitRows := FormatExactWaitTimeRows(exactWait)
 
 	evictSummaryRows, evictBreakdownRows := ReportAggregatedEvictionsAndReclaimsInWindow(rangeByName, opts.StartEpoch, queryEnd)
@@ -369,11 +367,11 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	var effSatRows [][]string
 	var effSatSubtitle string
 	if evalDur, ok := validEvalWindow(opts.StartEpoch, opts.EndEpoch); ok {
-		if comp := computeTypedSaturationComponents(typedSnap, opts.StartEpoch, opts.EndEpoch); comp != nil {
+		if comp := ComputeSaturationComponents(clusterSnapshot, opts.StartEpoch, opts.EndEpoch); comp != nil {
 			effSatRows, effSatSubtitle = FormatSaturationReport(comp.CapResSec, comp.AvgCap, comp.Acc, evalDur)
 		}
 	}
-	starvation := ComputeStarvationSummary(typedSnap, opts.StartEpoch, opts.EndEpoch)
+	starvation := ComputeStarvationSummary(clusterSnapshot, opts.StartEpoch, opts.EndEpoch)
 
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "================================================================================")

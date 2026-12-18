@@ -18,7 +18,15 @@
 package scenarioreadme
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
+	"strconv"
+
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -86,24 +94,23 @@ func cmpNamespaceNameKey(a, b schema.NamespaceNameKey) int {
 	return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
 }
 
-func firstNonEmpty(vals ...any) string {
-	for _, v := range vals {
-		if s := schema.AnyToString(v); s != "" {
+func firstNonEmpty(vals ...string) string {
+	for _, s := range vals {
+		if s != "" {
 			return s
 		}
 	}
 	return ""
 }
 
-func mapStringOr(m map[string]any, key, def string) string {
-	if s := schema.AnyToString(m[key]); s != "" {
+func stringOr(s, def string) string {
+	if s != "" {
 		return s
 	}
 	return def
 }
 
-func parseEpoch(v any) *float64 {
-	s := schema.AsString(v)
+func parseEpoch(s string) *float64 {
 	if s == "" {
 		return nil
 	}
@@ -112,6 +119,150 @@ func parseEpoch(v any) *float64 {
 		return nil
 	}
 	return &ep
+}
+
+func nestedString(u *unstructured.Unstructured, fields ...string) string {
+	if u == nil || u.Object == nil {
+		return ""
+	}
+	s, _, _ := unstructured.NestedString(u.Object, fields...)
+	return s
+}
+
+func nestedScalar(u *unstructured.Unstructured, fields ...string) string {
+	if u == nil || u.Object == nil {
+		return ""
+	}
+	v, ok, err := unstructured.NestedFieldNoCopy(u.Object, fields...)
+	if err != nil || !ok {
+		return ""
+	}
+	return schema.FormatScalar(v)
+}
+
+func nestedScalarMap(u *unstructured.Unstructured, fields ...string) map[string]string {
+	if u == nil || u.Object == nil {
+		return nil
+	}
+	if m, ok, err := unstructured.NestedStringMap(u.Object, fields...); err == nil && ok {
+		return m
+	}
+	raw, ok, err := unstructured.NestedMap(u.Object, fields...)
+	if err != nil || !ok {
+		return nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		out[k] = schema.FormatScalar(v)
+	}
+	return out
+}
+
+func nestedScalarSlice(u *unstructured.Unstructured, fields ...string) []string {
+	if u == nil || u.Object == nil {
+		return nil
+	}
+	if ss, ok, err := unstructured.NestedStringSlice(u.Object, fields...); err == nil && ok {
+		return ss
+	}
+	items, ok, err := unstructured.NestedSlice(u.Object, fields...)
+	if err != nil || !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		out = append(out, schema.FormatScalar(item))
+	}
+	return out
+}
+
+func nestedInt(u *unstructured.Unstructured, fields ...string) (int, bool) {
+	if u == nil || u.Object == nil {
+		return 0, false
+	}
+	v, ok, err := unstructured.NestedFieldNoCopy(u.Object, fields...)
+	if err != nil || !ok || v == nil {
+		return 0, false
+	}
+	return schema.ParseInt(v)
+}
+
+// rawScalar decodes a JSON scalar while preserving exact string formatting (e.g. "0.5" or "0Gi")
+// that resource.Quantity.String() would otherwise canonicalize (e.g. "500m" or "0").
+type rawScalar string
+
+func (s *rawScalar) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = ""
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return err
+		}
+		*s = rawScalar(str)
+		return nil
+	}
+	if n, err := strconv.ParseInt(string(trimmed), 10, 64); err == nil {
+		*s = rawScalar(strconv.FormatInt(n, 10))
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(trimmed, &v); err != nil {
+		*s = rawScalar(string(trimmed))
+		return nil
+	}
+	*s = rawScalar(schema.FormatScalar(v))
+	return nil
+}
+
+func (s *rawScalar) value() string {
+	if s == nil {
+		return ""
+	}
+	return string(*s)
+}
+
+func decodeViaJSON[T any](u *unstructured.Unstructured) (*T, error) {
+	if u == nil || u.Object == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(u.Object)
+	if err != nil {
+		return nil, err
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+type rawResourceQuota struct {
+	NominalQuota   *rawScalar `json:"nominalQuota"`
+	BorrowingLimit *rawScalar `json:"borrowingLimit"`
+	LendingLimit   *rawScalar `json:"lendingLimit"`
+}
+
+type rawResourceGroup struct {
+	Flavors []struct {
+		Resources []rawResourceQuota `json:"resources"`
+	} `json:"flavors"`
+}
+
+type cohortRawMeta struct {
+	legacyParent   string
+	rawWeight      string
+	resourceGroups []rawResourceGroup
+}
+
+type cqRawMeta struct {
+	legacyCohort   string
+	rawWeight      string
+	legacyBWC      string
+	resourceGroups []rawResourceGroup
 }
 
 // PostT0NodeEvent records a Node infra event occurring after the initial t0 window.
@@ -148,8 +299,8 @@ type ParsedWorkload struct {
 	PerPodRequests         map[string]float64
 	DurationSec            float64
 	FoundDuration          bool
-	Annotations            map[string]any
-	Labels                 map[string]any
+	Annotations            map[string]string
+	Labels                 map[string]string
 	ReadyReplicas          *int
 	DesiredReplicas        *int
 	IncarnationIndex       int
@@ -215,23 +366,28 @@ type ScenarioAnalysis struct {
 	WorkflowEventsCount int
 	ExecIndex           *schema.ExecutionTimeIndex
 
-	NodesByName        map[string]map[string]any
+	NodesByName        map[string]*corev1.Node
 	NodeOrder          []string
-	TopologiesByName   map[string]map[string]any
-	FlavorsByName      map[string]map[string]any
-	WPCByName          map[string]map[string]any
-	K8sPCByName        map[string]map[string]any
-	CohortsByName      map[string]map[string]any
-	CQsByName          map[string]map[string]any
-	LQsByKey           map[schema.NamespaceNameKey]map[string]any
-	NamespacesByName   map[string]map[string]any
-	KueueConfiguration map[string]any
+	TopologiesByName   map[string]*kueuev1beta2.Topology
+	FlavorsByName      map[string]*kueuev1beta2.ResourceFlavor
+	WPCByName          map[string]*kueuev1beta2.WorkloadPriorityClass
+	K8sPCByName        map[string]*schedulingv1.PriorityClass
+	CohortsByName      map[string]*kueuev1beta2.Cohort
+	CQsByName          map[string]*kueuev1beta2.ClusterQueue
+	LQsByKey           map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue
+	NamespacesByName   map[string]*corev1.Namespace
+	KueueConfiguration *unstructured.Unstructured
 
-	AllNodes             []map[string]any
+	rawNodes      map[*corev1.Node]*unstructured.Unstructured
+	rawTopologies map[string]*unstructured.Unstructured
+	rawCohorts    map[string]cohortRawMeta
+	rawCQs        map[string]cqRawMeta
+
+	AllNodes             []*corev1.Node
 	TotalNodeCount       int
 	LabelValSets         map[string]map[string]bool
 	NonUniqueLabelKeys   map[string]bool
-	NodeGroups           [][]map[string]any
+	NodeGroups           [][]*corev1.Node
 	ClusterCap           map[string]float64
 	ClusterAlloc         map[string]float64
 	AccelResources       []string

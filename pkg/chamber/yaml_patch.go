@@ -29,6 +29,9 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -146,20 +149,94 @@ func encodeYAMLNodeDocs(docs []*yaml.Node) (string, error) {
 	return buf.String(), nil
 }
 
-// DumpYAMLDocs serializes Go map/slice documents to YAML using 2-space indent and literal block scalars.
-func DumpYAMLDocs(docs []map[string]any) (string, error) {
+// DumpYAMLDocs serializes unstructured Kubernetes manifest documents to YAML using 2-space indent
+// and literal block scalars.
+func DumpYAMLDocs(docs []*unstructured.Unstructured) (string, error) {
 	if len(docs) == 0 {
 		return "", nil
 	}
 	nodes := make([]*yaml.Node, 0, len(docs))
 	for _, d := range docs {
+		var val any
+		if d != nil {
+			val = d.Object
+		}
 		var n yaml.Node
-		if err := n.Encode(d); err != nil {
+		if err := n.Encode(val); err != nil {
 			return "", fmt.Errorf("encode YAML document: %w", err)
 		}
 		nodes = append(nodes, &n)
 	}
 	return encodeYAMLNodeDocs(nodes)
+}
+
+func unstructuredDocsToPrettyYAML(docs []*unstructured.Unstructured) string {
+	if len(docs) == 0 {
+		return ""
+	}
+	parts := make([]string, len(docs))
+	for i, d := range docs {
+		if d != nil {
+			parts[i] = schema.ToCleanYAML(d.Object)
+		} else {
+			parts[i] = schema.ToCleanYAML(nil)
+		}
+	}
+	return strings.Join(parts, "\n---\n") + "\n"
+}
+
+func nodeToPrettyUnstructured(node *corev1.Node) (*unstructured.Unstructured, error) {
+	u, err := schema.ObjectToUnstructuredForSSA(node, true)
+	if err != nil || u == nil || u.Object == nil {
+		return u, err
+	}
+	if node != nil && node.Status.DaemonEndpoints == (corev1.NodeDaemonEndpoints{}) {
+		unstructured.RemoveNestedField(u.Object, "status", "daemonEndpoints")
+	}
+	if rawInfo, found, _ := unstructured.NestedFieldNoCopy(u.Object, "status", "nodeInfo"); found {
+		if info := schema.AsMap(rawInfo); info != nil {
+			for k, v := range info {
+				if s, ok := v.(string); ok && s == "" {
+					delete(info, k)
+				}
+			}
+			if len(info) == 0 {
+				unstructured.RemoveNestedField(u.Object, "status", "nodeInfo")
+			}
+		}
+	}
+	return u, nil
+}
+
+func nodesToPrettyYAML(nodes []*corev1.Node) (string, error) {
+	if len(nodes) == 0 {
+		return "", nil
+	}
+	docs := make([]*unstructured.Unstructured, 0, len(nodes))
+	for _, n := range nodes {
+		u, err := nodeToPrettyUnstructured(n)
+		if err != nil {
+			return "", err
+		}
+		docs = append(docs, u)
+	}
+	return unstructuredDocsToPrettyYAML(docs), nil
+}
+
+func deploymentToUnstructured(dep *appsv1.Deployment) (*unstructured.Unstructured, error) {
+	u, err := schema.ObjectToUnstructuredForSSA(dep, false)
+	if err != nil || u == nil || u.Object == nil {
+		return u, err
+	}
+	if ct, found, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "template", "metadata", "creationTimestamp"); found && (ct == nil || ct == "") {
+		unstructured.RemoveNestedField(u.Object, "spec", "template", "metadata", "creationTimestamp")
+	}
+	if strat, found, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "strategy"); found {
+		if sm := schema.AsMap(strat); sm != nil && len(sm) == 0 {
+			unstructured.RemoveNestedField(u.Object, "spec", "strategy")
+		}
+	}
+	return u, nil
 }
 
 func mappingGet(m *yaml.Node, key string) (*yaml.Node, int) {
@@ -335,7 +412,7 @@ func copyDirRecursive(src, dst string) error {
 	return os.CopyFS(dst, os.DirFS(src))
 }
 
-func parseYAMLDocsStrict(rawText string) ([]map[string]any, error) {
+func parseYAMLDocsStrict(rawText string) ([]*unstructured.Unstructured, error) {
 	return k8sclient.ParseYAMLDocuments(rawText)
 }
 

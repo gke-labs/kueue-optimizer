@@ -21,6 +21,12 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -32,7 +38,7 @@ func buildT0ResubmitItem(
 	execIndex *schema.ExecutionTimeIndex,
 	opts initialBuildOptions,
 ) (*ScheduledWorkflow, error) {
-	if !(cand.FromWorkflowsJSON && len(cand.RawObj) > 0 && cand.Kind != "PodGroup") {
+	if !(cand.FromWorkflowsJSON && t0HasObject(cand.RawObj) && cand.Kind != "PodGroup") {
 		return nil, nil
 	}
 	rawDurFull, foundIdx, hasExplicit, err := resolveWorkflowExecDuration(
@@ -86,7 +92,7 @@ type workloadChunkContext struct {
 	PCName         string
 	TotalGroupPods int
 	TotalGroups    int
-	CQDoc          map[string]any
+	CQDoc          *kueuev1beta2.ClusterQueue
 	ParsedInfra    *parsedInfra
 	WFTrueDur      *float64
 	WFMult         *float64
@@ -95,24 +101,24 @@ type workloadChunkContext struct {
 
 func buildPodSetSpecAndMembers(
 	cand *admittedInitialCandidate,
-	pts []schema.InitialPodEntry,
+	pts []schema.ScrapedPodEntry,
 	roleHash, psHint string,
 	groupIndex int,
 	nsUsedPods map[string]bool,
 	ctx workloadChunkContext,
-) (map[string]any, map[string]any, []InitialPodSpec, bool, error) {
+) (kueuev1beta2.PodSet, kueuev1beta2.PodSetAssignment, []InitialPodSpec, bool, error) {
 	ns := cand.Namespace
 	opts := ctx.Opts
 	repReqs := extractPodResourceRequests(pts[0].Payload)
 	placements := make([]string, len(pts))
 	firstPlacedNode := ""
 	for i, pt := range pts {
-		placements[i] = asString(pt.Payload["placement"])
+		placements[i] = t0PodPlacement(pt.Payload)
 		if firstPlacedNode == "" && placements[i] != "" {
 			firstPlacedNode = placements[i]
 		}
 	}
-	var scrapedPSAs []map[string]any
+	var scrapedPSAs []kueuev1beta2.PodSetAssignment
 	if cand.ExecInfo != nil {
 		scrapedPSAs = cand.ExecInfo.PodSetAssignments
 	}
@@ -122,16 +128,16 @@ func buildPodSetSpecAndMembers(
 	)
 
 	wfExtraTols := tolerationsFromCandidate(cand)
-	groupExtraTols := append([]map[string]any(nil), wfExtraTols...)
+	groupExtraTols := append([]corev1.Toleration(nil), wfExtraTols...)
 	psMemberSpecs := make([]InitialPodSpec, 0, len(pts))
 
 	for _, pt := range pts {
 		effDelEp, err := resolveT0PodEndEpoch(cand, pt.DeleteEpoch, opts, ctx.WFTrueDur, ctx.WFMult, "min_duration", false)
 		if err != nil {
-			return nil, nil, nil, false, err
+			return kueuev1beta2.PodSet{}, kueuev1beta2.PodSetAssignment{}, nil, false, err
 		}
 		remCompressed, isInf, execStr := computeCompressedPodDuration(opts.EffectiveStartEpoch, effDelEp, opts)
-		placement := asString(pt.Payload["placement"])
+		placement := t0PodPlacement(pt.Payload)
 		if psaUsesTAS && placement == "" && firstPlacedNode != "" {
 			placement = firstPlacedNode
 		}
@@ -165,7 +171,7 @@ func buildPodSetSpecAndMembers(
 		}
 
 		nodeTols := tolerationsFromNodeTaints(ctx.ParsedInfra.Nodes[placement])
-		podExtraTols := make([]map[string]any, 0, len(wfExtraTols)+len(nodeTols))
+		podExtraTols := make([]corev1.Toleration, 0, len(wfExtraTols)+len(nodeTols))
 		podExtraTols = append(podExtraTols, wfExtraTols...)
 		podExtraTols = append(podExtraTols, nodeTols...)
 		groupExtraTols = append(groupExtraTols, nodeTols...)
@@ -218,19 +224,21 @@ func buildPodSetSpecAndMembers(
 		tplAnns["kueue-optimizer.gke.io/infinite-duration"] = "true"
 	}
 
-	psSpecEntry := map[string]any{
-		"name":  roleHash,
-		"count": len(pts),
-		"template": map[string]any{
-			"metadata": map[string]any{
-				"labels":      strMapToAnyMap(tplLabels),
-				"annotations": strMapToAnyMap(tplAnns),
+	psSpecEntry := kueuev1beta2.PodSet{
+		Name:  kueuev1beta2.PodSetReference(roleHash),
+		Count: int32(len(pts)),
+		Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:      tplLabels,
+				Annotations: tplAnns,
 			},
-			"spec": buildKWOKPausePodSpec(opts.pauseImg(), repReqs, "", groupExtraTols),
+			Spec: buildKWOKPausePodSpec(opts.pauseImg(), repReqs, "", groupExtraTols),
 		},
 	}
 	if psaUsesTAS {
-		psSpecEntry["topologyRequest"] = map[string]any{"unconstrained": true}
+		psSpecEntry.TopologyRequest = &kueuev1beta2.PodSetTopologyRequest{
+			Unconstrained: ptr.To(true),
+		}
 	}
 	return psSpecEntry, psa, psMemberSpecs, psaUsesTAS, nil
 }
@@ -241,7 +249,7 @@ func buildPodSetSpecAndMembers(
 // delegating all other kinds directly to materializeInitialWorkloadChunks.
 func materializeInitialWorkloadsForCandidate(
 	cand *admittedInitialCandidate,
-	candPods []schema.InitialPodEntry,
+	candPods []schema.ScrapedPodEntry,
 	cIdx int,
 	nextResubSeq *int,
 	lqName, cqName string,
@@ -252,8 +260,8 @@ func materializeInitialWorkloadsForCandidate(
 	resubmitItem *ScheduledWorkflow,
 	opts initialBuildOptions,
 ) ([]InitialWorkloadPodGroup, error) {
-	if cand.Kind == "LeaderWorkerSet" && len(cand.RawObj) > 0 {
-		lwsSpec := asMap(cand.RawObj["spec"])
+	if cand.Kind == "LeaderWorkerSet" && t0HasObject(cand.RawObj) {
+		lwsSpec := schema.AsMap(cand.RawObj.Object["spec"])
 		replicas := 1
 		if lwsSpec != nil && lwsSpec["replicas"] != nil {
 			var err error
@@ -271,13 +279,13 @@ func materializeInitialWorkloadsForCandidate(
 					return nil, err
 				}
 			}
-			podsByReplica := make([][]schema.InitialPodEntry, replicas)
-			var unassigned []schema.InitialPodEntry
+			podsByReplica := make([][]schema.ScrapedPodEntry, replicas)
+			var unassigned []schema.ScrapedPodEntry
 			namePrefix := cand.Name + "-"
 			for _, pt := range candPods {
 				matched := false
-				if lbls := asMap(pt.Payload["labels"]); lbls != nil {
-					if rawGI := strings.TrimSpace(asString(lbls["leaderworkerset.sigs.k8s.io/group-index"])); rawGI != "" {
+				if pt.Payload != nil && len(pt.Payload.Labels) > 0 {
+					if rawGI := strings.TrimSpace(pt.Payload.Labels["leaderworkerset.sigs.k8s.io/group-index"]); rawGI != "" {
 						if gi, err := strconv.Atoi(rawGI); err == nil && gi >= 0 && gi < replicas {
 							podsByReplica[gi] = append(podsByReplica[gi], pt)
 							matched = true
@@ -305,10 +313,16 @@ func materializeInitialWorkloadsForCandidate(
 				// podSetName (e.g., real scraped pods without podSetName mixed with synthesized
 				// pods that carry podSetName), key every pod uniformly by canonical resource
 				// profile so existing and unassigned pods share the same bucket space.
+				podSetNameOf := func(pt schema.ScrapedPodEntry) string {
+					if pt.Payload == nil {
+						return ""
+					}
+					return strings.TrimSpace(pt.Payload.PodSetName)
+				}
 				allHavePodSetName := true
 				for rIdx := 0; rIdx < replicas && allHavePodSetName; rIdx++ {
 					for _, existing := range podsByReplica[rIdx] {
-						if strings.TrimSpace(asString(existing.Payload["podSetName"])) == "" {
+						if podSetNameOf(existing) == "" {
 							allHavePodSetName = false
 							break
 						}
@@ -316,15 +330,15 @@ func materializeInitialWorkloadsForCandidate(
 				}
 				if allHavePodSetName {
 					for _, pt := range unassigned {
-						if strings.TrimSpace(asString(pt.Payload["podSetName"])) == "" {
+						if podSetNameOf(pt) == "" {
 							allHavePodSetName = false
 							break
 						}
 					}
 				}
-				podSetKey := func(pt schema.InitialPodEntry) string {
+				podSetKey := func(pt schema.ScrapedPodEntry) string {
 					if allHavePodSetName {
-						return "ps:" + strings.TrimSpace(asString(pt.Payload["podSetName"]))
+						return "ps:" + podSetNameOf(pt)
 					}
 					return "prof:" + canonicalResourceProfile(extractPodResourceRequests(pt.Payload))
 				}
@@ -385,29 +399,30 @@ func materializeInitialWorkloadsForCandidate(
 					}
 					repCand.ExecInfo = &repExec
 				}
-				repRaw := deepCopyMap(cand.RawObj)
-				if rSpec := ensureMap(repRaw, "spec"); rSpec != nil {
-					rSpec["replicas"] = 1
+				repRaw := copyUnstructured(cand.RawObj)
+				if rSpec := schema.EnsureMap(repRaw.Object, "spec"); rSpec != nil {
+					rSpec["replicas"] = int64(1)
 				}
-				if rMeta := ensureMap(repRaw, "metadata"); rMeta != nil {
+				if rMeta := schema.EnsureMap(repRaw.Object, "metadata"); rMeta != nil {
 					// Keep metadata.name as the original LWS owner name here; RawParentManifest
 					// applies formatLWSReplicaName after sanitization so long names hash identically
 					// to expandLeaderWorkerSetScheduledItems without prefix-truncation collisions.
 					rMeta["name"] = cand.Name
-					rLbls := ensureMap(rMeta, "labels")
+					rLbls := schema.EnsureMap(rMeta, "labels")
 					rLbls["leaderworkerset.sigs.k8s.io/name"] = formatLWSNameLabelValue(cand.Name)
 					rLbls["leaderworkerset.sigs.k8s.io/group-index"] = strconv.Itoa(rIdx)
 					for _, mkKey := range []string{"kueue.x-k8s.io/multikueue-origin-uid", "kueue.x-k8s.io/prebuilt-workload-name"} {
-						if v := asString(rLbls[mkKey]); v != "" {
+						if v := schema.FormatScalar(rLbls[mkKey]); v != "" {
 							rLbls[mkKey] = v + repSuffix
 						}
 					}
-					if rAnns := asMap(rMeta["annotations"]); rAnns != nil {
+					if rAnns := schema.AsMap(rMeta["annotations"]); rAnns != nil {
 						for _, mkKey := range []string{"kueue.x-k8s.io/multikueue-origin-uid", "kueue.x-k8s.io/prebuilt-workload-name", "kueue.x-k8s.io/workload"} {
-							if v := asString(rAnns[mkKey]); v != "" {
+							if v := schema.FormatScalar(rAnns[mkKey]); v != "" {
 								rAnns[mkKey] = v + repSuffix
 							}
 						}
+						rMeta["annotations"] = rAnns
 					}
 				}
 				repCand.RawObj = repRaw
@@ -438,7 +453,7 @@ func materializeInitialWorkloadsForCandidate(
 
 func materializeInitialWorkloadChunks(
 	cand *admittedInitialCandidate,
-	candPods []schema.InitialPodEntry,
+	candPods []schema.ScrapedPodEntry,
 	cIdx int,
 	lqName, cqName string,
 	pi *parsedInfra,
@@ -457,13 +472,16 @@ func materializeInitialWorkloadChunks(
 	}
 	type groupEntry struct {
 		key groupKey
-		pts []schema.InitialPodEntry
+		pts []schema.ScrapedPodEntry
 	}
 	groupIdx := map[groupKey]int{}
 	var groupEntries []groupEntry
 	for _, pt := range candPods {
 		reqsRaw := extractPodResourceRequests(pt.Payload)
-		psHint := asString(pt.Payload["podSetName"])
+		psHint := ""
+		if pt.Payload != nil {
+			psHint = pt.Payload.PodSetName
+		}
 		if psHint == "" {
 			psHint = "main"
 		}
@@ -472,7 +490,7 @@ func materializeInitialWorkloadChunks(
 			groupEntries[idx].pts = append(groupEntries[idx].pts, pt)
 		} else {
 			groupIdx[gk] = len(groupEntries)
-			groupEntries = append(groupEntries, groupEntry{key: gk, pts: []schema.InitialPodEntry{pt}})
+			groupEntries = append(groupEntries, groupEntry{key: gk, pts: []schema.ScrapedPodEntry{pt}})
 		}
 	}
 
@@ -483,10 +501,9 @@ func materializeInitialWorkloadChunks(
 		chunks = append(chunks, groupEntries[i:end])
 	}
 
-	rawMeta := asMap(cand.RawObj["metadata"])
-	pcName, prioVal, err := resolveCandidatePriority(
-		cand, pi, asMap(rawMeta["labels"]), asMap(rawMeta["annotations"]),
-	)
+	rawLbls := t0MetaScalarMap(cand.RawObj, "labels")
+	rawAnns := t0MetaScalarMap(cand.RawObj, "annotations")
+	pcName, prioVal, err := resolveCandidatePriority(cand, pi, rawLbls, rawAnns)
 	if err != nil {
 		return nil, err
 	}
@@ -501,7 +518,7 @@ func materializeInitialWorkloadChunks(
 		} else {
 			baseWLRaw = fmt.Sprintf("pg-init-%d", cIdx)
 		}
-	case cand.FromWorkflowsJSON && len(cand.RawObj) > 0:
+	case cand.FromWorkflowsJSON && t0HasObject(cand.RawObj):
 		if cand.Name != "" {
 			baseWLRaw = "t0pg-" + cand.Name
 		} else {
@@ -517,7 +534,10 @@ func materializeInitialWorkloadChunks(
 		}
 	}
 
-	candWFTrue, candWFMult := schema.ExtractWorkflowTrueDurationAndMultiplier(cand.RawObj)
+	var candWFTrue, candWFMult *float64
+	if t0HasObject(cand.RawObj) {
+		candWFTrue, candWFMult = schema.ExtractWorkflowTrueDurationAndMultiplier(cand.RawObj.Object)
+	}
 	origAgeSec := computeInitialAgeSec(cand, opts.EffectiveStartEpoch, opts.Speedup)
 	var outWorkloads []InitialWorkloadPodGroup
 
@@ -535,8 +555,8 @@ func materializeInitialWorkloadChunks(
 		for _, ge := range chunk {
 			totalGroupPods += len(ge.pts)
 		}
-		var podSetsSpec []any
-		var podSetAssignments []any
+		podSetsSpec := make([]kueuev1beta2.PodSet, 0, len(chunk))
+		podSetAssignments := make([]kueuev1beta2.PodSetAssignment, 0, len(chunk))
 		var groupPodSpecs []InitialPodSpec
 		anyTAS := false
 		if usedPodNamesByNS[ns] == nil {
@@ -572,7 +592,7 @@ func materializeInitialWorkloadChunks(
 			groupPodSpecs = append(groupPodSpecs, psMembers...)
 		}
 
-		wlLabels := map[string]any{
+		wlLabels := map[string]string{
 			"kueue-optimizer.gke.io/initial-workload": "true",
 			"kueue-optimizer.gke.io/testrunner":       "true",
 		}
@@ -580,38 +600,36 @@ func materializeInitialWorkloadChunks(
 			wlLabels["kueue.x-k8s.io/priority-class"] = pcName
 		}
 
-		effPrio := 0
+		effPrio := int32(0)
 		if prioVal != nil {
-			effPrio = *prioVal
+			effPrio = int32(*prioVal)
 		}
-		wlSpec := map[string]any{
-			"active":    true,
-			"queueName": lqName,
-			"priority":  effPrio,
-			"podSets":   podSetsSpec,
+		wlSpec := kueuev1beta2.WorkloadSpec{
+			Active:    ptr.To(true),
+			QueueName: kueuev1beta2.LocalQueueName(lqName),
+			Priority:  ptr.To(effPrio),
+			PodSets:   podSetsSpec,
 		}
 		if pcName != "" {
-			wlSpec["priorityClassRef"] = map[string]any{
-				"group": "kueue.x-k8s.io",
-				"kind":  "WorkloadPriorityClass",
-				"name":  pcName,
-			}
+			wlSpec.PriorityClassRef = kueuev1beta2.NewWorkloadPriorityClassRef(pcName)
 		}
 
-		wlManifest := map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "Workload",
-			"metadata": map[string]any{
-				"name":      wlK8sName,
-				"namespace": ns,
-				"labels":    wlLabels,
-				"annotations": map[string]any{
+		wlManifest := &kueuev1beta2.Workload{
+			TypeMeta: metav1.TypeMeta{
+				APIVersion: kueuev1beta2.SchemeGroupVersion.String(),
+				Kind:       "Workload",
+			},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      wlK8sName,
+				Namespace: ns,
+				Labels:    wlLabels,
+				Annotations: map[string]string{
 					"kueue.x-k8s.io/is-group-workload":           "true",
 					"kueue-optimizer.gke.io/original-owner-kind": cand.Kind,
 					"kueue-optimizer.gke.io/original-owner-name": cand.Name,
 				},
 			},
-			"spec": wlSpec,
+			Spec: wlSpec,
 		}
 		wlStatus := buildPreAdmittedWorkloadStatus(
 			cqName, podSetAssignments, admitISO,
@@ -619,8 +637,8 @@ func materializeInitialWorkloadChunks(
 			nil, "",
 		)
 
-		var rawParentDoc map[string]any
-		if chunkIdx == 0 && opts.PreserveMultiKueue && cand.FromWorkflowsJSON && len(cand.RawObj) > 0 && cand.Kind != "PodGroup" {
+		var rawParentDoc *unstructured.Unstructured
+		if chunkIdx == 0 && opts.PreserveMultiKueue && cand.FromWorkflowsJSON && t0HasObject(cand.RawObj) && cand.Kind != "PodGroup" {
 			repRemSec := opts.MinPodDurationSec
 			allPodsInf := len(groupPodSpecs) > 0
 			for _, p := range groupPodSpecs {
@@ -653,16 +671,14 @@ func materializeInitialWorkloadChunks(
 				PreserveMultiKueue:       true,
 				LocalQueueName:           cand.LocalQueueName,
 			})
-			if rawParentDoc != nil && cand.Kind == "LeaderWorkerSet" && cand.SplitLWSOwnerName != "" {
-				pMeta := ensureMap(rawParentDoc, "metadata")
-				pAnn := ensureMap(pMeta, "annotations")
-				pMeta["name"] = formatLWSReplicaName(cand.SplitLWSOwnerName, asString(pMeta["name"]), cand.SplitLWSReplicaIndex, maxWorkflowNameLen(rawParentDoc, "JobSet"), pAnn)
+			if t0HasObject(rawParentDoc) && cand.Kind == "LeaderWorkerSet" && cand.SplitLWSOwnerName != "" {
+				pMeta := schema.EnsureMap(rawParentDoc.Object, "metadata")
+				pAnn := schema.EnsureMap(pMeta, "annotations")
+				pMeta["name"] = formatLWSReplicaName(cand.SplitLWSOwnerName, schema.FormatScalar(pMeta["name"]), cand.SplitLWSReplicaIndex, maxWorkflowNameLen(rawParentDoc, "JobSet"), pAnn)
 			}
 		}
 
 		ei := cand.ExecInfo
-		rawLbls := asMap(rawMeta["labels"])
-		rawAnns := asMap(rawMeta["annotations"])
 		execInitialCluster := ""
 		if ei != nil {
 			execInitialCluster = ei.InitialAssignedClusterName()
@@ -676,8 +692,8 @@ func materializeInitialWorkloadChunks(
 				return ""
 			}(),
 			cand.MultiKueueOrigin,
-			asString(rawLbls["kueue.x-k8s.io/multikueue-origin"]),
-			asString(rawAnns["kueue.x-k8s.io/multikueue-origin"]),
+			rawLbls["kueue.x-k8s.io/multikueue-origin"],
+			rawAnns["kueue.x-k8s.io/multikueue-origin"],
 		)
 		mkOriginUID := firstNonEmpty(
 			func() string {
@@ -687,8 +703,8 @@ func materializeInitialWorkloadChunks(
 				return ""
 			}(),
 			cand.MultiKueueOriginUID,
-			asString(rawLbls["kueue.x-k8s.io/multikueue-origin-uid"]),
-			asString(rawAnns["kueue.x-k8s.io/multikueue-origin-uid"]),
+			rawLbls["kueue.x-k8s.io/multikueue-origin-uid"],
+			rawAnns["kueue.x-k8s.io/multikueue-origin-uid"],
 		)
 		prebuiltWL := firstNonEmpty(
 			func() string {
@@ -698,8 +714,8 @@ func materializeInitialWorkloadChunks(
 				return ""
 			}(),
 			cand.PrebuiltWorkloadName,
-			asString(rawLbls["kueue.x-k8s.io/prebuilt-workload-name"]),
-			asString(rawAnns["kueue.x-k8s.io/prebuilt-workload-name"]),
+			rawLbls["kueue.x-k8s.io/prebuilt-workload-name"],
+			rawAnns["kueue.x-k8s.io/prebuilt-workload-name"],
 		)
 		scrapedWL := firstNonEmpty(
 			func() string {
@@ -709,16 +725,19 @@ func materializeInitialWorkloadChunks(
 				return ""
 			}(),
 			cand.ScrapedWorkloadName,
-			asString(rawAnns["kueue.x-k8s.io/workload"]),
+			rawAnns["kueue.x-k8s.io/workload"],
 		)
 
 		var chunkResub *ScheduledWorkflow
 		if chunkIdx == 0 {
 			chunkResub = resubmitItem
 		}
-		var scrapedPSAsCopy []map[string]any
-		if ei != nil {
-			scrapedPSAsCopy = append([]map[string]any(nil), ei.PodSetAssignments...)
+		var scrapedPSAsCopy []kueuev1beta2.PodSetAssignment
+		if ei != nil && len(ei.PodSetAssignments) > 0 {
+			scrapedPSAsCopy = make([]kueuev1beta2.PodSetAssignment, len(ei.PodSetAssignments))
+			for i := range ei.PodSetAssignments {
+				scrapedPSAsCopy[i] = *ei.PodSetAssignments[i].DeepCopy()
+			}
 		}
 
 		outWorkloads = append(outWorkloads, InitialWorkloadPodGroup{

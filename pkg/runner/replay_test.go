@@ -26,16 +26,25 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"k8s.io/client-go/rest"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func newMockChamberClient(t *testing.T, handler http.HandlerFunc) (*k8sclient.ChamberClient, *httptest.Server) {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	client, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, nil)
+	client, err := k8sclient.NewChamberClientFromConfig(&rest.Config{
+		Host:          srv.URL,
+		ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	}, nil)
 	if err != nil {
 		t.Fatalf("NewChamberClientFromConfig: %v", err)
 	}
@@ -89,17 +98,17 @@ func TestWorkloadNameMatchesOwnerAndTaintToleration(t *testing.T) {
 	}
 
 	// Finite tolerationSeconds (DefaultTolerationSeconds: 300) must NOT grant NoExecute immunity.
-	podSpec := map[string]any{
-		"tolerations": []any{
-			map[string]any{
-				"key":               "node.kubernetes.io/not-ready",
-				"operator":          "Exists",
-				"effect":            "NoExecute",
-				"tolerationSeconds": 300,
+	podSpec := &corev1.PodSpec{
+		Tolerations: []corev1.Toleration{
+			{
+				Key:               "node.kubernetes.io/not-ready",
+				Operator:          corev1.TolerationOpExists,
+				Effect:            corev1.TaintEffectNoExecute,
+				TolerationSeconds: ptr.To[int64](300),
 			},
 		},
 	}
-	taint := map[string]any{"key": "node.kubernetes.io/not-ready", "effect": "NoExecute"}
+	taint := &corev1.Taint{Key: "node.kubernetes.io/not-ready", Effect: corev1.TaintEffectNoExecute}
 	if PodToleratesTaint(podSpec, taint, true) {
 		t.Fatalf("finite tolerationSeconds must NOT grant immunity when requireIndefiniteNoExecute=true")
 	}
@@ -108,9 +117,9 @@ func TestWorkloadNameMatchesOwnerAndTaintToleration(t *testing.T) {
 	}
 
 	// Indefinite toleration (no tolerationSeconds) grants immunity.
-	indefSpec := map[string]any{
-		"tolerations": []any{
-			map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute"},
+	indefSpec := &corev1.PodSpec{
+		Tolerations: []corev1.Toleration{
+			{Key: "node.kubernetes.io/not-ready", Operator: corev1.TolerationOpExists, Effect: corev1.TaintEffectNoExecute},
 		},
 	}
 	if !PodToleratesTaint(indefSpec, taint, true) {
@@ -140,7 +149,7 @@ func TestExecuteScheduledInfraEventNodeRFC7396NullAnd404Skip(t *testing.T) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/nodes/missing-node":
 			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"status":"Failure","code":404}`))
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
 		case r.Method == "GET" && r.URL.Path == "/api/v1/nodes/node-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"metadata": map[string]any{
@@ -178,7 +187,7 @@ func TestExecuteScheduledInfraEventNodeRFC7396NullAnd404Skip(t *testing.T) {
 
 	// 1. Missing node Update returns reason="not_found" without error.
 	deferred, reason, err := ExecuteScheduledInfraEvent(context.Background(), client, bundle, ScheduledInfraEvent{
-		EventType: "Update", ObjectKind: "Node", Name: "missing-node", Manifest: map[string]any{},
+		EventType: "Update", ObjectKind: "Node", Name: "missing-node", Manifest: &unstructured.Unstructured{Object: map[string]any{}},
 	}, 1.0, nil)
 	if err != nil || deferred || reason != "not_found" {
 		t.Fatalf("missing node expected (false, 'not_found', nil), got (%v, %q, %v)", deferred, reason, err)
@@ -188,14 +197,14 @@ func TestExecuteScheduledInfraEventNodeRFC7396NullAnd404Skip(t *testing.T) {
 	_, reason, err = ExecuteScheduledInfraEvent(context.Background(), client, bundle, ScheduledInfraEvent{
 		EventType: "Update", ObjectKind: "Node", Name: "node-1",
 		HasExplicitLabels: true, HasExplicitCapacity: true,
-		Manifest: map[string]any{
+		Manifest: &unstructured.Unstructured{Object: map[string]any{
 			"metadata": map[string]any{"labels": map[string]any{"keep": "yes"}},
 			"spec":     map[string]any{"unschedulable": false},
 			"status": map[string]any{
 				"allocatable": map[string]any{"cpu": "8"},
 				"capacity":    map[string]any{"cpu": "8"},
 			},
-		},
+		}},
 	}, 2.0, nil)
 	if err != nil || reason != "" {
 		t.Fatalf("live node Update error: reason=%q err=%v", reason, err)
@@ -203,14 +212,14 @@ func TestExecuteScheduledInfraEventNodeRFC7396NullAnd404Skip(t *testing.T) {
 	if len(nodePatches) != 1 {
 		t.Fatalf("expected 1 node metadata/spec patch, got %d", len(nodePatches))
 	}
-	lbls := asMap(asMap(nodePatches[0]["metadata"])["labels"])
+	lbls := schema.AsMap(schema.AsMap(nodePatches[0]["metadata"])["labels"])
 	if val, exists := lbls["drop-me"]; !exists || val != nil {
 		t.Fatalf("expected explicit RFC 7396 null for dropped label 'drop-me', got exists=%v val=%v", exists, val)
 	}
 	if len(statusPatches) != 1 {
 		t.Fatalf("expected 1 node status patch, got %d", len(statusPatches))
 	}
-	alloc := asMap(asMap(statusPatches[0]["status"])["allocatable"])
+	alloc := schema.AsMap(schema.AsMap(statusPatches[0]["status"])["allocatable"])
 	if val, exists := alloc["nvidia.com/gpu"]; !exists || val != nil {
 		t.Fatalf("expected explicit RFC 7396 null for dropped allocatable 'nvidia.com/gpu', got exists=%v val=%v", exists, val)
 	}
@@ -267,6 +276,7 @@ func TestTwoPollVanishGuardAndReappearance(t *testing.T) {
 func TestReleaseT0HoldAndCompensateBootstrapLagFailFast(t *testing.T) {
 	attempts := 0
 	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		if r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "/pods/p-ok") {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"status":{"phase":"Running"}}`))
@@ -292,7 +302,7 @@ func TestReleaseT0HoldAndCompensateBootstrapLagFailFast(t *testing.T) {
 	// Held finite pod failing all retries must return error (fail-fast).
 	pods := []InitialPodSpec{{
 		Name: "p-fail", Namespace: "work", RemainingDurationSec: 5.0,
-		Manifest: map[string]any{"metadata": map[string]any{"name": "p-fail"}},
+		Manifest: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "p-fail"}},
 	}}
 	_, err = CompensateFiniteT0PodsForBootstrapLag(context.Background(), client, hold, pods, 1.0, true, 2, time.Millisecond, nil)
 	if err == nil {

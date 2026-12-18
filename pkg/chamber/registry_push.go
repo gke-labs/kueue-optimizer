@@ -24,6 +24,8 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -283,22 +285,29 @@ func (m *ChamberManager) PrepareExtensionImagesBeforeDeploy(ctx context.Context)
 	}
 	for _, ext := range m.Extensions {
 		for _, doc := range ext.HostDocs {
-			if schema.AsString(doc["kind"]) != "Deployment" {
+			if doc == nil || doc.GetKind() != "Deployment" {
 				continue
 			}
-			depName := schema.MetaName(doc)
-			podSpec := schema.AsMap(schema.AsMap(schema.AsMap(doc["spec"])["template"])["spec"])
-			for _, key := range []string{"containers", "initContainers"} {
-				for _, ctr := range schema.SliceOfMaps(podSpec[key]) {
-					rawImg := strings.TrimSpace(schema.AnyToString(ctr["image"]))
+			dep, err := schema.FromUnstructured[appsv1.Deployment](doc)
+			if err != nil || dep == nil {
+				return nil, fmt.Errorf("extension %q: decode Deployment/%s: %w", ext.Name, doc.GetName(), err)
+			}
+			depName := dep.Name
+			for _, list := range [][]corev1.Container{
+				dep.Spec.Template.Spec.Containers,
+				dep.Spec.Template.Spec.InitContainers,
+			} {
+				for i := range list {
+					ctr := &list[i]
+					rawImg := strings.TrimSpace(ctr.Image)
 					if rawImg == "" {
 						continue
 					}
 					if _, done := resolved[rawImg]; done {
 						continue
 					}
-					ctrName := schema.AnyToString(ctr["name"])
-					pullPolicy := strings.TrimSpace(schema.AnyToString(ctr["imagePullPolicy"]))
+					ctrName := ctr.Name
+					pullPolicy := strings.TrimSpace(string(ctr.ImagePullPolicy))
 					wasOverridden := ext.OverriddenContainers[[2]string{depName, ctrName}]
 					regHost, repoPath, qual, err := schema.ParseImageRef(rawImg)
 					if err != nil {
@@ -361,26 +370,35 @@ func (m *ChamberManager) UpdateKueueImage(
 	if err != nil {
 		return "", err
 	}
-	patchBytes, err := json.Marshal(map[string]any{
-		"spec": map[string]any{
-			"template": map[string]any{
-				"metadata": map[string]any{
-					"annotations": map[string]any{
-						"kueue-optimizer.gke.io/kueue-image-updated-at": fmt.Sprintf("%.6f", float64(time.Now().UnixNano())/1e9),
-					},
-				},
-				"spec": map[string]any{
-					"containers": []any{
-						map[string]any{
-							"name":            "manager",
-							"image":           resolved,
-							"imagePullPolicy": "Always",
-						},
-					},
-				},
-			},
+	type containerImagePatch struct {
+		Name            string            `json:"name"`
+		Image           string            `json:"image"`
+		ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy"`
+	}
+	type podTemplatePatch struct {
+		Metadata struct {
+			Annotations map[string]string `json:"annotations"`
+		} `json:"metadata"`
+		Spec struct {
+			Containers []containerImagePatch `json:"containers"`
+		} `json:"spec"`
+	}
+	var patch struct {
+		Spec struct {
+			Template podTemplatePatch `json:"template"`
+		} `json:"spec"`
+	}
+	patch.Spec.Template.Metadata.Annotations = map[string]string{
+		"kueue-optimizer.gke.io/kueue-image-updated-at": fmt.Sprintf("%.6f", float64(time.Now().UnixNano())/1e9),
+	}
+	patch.Spec.Template.Spec.Containers = []containerImagePatch{
+		{
+			Name:            "manager",
+			Image:           resolved,
+			ImagePullPolicy: corev1.PullAlways,
 		},
-	})
+	}
+	patchBytes, err := json.Marshal(patch)
 	if err != nil {
 		return "", err
 	}

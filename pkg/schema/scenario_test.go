@@ -22,6 +22,10 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func f64Ptr(v float64) *float64 { return &v }
@@ -326,41 +330,42 @@ func TestExtractPodSpecResourcesAndTemplates(t *testing.T) {
 	}
 }
 
-func TestFilterInitialRunningPodsAndBuildTopologyAssignment(t *testing.T) {
+func TestFilterInitialScrapedPodsAndBuildTopologyAssignment(t *testing.T) {
 	// Parent/child detection & NotAdmitted admission epochs.
-	wfEvents := []map[string]any{
-		{"eventType": "New", "timestamp": "2026-10-30T12:00:00Z", "workloadState": "NotAdmitted", "payload": map[string]any{"objectKind": "JobSet", "namespace": "ns1", "name": "js-queued", "object": map[string]any{"kind": "JobSet", "metadata": map[string]any{"name": "js-queued", "namespace": "ns1"}}}},
-		{"eventType": "Update", "timestamp": "2026-10-30T12:00:10.500Z", "workloadState": "Admitted", "payload": map[string]any{"objectKind": "JobSet", "namespace": "ns1", "name": "js-queued", "object": map[string]any{"kind": "JobSet", "metadata": map[string]any{"name": "js-queued", "namespace": "ns1"}}}},
+	jsObj := &unstructured.Unstructured{Object: map[string]any{"kind": "JobSet", "metadata": map[string]any{"name": "js-queued", "namespace": "ns1"}}}
+	wfEvents := []WorkflowEvent{
+		{EventType: "New", Timestamp: "2026-10-30T12:00:00Z", WorkloadState: "NotAdmitted", Payload: WorkflowPayload{ObjectKind: "JobSet", Namespace: "ns1", Name: "js-queued", Object: jsObj}},
+		{EventType: "Update", Timestamp: "2026-10-30T12:00:10.500Z", WorkloadState: "Admitted", Payload: WorkflowPayload{ObjectKind: "JobSet", Namespace: "ns1", Name: "js-queued", Object: jsObj}},
 	}
-	parents := CollectKnownParentWorkflows(wfEvents, "")
-	childJob := map[string]any{"metadata": map[string]any{"labels": map[string]string{"jobset.sigs.k8s.io/jobset-name": "js-queued"}}}
-	if isChild, js := IsChildWorkflowOwnedByTrackedParent(childJob, "Job", "ns1", parents); !isChild || js != "js-queued" {
-		t.Errorf("IsChildWorkflowOwnedByTrackedParent = (%v, %q)", isChild, js)
+	parents := CollectKnownParentWorkflowsFromEvents(wfEvents, "")
+	childJob := &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"labels": map[string]any{"jobset.sigs.k8s.io/jobset-name": "js-queued"}}}}
+	if isChild, js := IsChildWorkflowOwnedByTrackedParentObj(childJob, "Job", "ns1", parents); !isChild || js != "js-queued" {
+		t.Errorf("IsChildWorkflowOwnedByTrackedParentObj = (%v, %q)", isChild, js)
 	}
-	admitByNS, err := CollectNotAdmittedWorkflowAdmitEpochs(wfEvents, parents, "", true)
+	admitByNS, err := CollectNotAdmittedWorkflowAdmitEpochsFromEvents(wfEvents, parents, "", true)
 	if err != nil {
-		t.Fatalf("CollectNotAdmittedWorkflowAdmitEpochs error: %v", err)
+		t.Fatalf("CollectNotAdmittedWorkflowAdmitEpochsFromEvents error: %v", err)
 	}
 	admitEp, _, _ := ParseRFC3339Epoch("2026-10-30T12:00:10.500Z", true)
 	if math.Abs(admitByNS["ns1"]-admitEp) > 1e-6 {
 		t.Fatalf("admitByNS[ns1] = %v, want %v", admitByNS["ns1"], admitEp)
 	}
 
-	// FilterInitialRunningPods: plain prefix, hashed names, 1s metav1.Time truncation, expired pod.
+	// FilterInitialScrapedPods: plain prefix, hashed names, 1s metav1.Time truncation, expired pod.
 	t0, _, _ := ParseRFC3339Epoch("2026-10-30T12:00:00Z", true)
 	hashedNA := "h-0123456789abcdef0123456789abcdef" // len 34 -> no prefix matching
-	podNew := map[NamespaceNameKey]InitialPodEvent{
-		{Namespace: "ns1", Name: "js-queued-0"}:          {Epoch: t0, Payload: map[string]any{}},                                                    // excluded by plain prefix
-		{Namespace: "ns1", Name: "init-ok"}:              {Epoch: t0 + 0.5, Payload: map[string]any{}},                                              // kept (< admitEp and <= windowEnd)
-		{Namespace: "ns1", Name: "hashed-same-sec-post"}: {Epoch: admitEp + 0.2, Payload: map[string]any{"schedulingTime": "2026-10-30T12:00:10Z"}}, // floor(admitEp)==12:00:10 -> NOT < secFloorAdmit -> excluded
-		{Namespace: "ns1", Name: "hashed-earlier-sched"}: {Epoch: admitEp + 2.0, Payload: map[string]any{"schedulingTime": "2026-10-30T12:00:09Z"}}, // sched < floor(admitEp) and <= effStart -> kept
-		{Namespace: "ns1", Name: "expired-pod"}:          {Epoch: t0, Payload: map[string]any{}},                                                    // deleted <= effectiveStart -> expired++
-		{Namespace: "ns1", Name: hashedNA + "-extra"}:    {Epoch: t0, Payload: map[string]any{}},                                                    // NOT excluded by prefix because hashedNA is h-<32hex>
+	podNew := map[NamespaceNameKey]ScrapedPodEvent{
+		{Namespace: "ns1", Name: "js-queued-0"}:          {Epoch: t0, Payload: &ScrapedPodPayload{}},                                                  // excluded by plain prefix
+		{Namespace: "ns1", Name: "init-ok"}:              {Epoch: t0 + 0.5, Payload: &ScrapedPodPayload{}},                                            // kept (< admitEp and <= windowEnd)
+		{Namespace: "ns1", Name: "hashed-same-sec-post"}: {Epoch: admitEp + 0.2, Payload: &ScrapedPodPayload{SchedulingTime: "2026-10-30T12:00:10Z"}}, // floor(admitEp)==12:00:10 -> NOT < secFloorAdmit -> excluded
+		{Namespace: "ns1", Name: "hashed-earlier-sched"}: {Epoch: admitEp + 2.0, Payload: &ScrapedPodPayload{SchedulingTime: "2026-10-30T12:00:09Z"}}, // sched < floor(admitEp) and <= effStart -> kept
+		{Namespace: "ns1", Name: "expired-pod"}:          {Epoch: t0, Payload: &ScrapedPodPayload{}},                                                  // deleted <= effectiveStart -> expired++
+		{Namespace: "ns1", Name: hashedNA + "-extra"}:    {Epoch: t0, Payload: &ScrapedPodPayload{}},                                                  // NOT excluded by prefix because hashedNA is h-<32hex>
 	}
 	podDel := map[NamespaceNameKey]float64{
 		{Namespace: "ns1", Name: "expired-pod"}: t0 + 5.0,
 	}
-	qual, expired, err := FilterInitialRunningPods(podNew, podDel, FilterInitialRunningPodsOptions{
+	qual, expired, err := FilterInitialScrapedPods(podNew, podDel, FilterInitialScrapedPodsOptions{
 		T0Epoch:                  t0,
 		EffectiveStartEpoch:      t0 + 10.0,
 		InitialWindowSec:         f64Ptr(1.0),
@@ -369,7 +374,7 @@ func TestFilterInitialRunningPodsAndBuildTopologyAssignment(t *testing.T) {
 		StrictTimestamps:         true,
 	})
 	if err != nil {
-		t.Fatalf("FilterInitialRunningPods error: %v", err)
+		t.Fatalf("FilterInitialScrapedPods error: %v", err)
 	}
 	if expired != 1 {
 		t.Errorf("expired = %d, want 1", expired)
@@ -383,47 +388,51 @@ func TestFilterInitialRunningPodsAndBuildTopologyAssignment(t *testing.T) {
 		t.Errorf("qualifying pods = %v, want %v", gotNames, wantNames)
 	}
 
-	// Enriched linkage + PodIncarnations multi-incarnation filtering.
-	incQual, incExp, err := FilterInitialRunningPods(nil, nil, FilterInitialRunningPodsOptions{
+	// Enriched linkage + PodIncarnations multi-incarnation filtering (and input slice non-mutation).
+	incIn := []ScrapedPodEntry{
+		{Namespace: "ns1", PodName: "p-recycled", EvEpoch: t0 + 0.2, Payload: &ScrapedPodPayload{OwnerName: "ok-owner"}, DeleteEpoch: f64Ptr(t0 + 20.0)},
+		{Namespace: "ns1", PodName: "p-recycled", EvEpoch: t0, Payload: &ScrapedPodPayload{OwnerName: "na-owner"}},
+		{Namespace: "ns1", PodName: "p-recycled", EvEpoch: t0 + 0.1, Payload: &ScrapedPodPayload{OwnerName: "ok-owner"}, DeleteEpoch: f64Ptr(t0 + 2.0)},
+	}
+	incQual, incExp, err := FilterInitialScrapedPods(nil, nil, FilterInitialScrapedPodsOptions{
 		T0Epoch:                  t0,
 		EffectiveStartEpoch:      t0 + 5.0,
 		NotAdmittedWorkflowNames: []NamespaceNameKey{{Namespace: "ns1", Name: "na-owner"}},
-		PodIncarnations: []InitialPodEntry{
-			{Namespace: "ns1", PodName: "p-recycled", EvEpoch: t0, Payload: map[string]any{"ownerName": "na-owner"}},
-			{Namespace: "ns1", PodName: "p-recycled", EvEpoch: t0 + 0.1, Payload: map[string]any{"ownerName": "ok-owner"}, DeleteEpoch: f64Ptr(t0 + 2.0)},
-			{Namespace: "ns1", PodName: "p-recycled", EvEpoch: t0 + 0.2, Payload: map[string]any{"ownerName": "ok-owner"}, DeleteEpoch: f64Ptr(t0 + 20.0)},
-		},
+		PodIncarnations:          incIn,
 	})
 	if err != nil || incExp != 1 || len(incQual) != 1 || incQual[0].EvEpoch != t0+0.2 {
 		t.Errorf("PodIncarnations filter = (%+v, expired=%d, err=%v)", incQual, incExp, err)
 	}
+	if incIn[0].EvEpoch != t0+0.2 {
+		t.Errorf("FilterInitialScrapedPods mutated caller PodIncarnations slice")
+	}
 
 	// BuildTopologyAssignment: hostname shortcut + multi-level universal/individual compression.
-	nodes := map[string]map[string]any{
-		"n1": {"metadata": map[string]any{"labels": map[string]string{"zone": "us-a", "rack": "r1", "kubernetes.io/hostname": "n1"}}},
-		"n2": {"metadata": map[string]any{"labels": map[string]string{"zone": "us-a", "rack": "r2", "kubernetes.io/hostname": "n2"}}},
+	nodes := map[string]*corev1.Node{
+		"n1": {ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"zone": "us-a", "rack": "r1", "kubernetes.io/hostname": "n1"}}},
+		"n2": {ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"zone": "us-a", "rack": "r2", "kubernetes.io/hostname": "n2"}}},
 	}
 	taHost := BuildTopologyAssignment([]string{"n2", "n1", "n2"}, []string{"zone", "rack", "kubernetes.io/hostname"}, nodes)
 	if taHost == nil {
 		t.Fatalf("BuildTopologyAssignment(hostname) returned nil")
 	}
 	rawHost, _ := json.Marshal(taHost)
-	wantHost := `{"levels":["kubernetes.io/hostname"],"slices":[{"domainCount":2,"podCounts":{"individual":[2,1]},"valuesPerLevel":[{"individual":{"roots":["n2","n1"]}}]}]}`
+	wantHost := `{"levels":["kubernetes.io/hostname"],"slices":[{"domainCount":2,"valuesPerLevel":[{"individual":{"roots":["n2","n1"]}}],"podCounts":{"individual":[2,1]}}]}`
 	if string(rawHost) != wantHost {
 		t.Errorf("taHost JSON =\n%s\nwant:\n%s", string(rawHost), wantHost)
 	}
 
 	taRack := BuildTopologyAssignment([]string{"n1", "n2"}, []string{"zone", "rack"}, nodes)
 	rawRack, _ := json.Marshal(taRack)
-	wantRack := `{"levels":["zone","rack"],"slices":[{"domainCount":2,"podCounts":{"universal":1},"valuesPerLevel":[{"universal":"us-a"},{"individual":{"roots":["r1","r2"]}}]}]}`
+	wantRack := `{"levels":["zone","rack"],"slices":[{"domainCount":2,"valuesPerLevel":[{"universal":"us-a"},{"individual":{"roots":["r1","r2"]}}],"podCounts":{"universal":1}}]}`
 	if string(rawRack) != wantRack {
 		t.Errorf("taRack JSON =\n%s\nwant:\n%s", string(rawRack), wantRack)
 	}
 	if got := BuildTopologyAssignment([]string{"n1"}, []string{"missing-label"}, nodes); got != nil {
 		t.Errorf("BuildTopologyAssignment missing label expected nil, got %v", got)
 	}
-	if !reflect.DeepEqual(taRack["levels"], []any{"zone", "rack"}) {
-		t.Errorf("taRack levels = %#v", taRack["levels"])
+	if !reflect.DeepEqual(taRack.Levels, []string{"zone", "rack"}) {
+		t.Errorf("taRack levels = %#v", taRack.Levels)
 	}
 }
 

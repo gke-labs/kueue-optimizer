@@ -114,7 +114,7 @@ func ReadLiveKueueFairSharing(ctx context.Context, host *k8sclient.HostClient, c
 	if err != nil || len(docs) == 0 {
 		return nil, err
 	}
-	fsRaw, exists := docs[0]["fairSharing"]
+	fsRaw, exists := docs[0].Object["fairSharing"]
 	if !exists || fsRaw == nil {
 		f := false
 		return &f, nil

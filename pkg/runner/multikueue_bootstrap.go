@@ -23,6 +23,11 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -50,45 +55,45 @@ type FederationT0State struct {
 	T0PodCount                      int
 }
 
-func parentTemplateHasFinitePod(parentDoc map[string]any) bool {
-	if len(parentDoc) == 0 {
+func parentTemplateHasFinitePod(parentDoc *unstructured.Unstructured) bool {
+	if parentDoc == nil || len(parentDoc.Object) == 0 {
 		return false
 	}
-	kind := asString(parentDoc["kind"])
-	spec := asMap(parentDoc["spec"])
-	if spec == nil {
+	spec, hasSpec, _ := unstructured.NestedMap(parentDoc.Object, "spec")
+	if !hasSpec || spec == nil {
 		return false
 	}
-	var metas []map[string]any
-	switch kind {
+	var annMaps []map[string]string
+	switch parentDoc.GetKind() {
 	case "Pod":
-		metas = append(metas, asMap(parentDoc["metadata"]))
+		annMaps = append(annMaps, parentDoc.GetAnnotations())
 	case "Job":
-		metas = append(metas, asMap(asMap(spec["template"])["metadata"]))
+		anns, _, _ := unstructured.NestedStringMap(spec, "template", "metadata", "annotations")
+		annMaps = append(annMaps, anns)
 	case "JobSet":
-		for _, rawRJ := range asSlice(spec["replicatedJobs"]) {
-			rj := asMap(rawRJ)
-			if rj == nil {
+		rjs, _, _ := unstructured.NestedSlice(spec, "replicatedJobs")
+		for _, rawRJ := range rjs {
+			rj, ok := rawRJ.(map[string]any)
+			if !ok || rj == nil {
 				continue
 			}
-			jSpec := asMap(asMap(rj["template"])["spec"])
-			metas = append(metas, asMap(asMap(jSpec["template"])["metadata"]))
+			anns, _, _ := unstructured.NestedStringMap(rj, "template", "spec", "template", "metadata", "annotations")
+			annMaps = append(annMaps, anns)
 		}
 	}
-	if len(metas) == 0 {
+	if len(annMaps) == 0 {
 		return false
 	}
-	for _, m := range metas {
-		anns := asMap(m["annotations"])
-		if !strings.EqualFold(asString(anns[infiniteDurationAnnotation]), "true") &&
-			!strings.EqualFold(asString(anns[longRunningAnnotation]), "true") {
+	for _, anns := range annMaps {
+		if !strings.EqualFold(anns[infiniteDurationAnnotation], "true") &&
+			!strings.EqualFold(anns[longRunningAnnotation], "true") {
 			return true
 		}
 	}
 	return false
 }
 
-func iwlIsFinite(iwl InitialWorkloadPodGroup, parentDoc map[string]any) bool {
+func iwlIsFinite(iwl InitialWorkloadPodGroup, parentDoc *unstructured.Unstructured) bool {
 	if len(iwl.Pods) > 0 {
 		for _, p := range iwl.Pods {
 			if !p.IsInfinite {
@@ -98,7 +103,7 @@ func iwlIsFinite(iwl InitialWorkloadPodGroup, parentDoc map[string]any) bool {
 		return false
 	}
 	doc := parentDoc
-	if len(doc) == 0 {
+	if doc == nil || len(doc.Object) == 0 {
 		doc = iwl.RawParentManifest
 	}
 	return parentTemplateHasFinitePod(doc)
@@ -161,7 +166,10 @@ func applyHeldT0Pods(
 	podDocs, heldPods := HoldFiniteT0PodCompletion(pods)
 	podKeys := make([][2]string, len(pods))
 	for i, pod := range pods {
-		name := schema.MetaName(podDocs[i])
+		name := ""
+		if podDocs[i] != nil {
+			name = podDocs[i].Name
+		}
 		if name == "" {
 			name = pod.Name
 		}
@@ -170,7 +178,7 @@ func applyHeldT0Pods(
 	if onHeldPods != nil && len(heldPods) > 0 {
 		onHeldPods(append([][2]string(nil), heldPods...))
 	}
-	if err := client.ApplyManifestsParallel(ctx, podDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, podDocs, 16, ""); err != nil {
 		return heldPods, err
 	}
 	if err := client.WaitForPodsRunning(ctx, podKeys, 120*time.Second, false); err != nil {
@@ -215,7 +223,10 @@ func bootstrapClusterLocalInitialState(
 			return nil, nil, err
 		}
 		for _, iwl := range localIWLs {
-			wlName := schema.MetaName(iwl.WorkloadManifest)
+			wlName := ""
+			if iwl.WorkloadManifest != nil {
+				wlName = iwl.WorkloadManifest.Name
+			}
 			if wlName == "" {
 				wlName = iwl.WorkloadName
 			}
@@ -253,10 +264,10 @@ func bootstrapWorkerLocalInitialState(
 ) ([][2]string, [][2]string, error) {
 	bundle := wb.Bundle
 	client := wMgr.ChamberClient()
-	if err := client.ApplyManifestsParallel(ctx, docsOfKind(bundle, "Namespace"), 16, ""); err != nil {
+	if err := client.ApplyObjectsParallel(ctx, docsOfKind(bundle, "Namespace"), 16, ""); err != nil {
 		return nil, nil, err
 	}
-	if err := client.ApplyManifestsParallel(ctx, docsOfKind(bundle, staticPrereqKinds...), 16, ""); err != nil {
+	if err := client.ApplyObjectsParallel(ctx, docsOfKind(bundle, staticPrereqKinds...), 16, ""); err != nil {
 		return nil, nil, err
 	}
 	return bootstrapClusterLocalInitialState(ctx, client, bundle, wb.LocalInitialWorkloads, fmt.Sprintf("Worker '%s'", wb.ClusterName), nowTime, onHeldPods, out)
@@ -390,17 +401,17 @@ func SetupAndActivateFederation(
 
 	// Management prerequisites (including MultiKueueConfig + AdmissionCheck before paired t0).
 	mgrClient := mgr.ChamberClient()
-	if err := mgrClient.ApplyManifestsParallel(ctx, docsOfKind(mgrB, "Namespace"), 16, ""); err != nil {
+	if err := mgrClient.ApplyObjectsParallel(ctx, docsOfKind(mgrB, "Namespace"), 16, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
-	if err := mgrClient.ApplyManifestsParallel(ctx, docsOfKind(mgrB, staticPrereqKinds...), 16, ""); err != nil {
+	if err := mgrClient.ApplyObjectsParallel(ctx, docsOfKind(mgrB, staticPrereqKinds...), 16, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
 	cfgACDocs := docsOfKind(mgrB, "MultiKueueConfig", "AdmissionCheck")
 	if len(cfgACDocs) > 0 {
-		if err := mgrClient.ApplyManifestsParallel(ctx, cfgACDocs, 8, ""); err != nil {
+		if err := mgrClient.ApplyObjectsParallel(ctx, cfgACDocs, 8, ""); err != nil {
 			setupErr = err
 			return state, err
 		}
@@ -483,44 +494,52 @@ func SetupAndActivateFederation(
 		return state, kcRunErr
 	}
 
-	secretDocs := make([]map[string]any, 0, len(workers))
+	secretDocs := make([]*corev1.Secret, 0, len(workers))
 	for i, w := range workers {
 		secretDocs = append(secretDocs, chamber.BuildMultiKueueKubeconfigSecretManifest(mkBundle.Workers[w].SecretName(), kubeconfigs[i], "kueue-system"))
 	}
-	var clusterDocs []map[string]any
+	var clusterDocs []runtime.Object
 	for _, d := range docsOfKind(mgrB, "MultiKueueCluster") {
-		dc := deepCopyMap(d)
-		cName := schema.MetaName(dc)
-		if wb, ok := mkBundle.Workers[cName]; ok {
-			EnsureMultiKueueClusterKubeconfig(dc, wb.SecretName(), true)
+		switch mkc := d.(type) {
+		case *kueuev1beta2.MultiKueueCluster:
+			dc := mkc.DeepCopy()
+			if wb, ok := mkBundle.Workers[dc.Name]; ok {
+				EnsureMultiKueueClusterKubeconfig(dc, wb.SecretName(), true)
+			}
+			clusterDocs = append(clusterDocs, dc)
+		case *unstructured.Unstructured:
+			dc := copyUnstructured(mkc)
+			if wb, ok := mkBundle.Workers[dc.GetName()]; ok {
+				ensureUnstructuredMKCKubeconfig(dc, wb.SecretName(), true)
+			}
+			clusterDocs = append(clusterDocs, dc)
 		}
-		clusterDocs = append(clusterDocs, dc)
 	}
 	queueDocs := docsOfKind(mgrB, "ClusterQueue", "LocalQueue")
 
-	if err := mgrClient.ApplyManifestsParallel(ctx, secretDocs, 8, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, mgrClient, secretDocs, 8, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
-	if err := mgrClient.ApplyManifestsParallel(ctx, clusterDocs, 8, ""); err != nil {
+	if err := mgrClient.ApplyObjectsParallel(ctx, clusterDocs, 8, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
-	if err := mgrClient.ApplyManifestsParallel(ctx, queueDocs, 16, ""); err != nil {
+	if err := mgrClient.ApplyObjectsParallel(ctx, queueDocs, 16, ""); err != nil {
 		setupErr = err
 		return state, err
 	}
 
 	expectedClusters := make(map[string]bool)
 	for _, d := range clusterDocs {
-		if n := schema.MetaName(d); n != "" {
+		if n, _ := mkRuntimeObjNameNamespace(d); n != "" {
 			expectedClusters[n] = true
 		}
 	}
 	expectedACs := make(map[string]bool)
 	for _, d := range cfgACDocs {
-		if asString(d["kind"]) == "AdmissionCheck" {
-			if n := schema.MetaName(d); n != "" {
+		if runtimeObjectKind(d) == "AdmissionCheck" {
+			if n, _ := mkRuntimeObjNameNamespace(d); n != "" {
 				expectedACs[n] = true
 			}
 		}
@@ -528,15 +547,14 @@ func SetupAndActivateFederation(
 	expectedCQs := make(map[string]bool)
 	expectedLQs := make(map[[2]string]bool)
 	for _, d := range queueDocs {
-		kind := asString(d["kind"])
-		n := schema.MetaName(d)
+		kind := runtimeObjectKind(d)
+		n, ns := mkRuntimeObjNameNamespace(d)
 		if n == "" {
 			continue
 		}
 		if kind == "ClusterQueue" {
 			expectedCQs[n] = true
 		} else if kind == "LocalQueue" {
-			ns := asString(asMap(d["metadata"])["namespace"])
 			if ns == "" {
 				ns = "default"
 			}

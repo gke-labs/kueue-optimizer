@@ -20,12 +20,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/utils/ptr"
 
@@ -92,23 +96,25 @@ func (c *ChamberClient) withDefaultTimeout(ctx context.Context) (context.Context
 	return context.WithTimeout(ctx, defaultChamberRequestTimeout)
 }
 
-// SSAApplyDoc Server-Side Applies a single Kubernetes manifest document via client-go dynamic.Interface.
-func (c *ChamberClient) SSAApplyDoc(ctx context.Context, doc map[string]any, fieldManager string) error {
-	if doc == nil {
-		return errors.New("manifest document must not be nil")
+// SSAApply Server-Side Applies a single Kubernetes runtime.Object via client-go dynamic.Interface.
+func (c *ChamberClient) SSAApply(ctx context.Context, obj runtime.Object, fieldManager string) error {
+	u, err := schema.ObjectToUnstructuredForSSA(obj, false)
+	if err != nil {
+		return err
+	}
+	if u == nil || u.Object == nil {
+		return errors.New("manifest object must not be nil")
 	}
 	fm := strings.TrimSpace(fieldManager)
 	if fm == "" {
 		fm = defaultChamberFieldManager
 	}
-	apiVersion := schema.AsString(doc["apiVersion"])
-	kind := schema.AsString(doc["kind"])
-	name := strings.TrimSpace(schema.MetaName(doc))
-	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, schema.MetaNamespace(doc), name)
+	name := strings.TrimSpace(u.GetName())
+	resClient, path, err := c.dynamicResourceClient(ctx, u.GetAPIVersion(), u.GetKind(), u.GetNamespace(), name)
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(doc)
+	payload, err := json.Marshal(u.Object)
 	if err != nil {
 		return fmt.Errorf("marshal SSA document %s: %w", path, err)
 	}
@@ -118,26 +124,34 @@ func (c *ChamberClient) SSAApplyDoc(ctx context.Context, doc map[string]any, fie
 		FieldManager: fm,
 		Force:        ptr.To(true),
 	})
-	return c.wrapDynamicError("SSA PATCH", path, err, doc)
+	return c.wrapDynamicError("SSA PATCH", path, err, u)
 }
 
-// SSAPatchStatus Server-Side Applies the /status subresource of a Kubernetes object via client-go dynamic.Interface.
-func (c *ChamberClient) SSAPatchStatus(ctx context.Context, doc map[string]any, fieldManager string) error {
-	if doc == nil {
-		return errors.New("manifest document must not be nil")
+// SSAPatchStatus Server-Side Applies the /status subresource of a Kubernetes runtime.Object
+// via client-go dynamic.Interface. For typed Go structs, any zero-valued top-level spec field
+// (such as kueuev1beta2.Workload.Spec, whose JSON tag omits omitempty) is stripped so /status
+// SSA requests never emit empty spec payloads.
+func (c *ChamberClient) SSAPatchStatus(ctx context.Context, obj runtime.Object, fieldManager string) error {
+	u, err := schema.ObjectToUnstructuredForSSA(obj, true)
+	if err != nil {
+		return err
+	}
+	if u == nil || u.Object == nil {
+		return errors.New("manifest object must not be nil")
+	}
+	if _, isUnstructured := obj.(*unstructured.Unstructured); !isUnstructured {
+		delete(u.Object, "spec")
 	}
 	fm := strings.TrimSpace(fieldManager)
 	if fm == "" {
 		fm = defaultChamberFieldManager
 	}
-	apiVersion := schema.AsString(doc["apiVersion"])
-	kind := schema.AsString(doc["kind"])
-	name := strings.TrimSpace(schema.MetaName(doc))
-	resClient, basePath, err := c.dynamicResourceClient(ctx, apiVersion, kind, schema.MetaNamespace(doc), name)
+	name := strings.TrimSpace(u.GetName())
+	resClient, basePath, err := c.dynamicResourceClient(ctx, u.GetAPIVersion(), u.GetKind(), u.GetNamespace(), name)
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(doc)
+	payload, err := json.Marshal(u.Object)
 	if err != nil {
 		return fmt.Errorf("marshal SSA status document %s/status: %w", basePath, err)
 	}
@@ -147,108 +161,139 @@ func (c *ChamberClient) SSAPatchStatus(ctx context.Context, doc map[string]any, 
 		FieldManager: fm,
 		Force:        ptr.To(true),
 	}, "status")
-	return c.wrapDynamicError("SSA PATCH", basePath+"/status", err, doc)
+	return c.wrapDynamicError("SSA PATCH", basePath+"/status", err, u)
 }
 
-// SSAApplyNodeStatus ensures a Node's .status.allocatable and .status.capacity match nodeDoc,
-// first clearing any stale resource keys via JSON merge-patch.
+type nodeStatusNullPatchBody struct {
+	Allocatable map[string]*string `json:"allocatable,omitempty"`
+	Capacity    map[string]*string `json:"capacity,omitempty"`
+}
+
+type nodeStatusNullPatch struct {
+	Status nodeStatusNullPatchBody `json:"status"`
+}
+
+// SSAApplyNodeStatus ensures a Node's .status.allocatable and .status.capacity match node,
+// first clearing any stale resource keys via RFC 7396 JSON merge-patch.
 func (c *ChamberClient) SSAApplyNodeStatus(
 	ctx context.Context,
-	nodeDoc map[string]any,
+	node *corev1.Node,
 	staleAllocKeys, staleCapKeys []string,
 ) error {
-	name := strings.TrimSpace(schema.MetaName(nodeDoc))
-	if name == "" {
+	if node == nil || strings.TrimSpace(node.Name) == "" {
 		return errors.New("node metadata.name must be non-empty")
 	}
-
-	var cleanAlloc, cleanCap []string
-	for _, k := range staleAllocKeys {
-		if k != "" {
-			cleanAlloc = append(cleanAlloc, k)
-		}
-	}
-	for _, k := range staleCapKeys {
-		if k != "" {
-			cleanCap = append(cleanCap, k)
-		}
-	}
-	if len(cleanAlloc) > 0 || len(cleanCap) > 0 {
-		rmStatus := make(map[string]any)
-		if len(cleanAlloc) > 0 {
-			m := make(map[string]any, len(cleanAlloc))
-			for _, k := range cleanAlloc {
-				m[k] = nil
-			}
-			rmStatus["allocatable"] = m
-		}
-		if len(cleanCap) > 0 {
-			m := make(map[string]any, len(cleanCap))
-			for _, k := range cleanCap {
-				m[k] = nil
-			}
-			rmStatus["capacity"] = m
-		}
-		if err := c.MergePatchStatus(ctx, "v1", "Node", "", name, map[string]any{"status": rmStatus}); err != nil {
-			return err
-		}
-	}
-
-	nodeSt, _ := nodeDoc["status"].(map[string]any)
-	alloc, _ := nodeSt["allocatable"].(map[string]any)
-	if alloc == nil {
-		alloc = map[string]any{}
-	}
-	capMap, _ := nodeSt["capacity"].(map[string]any)
-	if capMap == nil {
-		capMap = alloc
-	}
-	statusDoc := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata":   map[string]any{"name": name},
-		"status": map[string]any{
-			"allocatable": alloc,
-			"capacity":    capMap,
-		},
-	}
-	return c.SSAPatchStatus(ctx, statusDoc, defaultChamberFieldManager)
-}
-
-// MergePatch applies a JSON merge-patch to the target Kubernetes object via client-go dynamic.Interface.
-func (c *ChamberClient) MergePatch(ctx context.Context, apiVersion, kind, ns, name string, patch map[string]any) error {
-	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
+	name := strings.TrimSpace(node.Name)
+	nodePath, err := BuildAPIPath(NodesV1GVR, false, "", name, "")
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(patch)
-	if err != nil {
-		return fmt.Errorf("marshal merge patch %s: %w", path, err)
+	statusPath := nodePath + "/status"
+
+	var rmBody nodeStatusNullPatchBody
+	for _, k := range staleAllocKeys {
+		if k == "" {
+			continue
+		}
+		if rmBody.Allocatable == nil {
+			rmBody.Allocatable = make(map[string]*string, len(staleAllocKeys))
+		}
+		rmBody.Allocatable[k] = nil
 	}
+	for _, k := range staleCapKeys {
+		if k == "" {
+			continue
+		}
+		if rmBody.Capacity == nil {
+			rmBody.Capacity = make(map[string]*string, len(staleCapKeys))
+		}
+		rmBody.Capacity[k] = nil
+	}
+	if len(rmBody.Allocatable) > 0 || len(rmBody.Capacity) > 0 {
+		patch := nodeStatusNullPatch{Status: rmBody}
+		payload, mErr := json.Marshal(patch)
+		if mErr != nil {
+			return fmt.Errorf("marshal status merge patch %s: %w", statusPath, mErr)
+		}
+		reqCtx, cancel := c.withDefaultTimeout(ctx)
+		_, pErr := c.clientset.CoreV1().Nodes().Patch(reqCtx, name, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+		cancel()
+		if pErr != nil {
+			return c.wrapDynamicError("MERGE PATCH", statusPath, pErr, patch)
+		}
+	}
+
+	alloc := node.Status.Allocatable
+	if alloc == nil {
+		alloc = corev1.ResourceList{}
+	}
+	capList := node.Status.Capacity
+	if capList == nil {
+		capList = alloc
+	}
+	applyCfg := corev1apply.Node(name).WithStatus(
+		corev1apply.NodeStatus().
+			WithAllocatable(alloc).
+			WithCapacity(capList),
+	)
 	reqCtx, cancel := c.withDefaultTimeout(ctx)
 	defer cancel()
-	_, err = resClient.Patch(reqCtx, strings.TrimSpace(name), types.MergePatchType, payload, metav1.PatchOptions{})
-	return c.wrapDynamicError("MERGE PATCH", path, err, patch)
+	_, err = c.clientset.CoreV1().Nodes().ApplyStatus(reqCtx, applyCfg, metav1.ApplyOptions{
+		FieldManager: defaultChamberFieldManager,
+		Force:        true,
+	})
+	return c.wrapDynamicError("SSA PATCH", statusPath, err, applyCfg)
 }
 
-// MergePatchStatus applies a JSON merge-patch to the target object's /status subresource via client-go dynamic.Interface.
-func (c *ChamberClient) MergePatchStatus(ctx context.Context, apiVersion, kind, ns, name string, patch map[string]any) error {
+// PatchObj applies a patch of patchType to the target Kubernetes object (or optional subresources)
+// via client-go dynamic.Interface. If patch is a []byte it is sent verbatim; otherwise it is JSON-marshaled.
+func (c *ChamberClient) PatchObj(
+	ctx context.Context,
+	apiVersion, kind, ns, name string,
+	patchType types.PatchType,
+	patch any,
+	subresources ...string,
+) error {
 	resClient, basePath, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(patch)
-	if err != nil {
-		return fmt.Errorf("marshal status merge patch %s/status: %w", basePath, err)
+	path := basePath
+	for _, sr := range subresources {
+		if sr != "" {
+			path += "/" + sr
+		}
+	}
+	var payload []byte
+	if raw, ok := patch.([]byte); ok {
+		payload = raw
+	} else {
+		payload, err = json.Marshal(patch)
+		if err != nil {
+			return fmt.Errorf("marshal patch %s: %w", path, err)
+		}
 	}
 	reqCtx, cancel := c.withDefaultTimeout(ctx)
 	defer cancel()
-	_, err = resClient.Patch(reqCtx, strings.TrimSpace(name), types.MergePatchType, payload, metav1.PatchOptions{}, "status")
-	return c.wrapDynamicError("MERGE PATCH", basePath+"/status", err, patch)
+	_, err = resClient.Patch(reqCtx, strings.TrimSpace(name), patchType, payload, metav1.PatchOptions{}, subresources...)
+	op := "PATCH"
+	switch patchType {
+	case types.MergePatchType:
+		op = "MERGE PATCH"
+	case types.ApplyPatchType:
+		op = "SSA PATCH"
+	}
+	return c.wrapDynamicError(op, path, err, patch)
 }
 
-// GetObj fetches a single Kubernetes object via client-go dynamic.Interface.
-func (c *ChamberClient) GetObj(ctx context.Context, apiVersion, kind, ns, name string) (map[string]any, error) {
+// MergePatchStatus applies a JSON merge-patch to the target object's /status subresource
+// via client-go dynamic.Interface.
+func (c *ChamberClient) MergePatchStatus(ctx context.Context, apiVersion, kind, ns, name string, patch any) error {
+	return c.PatchObj(ctx, apiVersion, kind, ns, name, types.MergePatchType, patch, "status")
+}
+
+// GetUnstructured fetches a single Kubernetes object via client-go dynamic.Interface.
+func (c *ChamberClient) GetUnstructured(ctx context.Context, apiVersion, kind, ns, name string) (*unstructured.Unstructured, error) {
 	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return nil, err
@@ -260,105 +305,131 @@ func (c *ChamberClient) GetObj(ctx context.Context, apiVersion, kind, ns, name s
 		return nil, c.wrapDynamicError("GET", path, err, nil)
 	}
 	if u == nil {
-		return map[string]any{}, nil
+		return &unstructured.Unstructured{}, nil
 	}
-	return u.Object, nil
+	return u, nil
 }
 
-// ListItems fetches a Kubernetes list endpoint and returns its decoded `items` slice.
-func (c *ChamberClient) ListItems(ctx context.Context, path string, opts RequestOptions) ([]map[string]any, error) {
-	status, data, err := c.APIRequest(ctx, http.MethodGet, path, nil, "", opts)
+// ListUnstructured lists objects for gvr (scoped to namespace when non-empty) via client-go dynamic.Interface.
+func (c *ChamberClient) ListUnstructured(
+	ctx context.Context,
+	gvr k8sschema.GroupVersionResource,
+	namespace string,
+	opts metav1.ListOptions,
+) ([]*unstructured.Unstructured, error) {
+	ns := strings.TrimSpace(namespace)
+	var resClient dynamic.ResourceInterface = c.dynamic.Resource(gvr)
+	if ns != "" {
+		resClient = c.dynamic.Resource(gvr).Namespace(ns)
+	}
+	path := buildCollectionAPIPath(gvr, ns)
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	list, err := resClient.List(reqCtx, opts)
 	if err != nil {
-		return nil, err
+		return nil, c.wrapDynamicError("GET", path, err, nil)
 	}
-	if status != http.StatusOK || len(data) == 0 {
-		return nil, &APIError{
-			Operation:  "GET",
-			Path:       path,
-			StatusCode: status,
-			RawBody:    data,
-			Message:    FormatAPIError("GET", path, status, data, nil, nil),
-		}
+	if list == nil || len(list.Items) == 0 {
+		return []*unstructured.Unstructured{}, nil
 	}
-	var parsed struct {
-		Items []map[string]any `json:"items"`
+	out := make([]*unstructured.Unstructured, len(list.Items))
+	for i := range list.Items {
+		item := list.Items[i]
+		out[i] = &item
 	}
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return nil, fmt.Errorf("decode list response from %s: %w", path, err)
-	}
-	if parsed.Items == nil {
-		return []map[string]any{}, nil
-	}
-	return parsed.Items, nil
+	return out, nil
 }
 
 // DeleteObj deletes a single Kubernetes object via client-go dynamic.Interface, optionally ignoring HTTP 404.
 func (c *ChamberClient) DeleteObj(ctx context.Context, apiVersion, kind, ns, name string, ignoreNotFound bool) error {
+	return c.DeleteObjWithOptions(ctx, apiVersion, kind, ns, name, metav1.DeleteOptions{}, ignoreNotFound)
+}
+
+// DeleteObjWithOptions deletes a single Kubernetes object with explicit DeleteOptions
+// via client-go dynamic.Interface, optionally ignoring HTTP 404.
+func (c *ChamberClient) DeleteObjWithOptions(
+	ctx context.Context,
+	apiVersion, kind, ns, name string,
+	opts metav1.DeleteOptions,
+	ignoreNotFound bool,
+) error {
 	resClient, path, err := c.dynamicResourceClient(ctx, apiVersion, kind, ns, name)
 	if err != nil {
 		return err
 	}
 	reqCtx, cancel := c.withDefaultTimeout(ctx)
 	defer cancel()
-	err = resClient.Delete(reqCtx, strings.TrimSpace(name), metav1.DeleteOptions{})
+	err = resClient.Delete(reqCtx, strings.TrimSpace(name), opts)
 	if ignoreNotFound && apierrors.IsNotFound(err) {
 		return nil
 	}
 	return c.wrapDynamicError("DELETE", path, err, nil)
 }
 
-// DeleteCollection issues a DELETE against a Kubernetes collection endpoint,
-// ignoring HTTP 404 and optionally requesting Background propagation.
-func (c *ChamberClient) DeleteCollection(ctx context.Context, path string, background bool) error {
-	targetPath := path
+// DeleteCollectionByGVR deletes all objects matching gvr (scoped to namespace when non-empty)
+// via client-go dynamic.Interface, ignoring HTTP 404 and optionally requesting Background propagation.
+func (c *ChamberClient) DeleteCollectionByGVR(
+	ctx context.Context,
+	gvr k8sschema.GroupVersionResource,
+	namespace string,
+	background bool,
+) error {
+	ns := strings.TrimSpace(namespace)
+	var resClient dynamic.ResourceInterface = c.dynamic.Resource(gvr)
+	if ns != "" {
+		resClient = c.dynamic.Resource(gvr).Namespace(ns)
+	}
+	path := buildCollectionAPIPath(gvr, ns)
+	var delOpts metav1.DeleteOptions
 	if background {
-		q := url.Values{}
-		q.Set("propagationPolicy", "Background")
-		sep := "?"
-		if strings.Contains(targetPath, "?") {
-			sep = "&"
-		}
-		targetPath += sep + q.Encode()
+		delOpts.PropagationPolicy = ptr.To(metav1.DeletePropagationBackground)
 	}
-	status, data, err := c.APIRequest(ctx, http.MethodDelete, targetPath, nil, "", DefaultRequestOptions())
-	if err != nil {
-		return err
-	}
-	if status == http.StatusNotFound {
+	reqCtx, cancel := c.withDefaultTimeout(ctx)
+	defer cancel()
+	err := resClient.DeleteCollection(reqCtx, delOpts, metav1.ListOptions{})
+	if apierrors.IsNotFound(err) {
 		return nil
 	}
-	if status < 200 || status >= 300 {
-		return c.buildAPIError("DELETE", targetPath, status, data, nil)
-	}
-	return nil
+	return c.wrapDynamicError("DELETE", path, err, nil)
 }
 
-// ApplyManifestsParallel Server-Side Applies docs concurrently using a bounded worker pool,
+// ApplyObjectsParallel Server-Side Applies objs concurrently using a bounded worker pool,
 // failing fast on errors and capping joined error output.
-func (c *ChamberClient) ApplyManifestsParallel(
+func (c *ChamberClient) ApplyObjectsParallel(
 	ctx context.Context,
-	docs []map[string]any,
+	objs []runtime.Object,
 	maxWorkers int,
 	fieldManager string,
 ) error {
-	if len(docs) == 0 {
+	if len(objs) == 0 {
 		return nil
 	}
 	limit := maxWorkers
 	if limit <= 0 {
 		limit = defaultChamberParallelWorkers
 	}
-	return schema.RunBounded(ctx, docs, limit, func(ctx context.Context, doc map[string]any) error {
-		return c.SSAApplyDoc(ctx, doc, fieldManager)
+	return schema.RunBounded(ctx, objs, limit, func(ctx context.Context, obj runtime.Object) error {
+		return c.SSAApply(ctx, obj, fieldManager)
 	})
 }
 
-func (c *ChamberClient) buildAPIError(op, path string, status int, data []byte, obj any) error {
-	return &APIError{
-		Operation:  op,
-		Path:       path,
-		StatusCode: status,
-		RawBody:    data,
-		Message:    FormatAPIError(op, path, status, data, obj, nil),
+// ApplySliceParallel Server-Side Applies a typed slice of runtime.Object values concurrently
+// using a bounded worker pool, failing fast on errors and capping joined error output.
+func ApplySliceParallel[T runtime.Object](
+	ctx context.Context,
+	c *ChamberClient,
+	objs []T,
+	maxWorkers int,
+	fieldManager string,
+) error {
+	if len(objs) == 0 {
+		return nil
 	}
+	limit := maxWorkers
+	if limit <= 0 {
+		limit = defaultChamberParallelWorkers
+	}
+	return schema.RunBounded(ctx, objs, limit, func(ctx context.Context, obj T) error {
+		return c.SSAApply(ctx, obj, fieldManager)
+	})
 }

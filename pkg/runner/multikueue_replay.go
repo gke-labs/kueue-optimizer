@@ -34,7 +34,7 @@ type MultiKueueReplayOptions struct {
 	StatusIntervalSec         float64
 	WaitForCompletion         bool
 	FiniteInitialWorkloadKeys map[string]map[[2]string]bool
-	CachedSnapshots           map[string]map[string]any
+	CachedSnapshots           map[string]*k8sclient.ClusterSnapshot
 	OfflineWorkers            map[string]bool
 	T0State                   *FederationT0State
 	WorkerOutageEpochs        map[string]float64
@@ -108,7 +108,7 @@ func deleteHeldBehindMKCreate(key string, delEv ScheduledWorkflowDeletion, overd
 }
 
 // RunMultiKueueScenarioReplay executes synchronized MultiKueue arrivals, failures, and completion polling.
-func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiKueueFederation, mkBundle *MultiKueueScenarioBundle, opts MultiKueueReplayOptions) (ReplayResult, map[string][]map[string]any, error) {
+func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiKueueFederation, mkBundle *MultiKueueScenarioBundle, opts MultiKueueReplayOptions) (ReplayResult, map[string][]k8sclient.NodeCapacityPoint, error) {
 	opts.Out, opts.ErrOut = schema.NewSyncWriterPair(opts.Out, opts.ErrOut)
 	s, err := newMultiKueueReplaySession(federation, mkBundle, opts)
 	if err != nil {
@@ -185,7 +185,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		}
 		return report
 	}
-	failResult := func(err error) (ReplayResult, map[string][]map[string]any, error) {
+	failResult := func(err error) (ReplayResult, map[string][]k8sclient.NodeCapacityPoint, error) {
 		return ReplayResult{
 			StartEpoch:     s.startEpoch,
 			EndEpoch:       float64(time.Now().UnixNano()) / 1e9,
@@ -490,9 +490,9 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 
 	report := finalizeOutageReport()
 
-	timelinesCopy := make(map[string][]map[string]any, len(s.nodeTimelines))
+	timelinesCopy := make(map[string][]k8sclient.NodeCapacityPoint, len(s.nodeTimelines))
 	for k, tl := range s.nodeTimelines {
-		timelinesCopy[k] = append([]map[string]any(nil), tl...)
+		timelinesCopy[k] = append([]k8sclient.NodeCapacityPoint(nil), tl...)
 	}
 
 	if s.skippedCount > 0 && s.out != nil {

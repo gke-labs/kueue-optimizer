@@ -31,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -227,10 +228,10 @@ func TestDiscoveryRESTMapperFallbackHostAndChamber(t *testing.T) {
 		return true, &unstructured.Unstructured{}, nil
 	})
 	hc := NewHostClientFromClients(&rest.Config{Host: "https://host.local"}, cs, dyn)
-	err := hc.SSAApplyDocs(context.Background(), []map[string]any{
-		{"apiVersion": "example.com/v1", "kind": "ClusterWidget", "metadata": map[string]any{"name": "cw1"}},
-		{"apiVersion": "example.com/v1", "kind": "Policy", "metadata": map[string]any{"name": "p1"}},
-		{"apiVersion": "unknown.io/v1", "kind": "Gadget", "metadata": map[string]any{"name": "g1"}},
+	err := hc.SSAApplyDocs(context.Background(), []*unstructured.Unstructured{
+		{Object: map[string]any{"apiVersion": "example.com/v1", "kind": "ClusterWidget", "metadata": map[string]any{"name": "cw1"}}},
+		{Object: map[string]any{"apiVersion": "example.com/v1", "kind": "Policy", "metadata": map[string]any{"name": "p1"}}},
+		{Object: map[string]any{"apiVersion": "unknown.io/v1", "kind": "Gadget", "metadata": map[string]any{"name": "g1"}}},
 	}, "fm")
 	if err != nil {
 		t.Fatalf("HostClient.SSAApplyDocs with discovery: %v", err)
@@ -284,18 +285,18 @@ func TestDiscoveryRESTMapperFallbackHostAndChamber(t *testing.T) {
 
 	cc := newTestChamberClient(t, srv.URL, nil)
 	cc.SetWorkloadNamespace("team-x")
-	if err := cc.SSAApplyDoc(context.Background(), map[string]any{
+	if err := cc.SSAApply(context.Background(), &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "example.com/v1",
 		"kind":       "ClusterWidget",
 		"metadata":   map[string]any{"name": "cw1"},
-	}, ""); err != nil {
+	}}, ""); err != nil {
 		t.Fatalf("ChamberClient ClusterWidget SSA: %v", err)
 	}
-	if err := cc.SSAApplyDoc(context.Background(), map[string]any{
+	if err := cc.SSAApply(context.Background(), &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "example.com/v1",
 		"kind":       "Policy",
 		"metadata":   map[string]any{"name": "p1"},
-	}, ""); err != nil {
+	}}, ""); err != nil {
 		t.Fatalf("ChamberClient Policy SSA: %v", err)
 	}
 	mu.Lock()
@@ -310,7 +311,8 @@ func TestWaitLoopsBoundHungRequestsToTimeout(t *testing.T) {
 	var listNodesOnce atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes" && listNodesOnce.CompareAndSwap(false, true) {
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{})
 			return
 		}
 		if r.Method == http.MethodPatch {
@@ -342,8 +344,10 @@ func TestWaitLoopsBoundHungRequestsToTimeout(t *testing.T) {
 	}
 
 	start = time.Now()
-	err := cc.ApplyAndWaitQueues(context.Background(), []map[string]any{
-		{"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq1"}},
+	err := cc.ApplyAndWaitQueues(context.Background(), []runtime.Object{
+		&unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2", "kind": "ClusterQueue", "metadata": map[string]any{"name": "cq1"},
+		}},
 	}, waitTimeout)
 	if err == nil {
 		t.Fatal("ApplyAndWaitQueues expected timeout")
@@ -362,8 +366,8 @@ func TestWaitLoopsBoundHungRequestsToTimeout(t *testing.T) {
 	}
 
 	start = time.Now()
-	err = cc.SyncKWOKNodes(context.Background(), []map[string]any{
-		{"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "n1"}},
+	err = cc.SyncKWOKNodes(context.Background(), []*corev1.Node{
+		{ObjectMeta: metav1.ObjectMeta{Name: "n1"}},
 	}, false, waitTimeout)
 	if err == nil {
 		t.Fatal("SyncKWOKNodes expected timeout")
@@ -377,16 +381,17 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 	// 1. Quantity equivalence: actual "1" / "1Gi" matches expected "1000m" / "1024Mi" with zero status patches.
 	var statusPatches atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"items": []any{
-					map[string]any{
-						"metadata": map[string]any{"name": "n1", "labels": map[string]any{"type": "kwok"}},
-						"status": map[string]any{
-							"conditions":  []any{map[string]any{"type": "Ready", "status": "True"}},
-							"allocatable": map[string]any{"cpu": "1", "memory": "1Gi"},
-							"capacity":    map[string]any{"cpu": "1", "memory": "1Gi"},
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{
+				Items: []corev1.Node{
+					{
+						ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"type": "kwok"}},
+						Status: corev1.NodeStatus{
+							Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+							Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")},
+							Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1"), corev1.ResourceMemory: resource.MustParse("1Gi")},
 						},
 					},
 				},
@@ -394,7 +399,6 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/status"):
 			body, _ := io.ReadAll(r.Body)
 			statusPatches.Add(1)
-			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			if len(body) > 0 {
 				_, _ = w.Write(body)
@@ -403,7 +407,6 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 			}
 		case r.Method == http.MethodPatch:
 			body, _ := io.ReadAll(r.Body)
-			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			if len(body) > 0 {
 				_, _ = w.Write(body)
@@ -417,16 +420,15 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 	defer srv.Close()
 
 	cc := newTestChamberClient(t, srv.URL, nil)
-	node := map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata":   map[string]any{"name": "n1", "labels": map[string]any{"type": "kwok"}},
-		"status": map[string]any{
-			"allocatable": map[string]any{"cpu": "1000m", "memory": "1024Mi"},
-			"capacity":    map[string]any{"cpu": "1000m", "memory": "1024Mi"},
+	node := &corev1.Node{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Node"},
+		ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"type": "kwok"}},
+		Status: corev1.NodeStatus{
+			Allocatable: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000m"), corev1.ResourceMemory: resource.MustParse("1024Mi")},
+			Capacity:    corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1000m"), corev1.ResourceMemory: resource.MustParse("1024Mi")},
 		},
 	}
-	if err := cc.SyncKWOKNodes(context.Background(), []map[string]any{node}, false, 2*time.Second); err != nil {
+	if err := cc.SyncKWOKNodes(context.Background(), []*corev1.Node{node}, false, 2*time.Second); err != nil {
 		t.Fatalf("SyncKWOKNodes quantity equivalence: %v", err)
 	}
 	if statusPatches.Load() != 0 {
@@ -446,11 +448,11 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 	}
 
 	// 3. SyncKWOKNodes surfaces initial /api/v1/nodes list error.
-	if err := cc403.SyncKWOKNodes(context.Background(), []map[string]any{node}, false, time.Second); err == nil {
+	if err := cc403.SyncKWOKNodes(context.Background(), []*corev1.Node{node}, false, time.Second); err == nil {
 		t.Fatal("expected error when initial /api/v1/nodes list fails")
 	}
 
-	// 4. APIRequest propagates reconnectFn error.
+	// 4. Transport wrapper propagates reconnectFn error on exhausted transport retries.
 	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	deadURL := deadSrv.URL
 	deadSrv.Close()
@@ -458,15 +460,13 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 	ccDead := newTestChamberClient(t, deadURL, func(context.Context) error {
 		return sentinelReconnect
 	})
-	_, _, err := ccDead.APIRequest(context.Background(), http.MethodGet, "/api/v1/nodes", nil, "", RequestOptions{
-		MaxAttempts:    2,
-		AllowReconnect: true,
-	})
+	ccDead.reconnectBackoffDelay = time.Millisecond
+	_, err := ccDead.Clientset().CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
 	if !errors.Is(err, sentinelReconnect) {
 		t.Fatalf("expected wrapped reconnectFn error, got: %v", err)
 	}
 
-	// 5. Failed SSAApplyDoc does NOT trigger an extra synchronous GET storm for error formatting.
+	// 5. Failed SSAApply does NOT trigger an extra synchronous GET storm for error formatting.
 	var getCalls atomic.Int32
 	srvGet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
@@ -478,23 +478,26 @@ func TestSyncKWOKNodesQuantityEquivalenceAndSilentFailureFixes(t *testing.T) {
 	}))
 	defer srvGet.Close()
 	ccGet := newTestChamberClient(t, srvGet.URL, nil)
-	if err := ccGet.SSAApplyDoc(context.Background(), map[string]any{
-		"apiVersion": "v1", "kind": "ConfigMap", "metadata": map[string]any{"name": "cm1", "namespace": "ns"},
+	if err := ccGet.SSAApply(context.Background(), &corev1.ConfigMap{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: "cm1", Namespace: "ns"},
 	}, ""); err == nil || getCalls.Load() != 0 {
-		t.Fatalf("failed SSAApplyDoc should return error without extra GET: err=%v getCalls=%d", err, getCalls.Load())
+		t.Fatalf("failed SSAApply should return error without extra GET: err=%v getCalls=%d", err, getCalls.Load())
 	}
 
 	// 6. CaptureClusterSaturationSnapshotWithError returns error on 500 without falling back to v1beta1.
 	var v1beta1Calls atomic.Int32
 	srvSnap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/nodes":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			_ = json.NewEncoder(w).Encode(&corev1.NodeList{})
 		case "/apis/kueue.x-k8s.io/v1beta2/workloads":
 			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"InternalError","message":"boom","code":500}`))
 		case "/apis/kueue.x-k8s.io/v1beta1/workloads":
 			v1beta1Calls.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "kueue.x-k8s.io/v1beta1", "kind": "WorkloadList", "items": []any{}})
 		}
 	}))
 	defer srvSnap.Close()

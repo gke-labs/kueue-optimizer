@@ -22,8 +22,11 @@ import (
 	"strings"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -131,16 +134,19 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 
 	alreadyFinished := false
 	matchedWLKeys := make(map[[2]string]bool)
-	var reusableRawWLs []map[string]any
+	var reusableRawWLs []*kueuev1beta2.Workload
 	if canReuseSnapRawWorkloads(preSnap) {
 		reusableRawWLs = preSnap.RawWorkloads
 	}
-	var nsWLItems []map[string]any
+	var nsWLItems []*kueuev1beta2.Workload
 	if reusableRawWLs != nil {
 		for _, w := range reusableRawWLs {
-			wNS := asString(asMap(w["metadata"])["namespace"])
+			if w == nil {
+				continue
+			}
+			wNS := w.Namespace
 			if wNS == "" {
-				wNS = "default"
+				wNS = schema.DefaultNamespace
 			}
 			if wNS == delEv.Namespace {
 				nsWLItems = append(nsWLItems, w)
@@ -150,27 +156,37 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 		if items, wErr := wc.ListWorkloads(delEv.Namespace); wErr == nil {
 			nsWLItems = items
 		}
-	} else {
-		var listErr error
-		nsWLItems, listErr = s.client.ListItems(ctx, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", delEv.Namespace), k8sclient.DefaultRequestOptions())
-		if listErr != nil && s.out != nil {
-			fmt.Fprintf(s.out, "  ! [warn] failed listing Workloads in '%s' before delete: %v\n", delEv.Namespace, listErr)
+	} else if s.client != nil && s.client.Kueue() != nil {
+		reqCtx, cancel := withDefaultClientTimeout(ctx)
+		wlList, listErr := s.client.Kueue().KueueV1beta2().Workloads(delEv.Namespace).List(reqCtx, metav1.ListOptions{})
+		cancel()
+		if listErr != nil {
+			if s.out != nil {
+				fmt.Fprintf(s.out, "  ! [warn] failed listing Workloads in '%s' before delete: %v\n", delEv.Namespace, listErr)
+			}
+		} else if wlList != nil {
+			nsWLItems = make([]*kueuev1beta2.Workload, len(wlList.Items))
+			for i := range wlList.Items {
+				nsWLItems[i] = &wlList.Items[i]
+			}
 		}
 	}
 
 	for _, wlIt := range nsWLItems {
-		wM := asMap(wlIt["metadata"])
-		wlN := asString(wM["name"])
+		if wlIt == nil {
+			continue
+		}
+		wlN := wlIt.Name
 		wlKey := [2]string{delEv.Namespace, wlN}
 		if wlN != "" && (preExisting[wlKey] || s.initialWLKeys[wlKey]) {
 			continue
 		}
-		ownerHit := slices.Contains(schema.OwnerRefNames(wlIt, ""), delEv.AppliedName)
+		ownerHit := hasOwnerRef(wlIt.OwnerReferences, "", delEv.AppliedName)
 		if ownerHit || (wlN != "" && (wlN == delOwnerName || WorkloadNameMatchesOwner(wlN, delOwnerKind, delOwnerName))) {
 			if wlN != "" && !s.initialWLKeys[wlKey] {
 				matchedWLKeys[wlKey] = true
 			}
-			if schema.HasConditionTrue(wlIt, "Finished") {
+			if schema.HasMetaConditionTrue(wlIt.Status.Conditions, kueuev1beta2.WorkloadFinished) {
 				alreadyFinished = true
 				if wlN != "" && !s.initialWLKeys[wlKey] {
 					s.everFinishedSchedWLs[wlKey] = true
@@ -318,7 +334,7 @@ func (s *singleClusterReplayState) executeWorkflowUpdate(ctx context.Context, up
 		delete(s.submittedNonCancelled, depKey)
 	}
 
-	if err := s.client.SSAApplyDoc(ctx, upd.Manifest, ""); err != nil {
+	if err := s.client.SSAApply(ctx, upd.Manifest, ""); err != nil {
 		return err
 	}
 	if s.out != nil {
@@ -453,15 +469,20 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 		s.submittedLogicalWLs[itLKey] = true
 		if item.ObjectKind == "Deployment" {
 			s.clearCancelledOwnerSpecsFor(item.Namespace, itKind, itApplied)
-			itSpec := asMap(item.Manifest["spec"])
 			itRep := 1
-			if v, ok := asIntExact(itSpec["replicas"]); ok {
-				itRep = v
+			itPaused := false
+			if item.Manifest != nil && item.Manifest.Object != nil {
+				if rawRep, found, _ := unstructured.NestedFieldNoCopy(item.Manifest.Object, "spec", "replicas"); found {
+					if v, ok := schema.AsIntExact(rawRep); ok {
+						itRep = v
+					}
+				}
+				itPaused, _, _ = unstructured.NestedBool(item.Manifest.Object, "spec", "paused")
 			}
 			depK := [2]string{item.Namespace, itApplied}
 			addStringSet(s.knownDeployNamesByNS, item.Namespace, itApplied)
 			s.activeDeploymentReplicas[depK] = itRep
-			s.deploymentPausedState[depK] = asBool(itSpec["paused"])
+			s.deploymentPausedState[depK] = itPaused
 			delete(s.deferredPausedUpgrade, depK)
 			delete(s.expectedCleanRetirements, depK)
 			delete(s.retireEligibleWLs, depK)
@@ -496,8 +517,12 @@ func (s *singleClusterReplayState) submitDueCreateBatch(
 				itIncKey := OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}
 				itPre := s.snapshotMatchingWLKeys(item.Namespace, itKind, itApplied)
 				s.preExistingWLByInc[itIncKey] = itPre
+				apiVersion := ""
+				if item.Manifest != nil {
+					apiVersion = item.Manifest.GetAPIVersion()
+				}
 				s.submittedBatchRecords[itIncKey] = &submittedBatchRecord{
-					APIVersion: asString(item.Manifest["apiVersion"]), Kind: itKind,
+					APIVersion: apiVersion, Kind: itKind,
 					Namespace: item.Namespace, AppliedName: itApplied,
 					SubmittedAt:       s.t0Start.Add(time.Duration(nowOff * float64(time.Second))),
 					PreExistingWLKeys: itPre,

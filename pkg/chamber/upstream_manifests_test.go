@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -45,8 +47,8 @@ func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
 	if err != nil || len(nodeDocs) != 3 {
 		t.Fatalf("parsed nodes = %d, err=%v", len(nodeDocs), err)
 	}
-	if schema.AnyToString(schema.AsMap(nodeDocs[2]["spec"])["podCIDR"]) != "10.244.2.0/24" {
-		t.Errorf("unexpected podCIDR: %v", nodeDocs[2]["spec"])
+	if got, _, _ := unstructured.NestedString(nodeDocs[2].Object, "spec", "podCIDR"); got != "10.244.2.0/24" {
+		t.Errorf("unexpected podCIDR: %q (%v)", got, nodeDocs[2].Object["spec"])
 	}
 
 	// 2. PatchKWOKConfig

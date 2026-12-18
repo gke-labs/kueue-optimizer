@@ -40,6 +40,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -232,10 +234,14 @@ func TestQueryClusterStatusAndPrometheusScrapeWait(t *testing.T) {
 			})
 		case "/apis/jobset.x-k8s.io/v1alpha2/namespaces/ai-lab/jobsets":
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "jobset.x-k8s.io/v1alpha2",
+				"kind":       "JobSetList",
 				"items": []any{
 					map[string]any{
-						"metadata": map[string]any{"name": "js-1", "namespace": "ai-lab", "annotations": map[string]any{"kueue-optimizer.gke.io/job-id": "job-1"}},
-						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Completed", "status": "True"}}},
+						"apiVersion": "jobset.x-k8s.io/v1alpha2",
+						"kind":       "JobSet",
+						"metadata":   map[string]any{"name": "js-1", "namespace": "ai-lab", "annotations": map[string]any{"kueue-optimizer.gke.io/job-id": "job-1"}},
+						"status":     map[string]any{"conditions": []any{map[string]any{"type": "Completed", "status": "True"}}},
 					},
 				},
 			})
@@ -477,15 +483,15 @@ func TestApplyExtensionVirtualResources(t *testing.T) {
 	ext := &ChamberExtension{
 		Name:     "sample-ext",
 		CRDNames: []string{"tickets.sample.io"},
-		CRDDocs: []map[string]any{
-			{
+		CRDDocs: []*unstructured.Unstructured{
+			{Object: map[string]any{
 				"apiVersion": "apiextensions.k8s.io/v1",
 				"kind":       "CustomResourceDefinition",
 				"metadata":   map[string]any{"name": "tickets.sample.io"},
-			},
+			}},
 		},
-		ManifestDocs: []map[string]any{
-			{
+		ManifestDocs: []*unstructured.Unstructured{
+			{Object: map[string]any{
 				"apiVersion": "kueue.x-k8s.io/v1beta2",
 				"kind":       "AdmissionCheck",
 				"metadata":   map[string]any{"name": "sample-ac"},
@@ -493,12 +499,12 @@ func TestApplyExtensionVirtualResources(t *testing.T) {
 					"controllerName": "sample.io/controller",
 					"caBundle":       schema.CABundlePlaceholder,
 				},
-			},
-			{
+			}},
+			{Object: map[string]any{
 				"apiVersion": "v1",
 				"kind":       "Namespace",
 				"metadata":   map[string]any{"name": "sample-ext-ns"},
-			},
+			}},
 		},
 		AdmissionCheckNames: []string{"sample-ac"},
 		AdmissionCheckPolicy: ExtensionAdmissionCheckPolicy{
@@ -529,10 +535,14 @@ func TestApplyExtensionVirtualResources(t *testing.T) {
 		switch r.URL.Path {
 		case "/apis/apiextensions.k8s.io/v1/customresourcedefinitions":
 			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiVersion": "apiextensions.k8s.io/v1",
+				"kind":       "CustomResourceDefinitionList",
 				"items": []any{
 					map[string]any{
-						"metadata": map[string]any{"name": "tickets.sample.io"},
-						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Established", "status": "True"}}},
+						"apiVersion": "apiextensions.k8s.io/v1",
+						"kind":       "CustomResourceDefinition",
+						"metadata":   map[string]any{"name": "tickets.sample.io"},
+						"status":     map[string]any{"conditions": []any{map[string]any{"type": "Established", "status": "True"}}},
 					},
 				},
 			})
@@ -744,26 +754,22 @@ func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
 			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 		},
 	)
+	kueueCS := kueuefake.NewSimpleClientset(
+		&kueuev1beta2.ClusterQueue{
+			ObjectMeta: metav1.ObjectMeta{Name: "cq-main"},
+			Status:     kueuev1beta2.ClusterQueueStatus{AdmittedWorkloads: 1, PendingWorkloads: 2},
+		},
+		&kueuev1beta2.Workload{
+			ObjectMeta: metav1.ObjectMeta{Name: "wl-1", Namespace: "ai-lab"},
+			Status: kueuev1beta2.WorkloadStatus{
+				Conditions: []metav1.Condition{{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue}},
+			},
+		},
+	)
 	sch := runtime.NewScheme()
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(sch, map[k8sschema.GroupVersionResource]string{
-		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
-		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
-		k8sclient.JobSetV1Alpha2GVR:      "JobSetList",
+		k8sclient.JobSetV1Alpha2GVR: "JobSetList",
 	},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "ClusterQueue",
-			"metadata":   map[string]any{"name": "cq-main"},
-			"status":     map[string]any{"admittedWorkloads": int64(1), "pendingWorkloads": int64(2)},
-		}},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "Workload",
-			"metadata":   map[string]any{"name": "wl-1", "namespace": "ai-lab"},
-			"status": map[string]any{
-				"conditions": []any{map[string]any{"type": "Admitted", "status": "True"}},
-			},
-		}},
 		&unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "jobset.x-k8s.io/v1alpha2",
 			"kind":       "JobSet",
@@ -773,7 +779,7 @@ func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
 			},
 		}},
 	)
-	wc := k8sclient.NewClusterWatchCacheFromClients(cs, dyn, true)
+	wc := k8sclient.NewClusterWatchCacheFromClients(cs, kueueCS, dyn, true)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("wc.Start: %v", err)
 	}

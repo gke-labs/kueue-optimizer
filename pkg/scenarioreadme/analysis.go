@@ -340,11 +340,11 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		scenarioTitle = baseName
 	}
 
-	infraEvents, err := schema.LoadJSONLEvents(filepath.Join(resolvedDir, "infra.json"), true)
+	infraEvents, err := schema.LoadInfraEvents(filepath.Join(resolvedDir, "infra.json"), true)
 	if err != nil {
 		return nil, err
 	}
-	workflowEvents, err := schema.LoadJSONLEvents(filepath.Join(resolvedDir, "workflows.json"), true)
+	workflowEvents, err := schema.LoadWorkflowEvents(filepath.Join(resolvedDir, "workflows.json"), true)
 	if err != nil {
 		return nil, err
 	}
@@ -354,21 +354,21 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 	}
 
 	var t0Epoch *float64
-	updateMinEpoch := func(raw any) {
+	updateMinEpoch := func(raw string) {
 		if ep := parseEpoch(raw); ep != nil && (t0Epoch == nil || *ep < *t0Epoch) {
 			v := *ep
 			t0Epoch = &v
 		}
 	}
 	for _, ev := range infraEvents {
-		updateMinEpoch(ev["timestamp"])
+		updateMinEpoch(ev.Timestamp)
 	}
 	for _, ev := range workflowEvents {
-		updateMinEpoch(ev["timestamp"])
+		updateMinEpoch(ev.Timestamp)
 	}
 
 	infra := parseInfraEvents(infraEvents, t0Epoch, 1.0)
-	nodesInfo := classifyNodes(infra.nodesByName, infra.nodeOrder)
+	nodesInfo := classifyNodes(infra.nodesByName, infra.nodeOrder, infra.rawNodes)
 	prioMaps, admittedAtStart, unadmitted, earliestAdmitByNS, depUpdateEvents, err := parseWorkflows(
 		workflowEvents, infra.wpcByName, infra.k8sPCByName, execIndex, t0Epoch, infra.kueueConfiguration, infra.namespacesByName,
 	)
@@ -454,6 +454,10 @@ func AnalyzeScenarioWithOptions(scenarioDir string, opts AnalyzeOptions) (*Scena
 		LQsByKey:                     infra.lqsByKey,
 		NamespacesByName:             infra.namespacesByName,
 		KueueConfiguration:           infra.kueueConfiguration,
+		rawNodes:                     infra.rawNodes,
+		rawTopologies:                infra.rawTopologies,
+		rawCohorts:                   infra.rawCohorts,
+		rawCQs:                       infra.rawCQs,
 		AllNodes:                     nodesInfo.allNodes,
 		TotalNodeCount:               nodesInfo.totalNodeCount,
 		LabelValSets:                 nodesInfo.labelValSets,

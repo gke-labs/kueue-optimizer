@@ -172,7 +172,7 @@ func TestT0SharedHelpers(t *testing.T) {
 		t.Fatalf("IsNonAccelResource classification mismatch")
 	}
 
-	parsed := ParseResourceQuantityMap(map[string]any{
+	parsed := ParseResourceStringMap(map[string]string{
 		"cpu":               "500m",
 		"memory":            "16Gi",
 		"nvidia.com/gpu":    "4",
@@ -181,10 +181,10 @@ func TestT0SharedHelpers(t *testing.T) {
 		"zero":              "0",
 	})
 	if parsed["cpu"] != 0.5 || parsed["memory"] != 16.0 || parsed["nvidia.com/gpu"] != 4.0 {
-		t.Fatalf("ParseResourceQuantityMap = %+v", parsed)
+		t.Fatalf("ParseResourceStringMap = %+v", parsed)
 	}
 	if _, hasZero := parsed["zero"]; hasZero {
-		t.Fatalf("ParseResourceQuantityMap should omit zero quantities")
+		t.Fatalf("ParseResourceStringMap should omit zero quantities")
 	}
 
 	fullKey := CanonicalResourceProfile(parsed)

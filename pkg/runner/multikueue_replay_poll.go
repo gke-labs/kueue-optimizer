@@ -22,7 +22,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func (s *multiKueueReplaySession) hasOnlineDeferredDeletes() bool {
@@ -101,7 +101,7 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 			continue
 		}
 		it := *iwl.ResubmitItem
-		if err := client.SSAApplyDoc(ctx, it.Manifest, ""); err != nil {
+		if err := client.SSAApply(ctx, it.Manifest, ""); err != nil {
 			return err
 		}
 		prog.ResubmittedInit[wlKey] = true
@@ -116,7 +116,9 @@ func (s *multiKueueReplaySession) resubmitEvictedLocalT0(ctx context.Context, ke
 		} else {
 			prog.Submitted = append(prog.Submitted, ok)
 			prog.SubmittedAt[ok] = time.Now()
-			prog.OwnerAPIVersion[ok] = asString(it.Manifest["apiVersion"])
+			if it.Manifest != nil {
+				prog.OwnerAPIVersion[ok] = it.Manifest.GetAPIVersion()
+			}
 		}
 		if s.out != nil {
 			lq := it.LocalQueueName
@@ -167,12 +169,10 @@ func (s *multiKueueReplaySession) probeVanishedUnseenWorkflows(ctx context.Conte
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].last.Before(cands[j].last) })
 	client := s.chambers[key].ChamberClient()
-	reqOpts := k8sclient.FastFailRequestOptions(5 * time.Second)
-	reqOpts.AllowReconnect = !isWorker
 	limit := min(16, len(cands))
 	for _, c := range cands[:limit] {
 		prog.LastProbeAt[c.owner] = now
-		if probeParentVanished(ctx, client, reqOpts, prog.OwnerAPIVersion[c.owner], c.owner.Kind, c.owner.Namespace, c.owner.Name, nil) {
+		if probeParentVanished(ctx, client, isWorker, 5*time.Second, prog.OwnerAPIVersion[c.owner], c.owner.Kind, c.owner.Namespace, c.owner.Name, nil) {
 			vWL := vanishedSyntheticWLName(c.owner.Kind, c.owner.Name, c.owner.IncarnationIndex)
 			prog.WorkloadOf[c.owner] = vWL
 			prog.Finished[[2]string{c.owner.Namespace, vWL}] = true
@@ -236,7 +236,7 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		return runErr
 	}
 
-	polledRaw := make(map[string][]map[string]any)
+	polledRaw := make(map[string][]*kueuev1beta2.Workload)
 	for i, t := range targets {
 		r := results[i]
 		if r.err != nil {

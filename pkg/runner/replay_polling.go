@@ -23,6 +23,8 @@ import (
 	"sort"
 	"time"
 
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
@@ -52,7 +54,7 @@ type servingClass struct {
 
 type liveServingEntry struct {
 	DeploymentName string
-	Doc            map[string]any
+	Doc            *kueuev1beta2.Workload
 }
 
 // singleClusterReplayState holds mutable state for one RunScenarioReplay execution.
@@ -64,8 +66,8 @@ type singleClusterReplayState struct {
 	out     io.Writer
 
 	liveNodeAlloc           map[string]map[string]float64
-	nodeCapacityTimeline    []map[string]any
-	retiredServingWorkloads map[[2]string]map[string]any
+	nodeCapacityTimeline    []k8sclient.NodeCapacityPoint
+	retiredServingWorkloads map[[2]string]kueuev1beta2.Workload
 
 	evHeap               *minHeap[ScheduledWorkflow]
 	updHeap              *minHeap[ScheduledWorkflowUpdate]
@@ -149,7 +151,7 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 		speedup:                     opts.Speedup,
 		out:                         opts.Out,
 		liveNodeAlloc:               make(map[string]map[string]float64),
-		retiredServingWorkloads:     make(map[[2]string]map[string]any),
+		retiredServingWorkloads:     make(map[[2]string]kueuev1beta2.Workload),
 		initialWLByKey:              make(map[[2]string]InitialWorkloadPodGroup, len(bundle.InitialWorkloads)),
 		initialWLKeys:               make(map[[2]string]bool, len(bundle.InitialWorkloads)),
 		initialDepIncKeys:           make(map[OwnerKey]bool, len(bundle.InitialDeployments)),
@@ -195,9 +197,11 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 	}
 
 	for _, nDoc := range bundle.Nodes {
-		nName := asString(asMap(nDoc["metadata"])["name"])
-		if nAlloc := ExtractNodeAlloc(nDoc); nName != "" && len(nAlloc) > 0 {
-			s.liveNodeAlloc[nName] = nAlloc
+		if nDoc == nil {
+			continue
+		}
+		if nAlloc := ExtractNodeAlloc(nDoc); nDoc.Name != "" && len(nAlloc) > 0 {
+			s.liveNodeAlloc[nDoc.Name] = nAlloc
 		}
 	}
 
@@ -225,8 +229,8 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 			addStringSet(s.knownStandalonePodNamesByNS, w.Namespace, w.OwnerName)
 			for _, ps := range w.Pods {
 				addStringSet(s.knownStandalonePodNamesByNS, w.Namespace, ps.Name)
-				if ap := asString(asMap(ps.Manifest["metadata"])["name"]); ap != "" {
-					addStringSet(s.knownStandalonePodNamesByNS, w.Namespace, ap)
+				if ps.Manifest != nil && ps.Manifest.Name != "" {
+					addStringSet(s.knownStandalonePodNamesByNS, w.Namespace, ps.Manifest.Name)
 				}
 			}
 		}
@@ -253,15 +257,12 @@ func newSingleClusterReplayState(mgr *chamber.ChamberManager, bundle *ScenarioBu
 	s.cqToFlavors = qt.CQToFlavors
 	for _, ip := range bundle.InitialPods {
 		addStringSet(s.knownStandalonePodNamesByNS, ip.Namespace, ip.Name)
-		if ap := asString(asMap(ip.Manifest["metadata"])["name"]); ap != "" {
-			addStringSet(s.knownStandalonePodNamesByNS, ip.Namespace, ap)
+		if ip.Manifest != nil && ip.Manifest.Name != "" {
+			addStringSet(s.knownStandalonePodNamesByNS, ip.Namespace, ip.Manifest.Name)
 		}
 	}
 	for _, sw := range bundle.ScheduledWorkflows {
-		apN := asString(asMap(sw.Manifest["metadata"])["name"])
-		if apN == "" {
-			apN = sw.Name
-		}
+		apN, _ := appliedNameAndKind(sw.Manifest, sw.Name, sw.ObjectKind)
 		if sw.ObjectKind == "Deployment" {
 			addStringSet(s.knownDeployNamesByNS, sw.Namespace, apN)
 		} else if sw.ObjectKind == "Pod" {
@@ -495,7 +496,7 @@ func (s *singleClusterReplayState) reconcileVanishedUnseenWorkflows(ctx context.
 	limit := min(maxProbesPerPoll, len(cands))
 	for _, c := range cands[:limit] {
 		c.rec.LastProbeAt = now
-		if probeParentVanished(ctx, s.client, k8sclient.DefaultRequestOptions(), c.rec.APIVersion, c.rec.Kind, c.rec.Namespace, c.rec.AppliedName, c.rec.MemberPodNames) {
+		if probeParentVanished(ctx, s.client, false, 0, c.rec.APIVersion, c.rec.Kind, c.rec.Namespace, c.rec.AppliedName, c.rec.MemberPodNames) {
 			vKey := [2]string{c.rec.Namespace, vanishedSyntheticWLName(c.rec.Kind, c.rec.AppliedName, c.key.IncarnationIndex)}
 			s.everFinishedSchedWLs[vKey] = true
 			delete(s.submittedBatchRecords, c.key)
@@ -526,7 +527,7 @@ func (s *singleClusterReplayState) checkAndResubmitEvictedInitialWorkloads(ctx c
 			continue
 		}
 		it := *iwl.ResubmitItem
-		if err := s.client.SSAApplyDoc(ctx, it.Manifest, ""); err != nil {
+		if err := s.client.SSAApply(ctx, it.Manifest, ""); err != nil {
 			return err
 		}
 		resubApplied, resubKind := appliedNameAndKind(it.Manifest, it.Name, it.ObjectKind)
@@ -546,8 +547,12 @@ func (s *singleClusterReplayState) checkAndResubmitEvictedInitialWorkloads(ctx c
 			resubIncKey := OwnerKey{Namespace: it.Namespace, Kind: it.ObjectKind, Name: it.Name, IncarnationIndex: it.IncarnationIndex}
 			resubPreExisting := s.snapshotMatchingWLKeys(it.Namespace, resubKind, resubApplied)
 			s.preExistingWLByInc[resubIncKey] = resubPreExisting
+			resubAPIVersion := ""
+			if it.Manifest != nil {
+				resubAPIVersion = it.Manifest.GetAPIVersion()
+			}
 			s.submittedBatchRecords[resubIncKey] = &submittedBatchRecord{
-				APIVersion:        asString(it.Manifest["apiVersion"]),
+				APIVersion:        resubAPIVersion,
 				Kind:              resubKind,
 				Namespace:         it.Namespace,
 				AppliedName:       resubApplied,

@@ -20,57 +20,87 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func isManageJobsWithoutQueueName(kueueConfig map[string]any) bool {
-	b, ok := schema.AsBool(kueueConfig["manageJobsWithoutQueueName"])
+func isManageJobsWithoutQueueName(kueueConfig *unstructured.Unstructured) bool {
+	if kueueConfig == nil || kueueConfig.Object == nil {
+		return false
+	}
+	b, ok, _ := unstructured.NestedBool(kueueConfig.Object, "manageJobsWithoutQueueName")
 	return ok && b
 }
 
 var defaultUnmanagedNamespaces = schema.Contract.SystemNamespacesWithoutDefault()
 
-func namespaceLabels(ns string, namespacesByName map[string]map[string]any) map[string]string {
-	nsObj := namespacesByName[ns]
-	rawLabels := schema.AsMap(schema.AsMap(nsObj["metadata"])["labels"])
-	nsLabels := make(map[string]string, len(rawLabels)+1)
-	for k, v := range rawLabels {
-		nsLabels[k] = schema.AnyToString(v)
+func namespaceLabels(ns string, namespacesByName map[string]*corev1.Namespace) map[string]string {
+	var rawLabels map[string]string
+	if nsObj := namespacesByName[ns]; nsObj != nil {
+		rawLabels = nsObj.Labels
 	}
+	nsLabels := make(map[string]string, len(rawLabels)+1)
+	maps.Copy(nsLabels, rawLabels)
 	if _, ok := nsLabels["kubernetes.io/metadata.name"]; !ok {
 		nsLabels["kubernetes.io/metadata.name"] = ns
 	}
 	return nsLabels
 }
 
-func matchesLabelSelector(nsLabels map[string]string, selector map[string]any) bool {
-	ls := &metav1.LabelSelector{}
-	if matchLabels := schema.AsMap(selector["matchLabels"]); len(matchLabels) > 0 {
-		ls.MatchLabels = make(map[string]string, len(matchLabels))
-		for k, v := range matchLabels {
-			ls.MatchLabels[k] = schema.AnyToString(v)
-		}
+type rawLabelSelector struct {
+	MatchLabels      schema.FlexStringMap `json:"matchLabels"`
+	MatchExpressions []struct {
+		Key      string      `json:"key"`
+		Operator string      `json:"operator"`
+		Values   []rawScalar `json:"values"`
+	} `json:"matchExpressions"`
+}
+
+func extractManagedJobsNamespaceSelector(kueueConfig *unstructured.Unstructured) (*metav1.LabelSelector, bool) {
+	if kueueConfig == nil || kueueConfig.Object == nil {
+		return nil, false
 	}
-	if matchExprs := schema.AsSlice(selector["matchExpressions"]); len(matchExprs) > 0 {
-		ls.MatchExpressions = make([]metav1.LabelSelectorRequirement, 0, len(matchExprs))
-		for _, rawExpr := range matchExprs {
-			expr := schema.AsMap(rawExpr)
-			if expr == nil {
-				continue
-			}
+	raw, ok, err := unstructured.NestedMap(kueueConfig.Object, "managedJobsNamespaceSelector")
+	if err != nil || !ok {
+		return nil, false
+	}
+	if ls, err := schema.MapToTyped[metav1.LabelSelector](raw); err == nil && ls != nil {
+		return ls, true
+	}
+	rls, err := decodeViaJSON[rawLabelSelector](&unstructured.Unstructured{Object: raw})
+	if err != nil || rls == nil {
+		return &metav1.LabelSelector{}, true
+	}
+	ls := &metav1.LabelSelector{}
+	if len(rls.MatchLabels) > 0 {
+		ls.MatchLabels = map[string]string(rls.MatchLabels)
+	}
+	if len(rls.MatchExpressions) > 0 {
+		ls.MatchExpressions = make([]metav1.LabelSelectorRequirement, 0, len(rls.MatchExpressions))
+		for _, expr := range rls.MatchExpressions {
 			var vals []string
-			for _, rv := range schema.AsSlice(expr["values"]) {
-				vals = append(vals, schema.AnyToString(rv))
+			for _, v := range expr.Values {
+				vals = append(vals, string(v))
 			}
 			ls.MatchExpressions = append(ls.MatchExpressions, metav1.LabelSelectorRequirement{
-				Key:      schema.AsString(expr["key"]),
-				Operator: metav1.LabelSelectorOperator(schema.AsString(expr["operator"])),
+				Key:      expr.Key,
+				Operator: metav1.LabelSelectorOperator(expr.Operator),
 				Values:   vals,
 			})
 		}
+	}
+	return ls, true
+}
+
+func matchesLabelSelector(nsLabels map[string]string, ls *metav1.LabelSelector) bool {
+	if ls == nil {
+		ls = &metav1.LabelSelector{}
 	}
 	sel, err := metav1.LabelSelectorAsSelector(ls)
 	if err != nil {
@@ -79,19 +109,15 @@ func matchesLabelSelector(nsLabels map[string]string, selector map[string]any) b
 	return sel.Matches(labels.Set(nsLabels))
 }
 
-func isNamespaceKueueManaged(ns string, namespacesByName map[string]map[string]any, kueueConfig map[string]any) bool {
-	labels := namespaceLabels(ns, namespacesByName)
-	if kueueConfig != nil {
-		if rawSel, exists := kueueConfig["managedJobsNamespaceSelector"]; exists {
-			if sel := schema.AsMap(rawSel); sel != nil {
-				return matchesLabelSelector(labels, sel)
-			}
-		}
+func isNamespaceKueueManaged(ns string, namespacesByName map[string]*corev1.Namespace, kueueConfig *unstructured.Unstructured) bool {
+	nsLabels := namespaceLabels(ns, namespacesByName)
+	if sel, ok := extractManagedJobsNamespaceSelector(kueueConfig); ok {
+		return matchesLabelSelector(nsLabels, sel)
 	}
 	if defaultUnmanagedNamespaces[ns] {
 		return false
 	}
-	if labels["kueue.x-k8s.io/exclude"] == "true" {
+	if nsLabels["kueue.x-k8s.io/exclude"] == "true" {
 		return false
 	}
 	return true
@@ -100,8 +126,8 @@ func partitionAdmittedVsUnadmitted(
 	allIncarnations []*ParsedWorkload,
 	t0Epoch *float64,
 	manageJobsWithoutQueueName bool,
-	namespacesByName map[string]map[string]any,
-	kueueConfig map[string]any,
+	namespacesByName map[string]*corev1.Namespace,
+	kueueConfig *unstructured.Unstructured,
 ) ([]*ParsedWorkload, []*ParsedWorkload) {
 	var admittedAtStart []*ParsedWorkload
 	var unadmitted []*ParsedWorkload
@@ -164,33 +190,29 @@ type priorityValueMaps struct {
 }
 
 func parseWorkflows(
-	workflowEvents []map[string]any,
-	wpcByName map[string]map[string]any,
-	k8sPCByName map[string]map[string]any,
+	workflowEvents []schema.WorkflowEvent,
+	wpcByName map[string]*kueuev1beta2.WorkloadPriorityClass,
+	k8sPCByName map[string]*schedulingv1.PriorityClass,
 	execIndex *schema.ExecutionTimeIndex,
 	t0Epoch *float64,
-	kueueConfig map[string]any,
-	namespacesByName map[string]map[string]any,
+	kueueConfig *unstructured.Unstructured,
+	namespacesByName map[string]*corev1.Namespace,
 ) (priorityValueMaps, []*ParsedWorkload, []*ParsedWorkload, map[string]float64, []DeploymentUpdateEvent, error) {
 	prioMaps := priorityValueMaps{
 		wpc:      make(map[string]int, len(wpcByName)),
 		k8sPC:    make(map[string]int, len(k8sPCByName)),
 		combined: make(map[string]int, len(wpcByName)+len(k8sPCByName)),
 	}
-	k8sPCNames := make([]string, 0, len(k8sPCByName))
-	for pcName := range k8sPCByName {
-		k8sPCNames = append(k8sPCNames, pcName)
-	}
-	slices.Sort(k8sPCNames)
+	k8sPCNames := slices.Sorted(maps.Keys(k8sPCByName))
 	for _, pcName := range k8sPCNames {
 		pcObj := k8sPCByName[pcName]
 		v := 0
-		if n, ok := schema.AsInt(pcObj["value"]); ok {
-			v = n
+		if pcObj != nil {
+			v = int(pcObj.Value)
 		}
 		prioMaps.k8sPC[pcName] = v
 		prioMaps.combined[pcName] = v
-		if gd, ok := schema.AsBool(pcObj["globalDefault"]); ok && gd {
+		if pcObj != nil && pcObj.GlobalDefault {
 			// Match Kubernetes Priority admission plugin: when multiple PriorityClasses
 			// set globalDefault=true, pick the lowest numeric value (tie-break by name).
 			if prioMaps.globalDefaultName == "" || v < prioMaps.globalDefaultVal {
@@ -201,8 +223,8 @@ func parseWorkflows(
 	}
 	for wpcName, wpcObj := range wpcByName {
 		v := 0
-		if n, ok := schema.AsInt(wpcObj["value"]); ok {
-			v = n
+		if wpcObj != nil {
+			v = int(wpcObj.Value)
 		}
 		prioMaps.wpc[wpcName] = v
 		prioMaps.combined[wpcName] = v
@@ -210,8 +232,8 @@ func parseWorkflows(
 
 	manageJobsWithoutQueueName := isManageJobsWithoutQueueName(kueueConfig)
 
-	knownParents := schema.CollectKnownParentWorkflows(workflowEvents, "")
-	earliestAdmitByNS, err := schema.CollectNotAdmittedWorkflowAdmitEpochs(workflowEvents, knownParents, "", false)
+	knownParents := schema.CollectKnownParentWorkflowsFromEvents(workflowEvents, "")
+	earliestAdmitByNS, err := schema.CollectNotAdmittedWorkflowAdmitEpochsFromEvents(workflowEvents, knownParents, "", false)
 	if err != nil {
 		return priorityValueMaps{}, nil, nil, nil, nil, err
 	}
@@ -221,56 +243,56 @@ func parseWorkflows(
 	latestDepReplicas := make(map[schema.OwnerKindNameKey]int)
 
 	for _, ev := range workflowEvents {
-		evType := schema.AsString(ev["eventType"])
+		evType := ev.EventType
 		if evType != "New" && evType != "Update" && evType != "Deleted" && evType != "" {
 			continue
 		}
-		pl := schema.AsMap(ev["payload"])
-		obj := schema.AsMap(pl["object"])
-		if obj == nil {
-			obj = map[string]any{}
-		}
-		rawWLState := strings.TrimSpace(schema.AsString(ev["workloadState"]))
+		pl := ev.Payload
+		obj := pl.Object
+		rawWLState := strings.TrimSpace(ev.WorkloadState)
 		wlState := rawWLState
 		if wlState == "" {
-			if suspend, ok := schema.AsBool(schema.AsMap(obj["spec"])["suspend"]); ok && suspend {
-				wlState = "NotAdmitted"
+			if obj != nil {
+				if suspend, ok, _ := unstructured.NestedBool(obj.Object, "spec", "suspend"); ok && suspend {
+					wlState = "NotAdmitted"
+				} else {
+					wlState = "Admitted"
+				}
 			} else {
 				wlState = "Admitted"
 			}
 		}
-		kind := firstNonEmpty(pl["objectKind"], obj["kind"])
-		if kind == "" {
-			kind = "JobSet"
+		objKind, objName, objNS := "", "", ""
+		if obj != nil {
+			objKind = obj.GetKind()
+			objName = obj.GetName()
+			objNS = obj.GetNamespace()
 		}
-		meta := schema.AsMap(obj["metadata"])
-		wfName := firstNonEmpty(pl["name"], meta["name"])
-		wfNS := firstNonEmpty(pl["namespace"], meta["namespace"])
-		if wfNS == "" {
-			wfNS = "default"
-		}
+		kind := firstNonEmpty(pl.ObjectKind, objKind, "JobSet")
+		wfName := firstNonEmpty(pl.Name, objName)
+		wfNS := firstNonEmpty(pl.Namespace, objNS, "default")
 		if wfName == "" {
 			continue
 		}
 
-		isChild, parentJS := schema.IsChildWorkflowOwnedByTrackedParent(obj, kind, wfNS, knownParents)
+		isChild, parentJS := schema.IsChildWorkflowOwnedByTrackedParentObj(obj, kind, wfNS, knownParents)
 		if isChild {
 			continue
 		}
 
-		labels := maps.Clone(schema.AsMap(meta["labels"]))
-		if labels == nil {
-			labels = map[string]any{}
+		wfLabels := nestedScalarMap(obj, "metadata", "labels")
+		if wfLabels == nil {
+			wfLabels = map[string]string{}
 		}
-		annotations := maps.Clone(schema.AsMap(meta["annotations"]))
+		annotations := nestedScalarMap(obj, "metadata", "annotations")
 		if annotations == nil {
-			annotations = map[string]any{}
+			annotations = map[string]string{}
 		}
 		pgName := ""
 		if kind == "Pod" {
 			pgName = strings.TrimSpace(firstNonEmpty(
 				annotations["kueue.x-k8s.io/pod-group-name"],
-				labels["kueue.x-k8s.io/pod-group-name"],
+				wfLabels["kueue.x-k8s.io/pod-group-name"],
 			))
 		}
 
@@ -280,23 +302,18 @@ func parseWorkflows(
 				continue
 			}
 			var updTypes []string
-			for _, rawU := range schema.AsSlice(pl["updateTypes"]) {
-				if us := schema.AsString(rawU); us != "" && us != "StateTransition" {
+			for _, us := range pl.UpdateTypes {
+				if us != "" && us != "StateTransition" {
 					updTypes = append(updTypes, us)
 				}
 			}
-			rawNewRep := pl["replicas"]
-			if rawNewRep == nil {
-				rawNewRep = schema.AsMap(obj["spec"])["replicas"]
-			}
 			var newRep *int
-			if rawNewRep != nil {
-				if n, ok := schema.AsInt(rawNewRep); ok {
-					if n < 0 {
-						n = 0
-					}
-					newRep = &n
-				}
+			if pl.Replicas != nil {
+				n := max(0, int(*pl.Replicas))
+				newRep = &n
+			} else if n, ok := nestedInt(obj, "spec", "replicas"); ok {
+				n = max(0, n)
+				newRep = &n
 			}
 			var prevRep *int
 			if pr, ok := latestDepReplicas[wfKey]; ok {
@@ -338,7 +355,7 @@ func parseWorkflows(
 					event: DeploymentUpdateEvent{
 						Namespace:    wfNS,
 						Name:         wfName,
-						Epoch:        parseEpoch(ev["timestamp"]),
+						Epoch:        parseEpoch(ev.Timestamp),
 						UpdateTypes:  effTypes,
 						PrevReplicas: prevRep,
 						NewReplicas:  newRep,
@@ -350,19 +367,19 @@ func parseWorkflows(
 
 		if evType == "Deleted" {
 			delete(latestDepReplicas, wfKey)
-			handleWorkflowDeletedEvent(state, wfNS, kind, wfName, pgName, parseEpoch(ev["timestamp"]))
+			handleWorkflowDeletedEvent(state, wfNS, kind, wfName, pgName, parseEpoch(ev.Timestamp))
 			continue
 		}
 
-		if len(obj) == 0 {
+		if obj == nil || len(obj.Object) == 0 {
 			continue
 		}
 
-		evCreationEp := parseEpoch(pl["creationTime"])
+		evCreationEp := parseEpoch(pl.CreationTime)
 		if evCreationEp == nil || *evCreationEp == 0 {
-			evCreationEp = parseEpoch(meta["creationTimestamp"])
+			evCreationEp = parseEpoch(nestedString(obj, "metadata", "creationTimestamp"))
 		}
-		arrEpPtr := parseEpoch(ev["timestamp"])
+		arrEpPtr := parseEpoch(ev.Timestamp)
 		if arrEpPtr == nil || *arrEpPtr == 0 {
 			arrEpPtr = evCreationEp
 		}
@@ -374,15 +391,13 @@ func parseWorkflows(
 		}
 
 		lqName := firstNonEmpty(
-			pl["localQueueName"],
-			labels["kueue.x-k8s.io/queue-name"],
+			pl.LocalQueueName,
+			wfLabels["kueue.x-k8s.io/queue-name"],
 			annotations["kueue.x-k8s.io/queue-name"],
+			"<none>",
 		)
-		if lqName == "" {
-			lqName = "<none>"
-		}
-		pcName, pcVal, pcKind, pcExplicit := extractWorkflowPriority(obj, labels, annotations, prioMaps, kind)
-		podSetShapes := schema.ExtractWorkflowPodSetShapes(obj, kind)
+		pcName, pcVal, pcKind, pcExplicit := extractWorkflowPriority(obj, wfLabels, annotations, prioMaps, kind)
+		podSetShapes := schema.ExtractWorkflowPodSetShapes(obj.Object, kind)
 		totalPods, totalReqs, perPodReqs := schema.SummarizePodSetShapes(podSetShapes)
 		desiredReplicas, readyReplicas, perPodReqs := extractReplicaCounts(obj, pl, kind, perPodReqs)
 		annDur, wfTrueDur, wfMult, fallbackDur := extractDurationHints(obj)
@@ -391,7 +406,7 @@ func parseWorkflows(
 			if err := handlePodGroupMemberEvent(
 				state, execIndex, wfNS, wfName, pgName, wfKey, wlState, arrEp, evCreationEp,
 				lqName, pcName, pcVal, pcKind, pcExplicit, totalPods, totalReqs, perPodReqs, podSetShapes,
-				annotations, labels, annDur, wfTrueDur, wfMult, fallbackDur,
+				annotations, wfLabels, annDur, wfTrueDur, wfMult, fallbackDur,
 			); err != nil {
 				return priorityValueMaps{}, nil, nil, nil, nil, err
 			}
@@ -430,11 +445,11 @@ func parseWorkflows(
 			totalRequests:    totalReqs,
 			perPodRequests:   perPodReqs,
 			annotations:      annotations,
-			labels:           labels,
+			labels:           wfLabels,
 			incarnationIndex: incIdx,
 			podSetShapes:     podSetShapes,
 			creationEpoch:    evCreationEp,
-			hasKueueSignal:   schema.HasKueueQueueOrDomain(obj, lqCheck, true),
+			hasKueueSignal:   schema.HasKueueQueueOrDomain(obj.Object, lqCheck, true),
 			annDur:           annDur,
 			wfTrueDur:        wfTrueDur,
 			wfMult:           wfMult,

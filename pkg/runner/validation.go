@@ -19,8 +19,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -117,7 +123,7 @@ var (
 func overheadRuntimeClassName(overhead map[string]any) string {
 	norm := make(map[string]string, len(overhead))
 	for k, v := range overhead {
-		norm[k] = asString(v)
+		norm[k] = schema.FormatScalar(v)
 	}
 	raw, err := json.Marshal(norm)
 	if err != nil {
@@ -127,26 +133,23 @@ func overheadRuntimeClassName(overhead map[string]any) string {
 	return "kueue-optimizer-overhead-" + hex.EncodeToString(sum[:])[:8]
 }
 
-func requireEventEpoch(ev map[string]any, sourceFile string, eventIndex int) (float64, error) {
-	rawTS := strings.TrimSpace(asString(ev["timestamp"]))
-	if rawTS == "" {
+func requireEventEpoch(rawTS, sourceFile string, eventIndex int) (float64, error) {
+	trimmed := strings.TrimSpace(rawTS)
+	if trimmed == "" {
 		return 0, fmt.Errorf("%s event #%d: missing required 'timestamp' field.", sourceFile, eventIndex)
 	}
-	ep, ok, err := schema.ParseRFC3339Epoch(rawTS, true)
+	ep, ok, err := schema.ParseRFC3339Epoch(trimmed, true)
 	if err != nil {
-		return 0, fmt.Errorf("%s event #%d: invalid RFC3339 timestamp %q: %w", sourceFile, eventIndex, rawTS, err)
+		return 0, fmt.Errorf("%s event #%d: invalid RFC3339 timestamp %q: %w", sourceFile, eventIndex, trimmed, err)
 	}
 	if !ok {
-		return 0, fmt.Errorf("%s event #%d: invalid RFC3339 timestamp %q.", sourceFile, eventIndex, rawTS)
+		return 0, fmt.Errorf("%s event #%d: invalid RFC3339 timestamp %q.", sourceFile, eventIndex, trimmed)
 	}
 	return ep, nil
 }
 
-func parseOptionalEventEpoch(rawTS any, sourceFile string, eventIndex int, fieldName string) (*float64, error) {
-	if rawTS == nil {
-		return nil, nil
-	}
-	s := strings.TrimSpace(asString(rawTS))
+func parseOptionalEventEpoch(rawTS, sourceFile string, eventIndex int, fieldName string) (*float64, error) {
+	s := strings.TrimSpace(rawTS)
 	if s == "" {
 		return nil, nil
 	}
@@ -161,40 +164,37 @@ func parseOptionalEventEpoch(rawTS any, sourceFile string, eventIndex int, field
 }
 
 // ValidateWorkflowEvents validates workflow event payloads, GVK allowlists, DNS labels, and metadata consistency.
-func ValidateWorkflowEvents(workflowEvents []map[string]any, wfFile string) error {
+func ValidateWorkflowEvents(workflowEvents []schema.WorkflowEvent, wfFile string) error {
 	for idx, ev := range workflowEvents {
-		evType := asString(ev["eventType"])
+		evType := ev.EventType
 		if !schema.ContractEventTypes[evType] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow eventType %q; allowed: %v.",
 				wfFile, idx, evType, sortedMapKeys(schema.ContractEventTypes),
 			)
 		}
-		if rawState, has := ev["workloadState"]; has && rawState != nil && asString(rawState) != "" {
-			wlState := asString(rawState)
-			if !schema.ContractWorkloadStates[wlState] {
-				return fmt.Errorf(
-					"%s event #%d: disallowed workflow workloadState %q; allowed: %v.",
-					wfFile, idx, wlState, sortedMapKeys(schema.ContractWorkloadStates),
-				)
-			}
+		if ev.WorkloadState != "" && !schema.ContractWorkloadStates[ev.WorkloadState] {
+			return fmt.Errorf(
+				"%s event #%d: disallowed workflow workloadState %q; allowed: %v.",
+				wfFile, idx, ev.WorkloadState, sortedMapKeys(schema.ContractWorkloadStates),
+			)
 		}
-		pl := asMap(ev["payload"])
-		if pl == nil {
+		if !ev.HasPayload {
 			return fmt.Errorf("%s event #%d: missing or non-object 'payload'.", wfFile, idx)
 		}
-		kind := asString(pl["objectKind"])
+		pl := ev.Payload
+		kind := pl.ObjectKind
 		if !AllowedWorkflowKinds[kind] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow objectKind %q; allowed kinds: %v.",
 				wfFile, idx, kind, sortedMapKeys(AllowedWorkflowKinds),
 			)
 		}
-		wfName, err := schema.ValidateDNSSubdomain(asString(pl["name"]), fmt.Sprintf("%s event #%d payload.name", wfFile, idx))
+		wfName, err := schema.ValidateDNSSubdomain(pl.Name, fmt.Sprintf("%s event #%d payload.name", wfFile, idx))
 		if err != nil {
 			return err
 		}
-		rawNS := asString(pl["namespace"])
+		rawNS := pl.Namespace
 		if rawNS == "" {
 			rawNS = "default"
 		}
@@ -202,24 +202,22 @@ func ValidateWorkflowEvents(workflowEvents []map[string]any, wfFile string) erro
 		if err != nil {
 			return err
 		}
-		wfLQ := asString(pl["localQueueName"])
-		if wfLQ != "" {
-			if _, err := schema.ValidateDNSSubdomain(wfLQ, fmt.Sprintf("%s event #%d payload.localQueueName", wfFile, idx)); err != nil {
+		if pl.LocalQueueName != "" {
+			if _, err := schema.ValidateDNSSubdomain(pl.LocalQueueName, fmt.Sprintf("%s event #%d payload.localQueueName", wfFile, idx)); err != nil {
 				return err
 			}
 		}
-		if _, err := parseOptionalEventEpoch(pl["creationTime"], wfFile, idx, "payload.creationTime"); err != nil {
+		if _, err := parseOptionalEventEpoch(pl.CreationTime, wfFile, idx, "payload.creationTime"); err != nil {
 			return err
 		}
 
-		rawObjVal, hasObj := pl["object"]
-		if evType != "Deleted" || (hasObj && rawObjVal != nil) {
-			rawObj := asMap(rawObjVal)
-			if rawObj == nil {
+		if evType != "Deleted" || pl.Object != nil || pl.HasInvalidObject {
+			if pl.HasInvalidObject || pl.Object == nil || pl.Object.Object == nil {
 				return fmt.Errorf("%s event #%d: missing or non-object 'payload.object'.", wfFile, idx)
 			}
-			objAPIVer := asString(rawObj["apiVersion"])
-			objKind := asString(rawObj["kind"])
+			rawObj := pl.Object.Object
+			objAPIVer := schema.FormatScalar(rawObj["apiVersion"])
+			objKind := schema.FormatScalar(rawObj["kind"])
 			if objKind != kind {
 				return fmt.Errorf(
 					"%s event #%d: payload.objectKind %q does not match embedded object kind %q.",
@@ -232,15 +230,14 @@ func ValidateWorkflowEvents(workflowEvents []map[string]any, wfFile string) erro
 					wfFile, idx, objAPIVer, objKind,
 				)
 			}
-			if metaVal, hasMeta := rawObj["metadata"]; hasMeta && metaVal != nil && asMap(metaVal) == nil {
+			if metaVal, hasMeta := rawObj["metadata"]; hasMeta && metaVal != nil && schema.AsMap(metaVal) == nil {
 				return fmt.Errorf("%s event #%d: 'payload.object.metadata' must be a JSON object.", wfFile, idx)
 			}
-			if specVal, hasSpec := rawObj["spec"]; hasSpec && specVal != nil && asMap(specVal) == nil {
+			if specVal, hasSpec := rawObj["spec"]; hasSpec && specVal != nil && schema.AsMap(specVal) == nil {
 				return fmt.Errorf("%s event #%d: 'payload.object.spec' must be a JSON object.", wfFile, idx)
 			}
-			metaDict := asMap(rawObj["metadata"])
-			if metaDict != nil {
-				if rawMN := asString(metaDict["name"]); rawMN != "" {
+			if metaDict := schema.AsMap(rawObj["metadata"]); metaDict != nil {
+				if rawMN := schema.FormatScalar(metaDict["name"]); rawMN != "" {
 					metaName, err := schema.ValidateDNSSubdomain(rawMN, fmt.Sprintf("%s event #%d payload.object.metadata.name", wfFile, idx))
 					if err != nil {
 						return err
@@ -252,7 +249,7 @@ func ValidateWorkflowEvents(workflowEvents []map[string]any, wfFile string) erro
 						)
 					}
 				}
-				if rawMNS := asString(metaDict["namespace"]); rawMNS != "" {
+				if rawMNS := schema.FormatScalar(metaDict["namespace"]); rawMNS != "" {
 					metaNS, err := schema.ValidateDNSLabel(rawMNS, fmt.Sprintf("%s event #%d payload.object.metadata.namespace", wfFile, idx))
 					if err != nil {
 						return err
@@ -270,40 +267,81 @@ func ValidateWorkflowEvents(workflowEvents []map[string]any, wfFile string) erro
 	return nil
 }
 
-func cleanMetadata(meta map[string]any, keepAnnotations, copyMeta bool) map[string]any {
-	var cleaned map[string]any
-	if copyMeta {
-		cleaned = deepCopyMap(meta)
-	} else if meta != nil {
-		cleaned = copyStringAnyMap(meta)
+func cleanObjectMeta(meta *metav1.ObjectMeta, keepAnnotations bool) {
+	if meta == nil {
+		return
 	}
-	if cleaned == nil {
-		cleaned = map[string]any{}
+	meta.UID = ""
+	meta.ResourceVersion = ""
+	meta.CreationTimestamp = metav1.Time{}
+	meta.Generation = 0
+	meta.ManagedFields = nil
+	meta.SelfLink = "" //nolint:staticcheck // strip deprecated server-managed metadata for parity
+	meta.DeletionTimestamp = nil
+	meta.DeletionGracePeriodSeconds = nil
+	meta.Finalizers = nil
+	meta.OwnerReferences = nil
+	if !keepAnnotations {
+		meta.Annotations = nil
+	}
+}
+
+func normalizeMetadataStringMaps(meta map[string]any) {
+	if meta == nil {
+		return
+	}
+	for _, k := range []string{"labels", "annotations"} {
+		if m, ok := meta[k].(map[string]string); ok {
+			meta[k] = schema.AsMap(m)
+		}
+	}
+}
+
+func cleanMetadataMapInPlace(meta map[string]any, keepAnnotations bool) {
+	if meta == nil {
+		return
 	}
 	for _, k := range ServerMetadataFields {
-		delete(cleaned, k)
+		delete(meta, k)
 	}
 	if !keepAnnotations {
-		delete(cleaned, "annotations")
+		delete(meta, "annotations")
 	}
-	return cleaned
+	normalizeMetadataStringMaps(meta)
+}
+
+func cleanUnstructuredMetadata(u *unstructured.Unstructured, keepAnnotations bool) {
+	if u == nil {
+		return
+	}
+	u = ensureUnstructuredObject(u)
+	cleanMetadataMapInPlace(schema.EnsureMap(u.Object, "metadata"), keepAnnotations)
 }
 
 // ExtractNodeReadyStatus returns the Node's Ready condition status ("True", "False", "Unknown") or "".
-func ExtractNodeReadyStatus(nodeObj map[string]any) string {
-	return asString(schema.GetCondition(nodeObj, "Ready")["status"])
+func ExtractNodeReadyStatus(node *corev1.Node) string {
+	if node == nil {
+		return ""
+	}
+	for i := len(node.Status.Conditions) - 1; i >= 0; i-- {
+		if node.Status.Conditions[i].Type == corev1.NodeReady {
+			return string(node.Status.Conditions[i].Status)
+		}
+	}
+	return ""
 }
 
 // IsNodePayloadUnhealthy returns (isNotReady, hasNoExecuteTaint) for a Node object.
-func IsNodePayloadUnhealthy(nodeObj map[string]any) (bool, bool) {
-	readySt := ExtractNodeReadyStatus(nodeObj)
-	ann := asMap(asMap(nodeObj["metadata"])["annotations"])
-	explicitFailed := strings.ToLower(asString(ann["kueue-optimizer.gke.io/node-failed"])) == "true"
-	isNotReady := explicitFailed || readySt == "False" || readySt == "Unknown"
+func IsNodePayloadUnhealthy(node *corev1.Node) (bool, bool) {
+	if node == nil {
+		return false, false
+	}
+	readySt := ExtractNodeReadyStatus(node)
+	explicitFailed := strings.ToLower(node.Annotations["kueue-optimizer.gke.io/node-failed"]) == "true"
+	isNotReady := explicitFailed || readySt == string(corev1.ConditionFalse) || readySt == string(corev1.ConditionUnknown)
 	hasNoExec := false
-	for _, item := range asSlice(asMap(nodeObj["spec"])["taints"]) {
-		t := asMap(item)
-		if t != nil && asString(t["effect"]) == "NoExecute" {
+	for _, t := range node.Spec.Taints {
+		if t.Effect == corev1.TaintEffectNoExecute {
 			hasNoExec = true
 			break
 		}
@@ -312,55 +350,57 @@ func IsNodePayloadUnhealthy(nodeObj map[string]any) (bool, bool) {
 }
 
 // PrepareNodeManifest prepares a scraped v1/Node manifest so KWOK initializes it with exact scraped capacity.
-func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
-	node := deepCopyMap(nodeObj)
-	if node == nil {
-		node = map[string]any{}
+func PrepareNodeManifest(nodeObj *corev1.Node, nodeIdx int) *corev1.Node {
+	var node *corev1.Node
+	if nodeObj != nil {
+		node = nodeObj.DeepCopy()
+	} else {
+		node = &corev1.Node{}
 	}
-	meta := cleanMetadata(asMap(node["metadata"]), true, false)
-	name := asString(meta["name"])
-	if name == "" {
-		name = fmt.Sprintf("kwok-node-%d", nodeIdx)
+	isNotReady, _ := IsNodePayloadUnhealthy(node)
+	cleanObjectMeta(&node.ObjectMeta, true)
+	if node.Name == "" {
+		node.Name = fmt.Sprintf("kwok-node-%d", nodeIdx)
 	}
-	meta["name"] = name
 
-	labels := copyStringAnyMap(asMap(meta["labels"]))
+	labels := copyStringMap(node.Labels)
 	setDefault := func(k, v string) {
 		if _, ok := labels[k]; !ok {
 			labels[k] = v
 		}
 	}
 	setDefault("type", "kwok")
-	hostnameLabel := name
+	hostnameLabel := node.Name
 	if len(hostnameLabel) > 63 {
-		hostnameLabel = schema.SanitizeK8sName(name, 63)
+		hostnameLabel = schema.SanitizeK8sName(node.Name, 63)
 	}
 	setDefault("kubernetes.io/hostname", hostnameLabel)
 	setDefault("kubernetes.io/os", "linux")
 	setDefault("kubernetes.io/arch", "amd64")
 	setDefault("kubernetes.io/role", "agent")
 	setDefault("node-role.kubernetes.io/agent", "")
-	meta["labels"] = labels
+	node.Labels = labels
 
-	st := asMap(node["status"])
-	var alloc map[string]any
-	if st != nil && len(asMap(st["allocatable"])) > 0 {
-		alloc = copyStringAnyMap(asMap(st["allocatable"]))
-	} else if st != nil && len(asMap(st["capacity"])) > 0 {
-		alloc = copyStringAnyMap(asMap(st["capacity"]))
+	var alloc corev1.ResourceList
+	if len(node.Status.Allocatable) > 0 {
+		alloc = node.Status.Allocatable.DeepCopy()
+	} else if len(node.Status.Capacity) > 0 {
+		alloc = node.Status.Capacity.DeepCopy()
 	} else {
-		alloc = map[string]any{"cpu": "4", "memory": "16Gi", "pods": "110"}
+		alloc = corev1.ResourceList{
+			corev1.ResourceCPU:    resource.MustParse("4"),
+			corev1.ResourceMemory: resource.MustParse("16Gi"),
+			corev1.ResourcePods:   resource.MustParse("110"),
+		}
 	}
-	var capMap map[string]any
-	if st != nil && len(asMap(st["capacity"])) > 0 {
-		capMap = copyStringAnyMap(asMap(st["capacity"]))
+	var capMap corev1.ResourceList
+	if len(node.Status.Capacity) > 0 {
+		capMap = node.Status.Capacity.DeepCopy()
 	} else {
-		capMap = copyStringAnyMap(alloc)
+		capMap = alloc.DeepCopy()
 	}
 
-	isNotReady, _ := IsNodePayloadUnhealthy(node)
-
-	annotations := copyStringAnyMap(asMap(meta["annotations"]))
+	annotations := copyStringMap(node.Annotations)
 	annotations["kwok.x-k8s.io/node"] = "fake"
 	annotations["node.alpha.kubernetes.io/ttl"] = "0"
 	if isNotReady {
@@ -368,29 +408,33 @@ func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
 	} else {
 		delete(annotations, "kueue-optimizer.gke.io/node-failed")
 	}
-	for _, pair := range [][2]string{
-		{"cpu", "kueue-optimizer.gke.io/node-cpu"},
-		{"memory", "kueue-optimizer.gke.io/node-memory"},
-		{"pods", "kueue-optimizer.gke.io/node-pods"},
+	for _, pair := range []struct {
+		res corev1.ResourceName
+		ann string
+	}{
+		{corev1.ResourceCPU, "kueue-optimizer.gke.io/node-cpu"},
+		{corev1.ResourceMemory, "kueue-optimizer.gke.io/node-memory"},
+		{corev1.ResourcePods, "kueue-optimizer.gke.io/node-pods"},
 	} {
-		if v, ok := alloc[pair[0]]; ok {
-			annotations[pair[1]] = asString(v)
+		if v, ok := alloc[pair.res]; ok {
+			annotations[pair.ann] = v.String()
 		} else {
-			delete(annotations, pair[1])
+			delete(annotations, pair.ann)
 		}
 	}
 
 	type accelCandidate struct {
 		priority int
 		key      string
-		val      any
+		val      resource.Quantity
 	}
 	var accelCandidates []accelCandidate
-	for rKey, rVal := range alloc {
+	for rName, rVal := range alloc {
+		rKey := string(rName)
 		if schema.IsNonAccelResource(rKey) {
 			continue
 		}
-		if schema.ParseK8sQuantity(rVal, rKey) <= 0 {
+		if schema.QuantityToStandardFloat(rVal, rKey) <= 0 {
 			continue
 		}
 		prio := 1
@@ -412,21 +456,27 @@ func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
 		})
 		chosenAccelKey = accelCandidates[0].key
 		annotations["kueue-optimizer.gke.io/node-accel-resource"] = chosenAccelKey
-		annotations["kueue-optimizer.gke.io/node-accel-count"] = asString(accelCandidates[0].val)
+		annotations["kueue-optimizer.gke.io/node-accel-count"] = accelCandidates[0].val.String()
 	} else {
 		delete(annotations, "kueue-optimizer.gke.io/node-accel-resource")
 		delete(annotations, "kueue-optimizer.gke.io/node-accel-count")
 	}
 
+	allocKeys := make([]string, 0, len(alloc))
+	for rName := range alloc {
+		allocKeys = append(allocKeys, string(rName))
+	}
+	slices.Sort(allocKeys)
 	extraResources := map[string]string{}
-	for _, rKey := range sortedMapKeys(alloc) {
+	for _, rKey := range allocKeys {
 		if rKey == "cpu" || rKey == "memory" || rKey == "pods" || rKey == chosenAccelKey {
 			continue
 		}
-		if schema.ParseK8sQuantity(alloc[rKey], rKey) <= 0 {
+		q := alloc[corev1.ResourceName(rKey)]
+		if schema.QuantityToStandardFloat(q, rKey) <= 0 {
 			continue
 		}
-		extraResources[rKey] = asString(alloc[rKey])
+		extraResources[rKey] = q.String()
 	}
 	if len(extraResources) > 0 {
 		rawExtra, err := json.Marshal(extraResources)
@@ -437,10 +487,9 @@ func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
 	} else {
 		delete(annotations, "kueue-optimizer.gke.io/node-extra-resources")
 	}
-	meta["annotations"] = annotations
+	node.Annotations = annotations
 
-	spec := copyStringAnyMap(asMap(node["spec"]))
-	if asString(spec["podCIDR"]) == "" {
+	if node.Spec.PodCIDR == "" {
 		blk := nodeIdx / 256
 		octet2 := 100 + blk
 		if blk >= 156 {
@@ -448,30 +497,24 @@ func PrepareNodeManifest(nodeObj map[string]any, nodeIdx int) map[string]any {
 		}
 		octet3 := nodeIdx % 256
 		cidr := fmt.Sprintf("10.%d.%d.0/24", octet2, octet3)
-		spec["podCIDR"] = cidr
-		spec["podCIDRs"] = []any{cidr}
+		node.Spec.PodCIDR = cidr
+		node.Spec.PodCIDRs = []string{cidr}
 	}
 
-	var nodeInfo any
-	if st != nil && st["nodeInfo"] != nil {
-		nodeInfo = st["nodeInfo"]
-	} else {
-		nodeInfo = map[string]any{
-			"architecture":     "amd64",
-			"kubeProxyVersion": "fake",
-			"kubeletVersion":   "fake",
-			"operatingSystem":  "linux",
+	nodeInfo := node.Status.NodeInfo
+	if nodeInfo == (corev1.NodeSystemInfo{}) {
+		nodeInfo = corev1.NodeSystemInfo{
+			Architecture:     "amd64",
+			KubeProxyVersion: "fake",
+			KubeletVersion:   "fake",
+			OperatingSystem:  "linux",
 		}
 	}
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata":   meta,
-		"spec":       spec,
-		"status": map[string]any{
-			"allocatable": alloc,
-			"capacity":    capMap,
-			"nodeInfo":    nodeInfo,
-		},
+	node.TypeMeta = metav1.TypeMeta{APIVersion: "v1", Kind: "Node"}
+	node.Status = corev1.NodeStatus{
+		Allocatable: alloc,
+		Capacity:    capMap,
+		NodeInfo:    nodeInfo,
 	}
+	return node
 }

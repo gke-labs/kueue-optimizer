@@ -18,24 +18,31 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 // extractCQResourceGroupFlavors extracts coveredResource -> flavor names and an ordered deduplicated
-// list of all flavor names referenced by cqDoc.spec.resourceGroups.
-func extractCQResourceGroupFlavors(cqDoc map[string]any) (map[string][]string, []string) {
+// list of all flavor names referenced by cq.Spec.ResourceGroups.
+func extractCQResourceGroupFlavors(cq *kueuev1beta2.ClusterQueue) (map[string][]string, []string) {
 	coveredToFlavors := make(map[string][]string)
+	if cq == nil {
+		return coveredToFlavors, nil
+	}
 	var allFlavors []string
 	seen := make(map[string]bool)
-	for _, rawRG := range asSlice(asMap(cqDoc["spec"])["resourceGroups"]) {
-		rg := asMap(rawRG)
-		if rg == nil {
-			continue
-		}
+	for _, rg := range cq.Spec.ResourceGroups {
 		var flvs []string
-		for _, rawF := range asSlice(rg["flavors"]) {
-			if fn := asString(asMap(rawF)["name"]); fn != "" {
+		for _, f := range rg.Flavors {
+			if fn := string(f.Name); fn != "" {
 				flvs = append(flvs, fn)
 				if !seen[fn] {
 					seen[fn] = true
@@ -43,37 +50,32 @@ func extractCQResourceGroupFlavors(cqDoc map[string]any) (map[string][]string, [
 				}
 			}
 		}
-		for _, rawCR := range asSlice(rg["coveredResources"]) {
-			if cr := asString(rawCR); cr != "" {
-				coveredToFlavors[cr] = flvs
+		for _, cr := range rg.CoveredResources {
+			if name := string(cr); name != "" {
+				coveredToFlavors[name] = flvs
 			}
 		}
 	}
 	return coveredToFlavors, allFlavors
 }
 
-// flavorFitsNode reports whether flvDoc's nodeLabels match nodeDoc (when non-nil) and flvDoc's
+// flavorFitsNode reports whether flv's nodeLabels match node (when non-nil) and flv's
 // nodeTaints are tolerated by podSpec (when non-nil).
-func flavorFitsNode(nodeDoc, flvDoc, podSpec map[string]any) bool {
-	if flvDoc == nil {
+func flavorFitsNode(node *corev1.Node, flv *kueuev1beta2.ResourceFlavor, podSpec *corev1.PodSpec) bool {
+	if flv == nil {
 		return true
 	}
-	flvSpec := asMap(flvDoc["spec"])
-	if nodeDoc != nil {
-		required := asMap(flvSpec["nodeLabels"])
-		if len(required) > 0 {
-			nodeLabels := asMap(asMap(nodeDoc["metadata"])["labels"])
-			for k, v := range required {
-				nv, exists := nodeLabels[k]
-				if !exists || asString(nv) != asString(v) {
-					return false
-				}
+	if node != nil && len(flv.Spec.NodeLabels) > 0 {
+		for k, v := range flv.Spec.NodeLabels {
+			nv, exists := node.Labels[k]
+			if !exists || nv != v {
+				return false
 			}
 		}
 	}
 	if podSpec != nil {
-		for _, rawT := range asSlice(flvSpec["nodeTaints"]) {
-			if t := asMap(rawT); t != nil && !PodToleratesTaint(podSpec, t, false) {
+		for i := range flv.Spec.NodeTaints {
+			if !PodToleratesTaint(podSpec, &flv.Spec.NodeTaints[i], false) {
 				return false
 			}
 		}
@@ -81,8 +83,8 @@ func flavorFitsNode(nodeDoc, flvDoc, podSpec map[string]any) bool {
 	return true
 }
 
-func nodeMatchesFlavor(nodeDoc, flvDoc map[string]any) bool {
-	return flavorFitsNode(nodeDoc, flvDoc, nil)
+func nodeMatchesFlavor(node *corev1.Node, flv *kueuev1beta2.ResourceFlavor) bool {
+	return flavorFitsNode(node, flv, nil)
 }
 
 func formatRequestQuantities(parsed map[string]float64) map[string]string {
@@ -129,11 +131,14 @@ func formatRequestQuantities(parsed map[string]float64) map[string]string {
 	return out
 }
 
-func extractTopologyLevels(topoDoc map[string]any) []string {
+func extractTopologyLevels(topo *kueuev1beta2.Topology) []string {
+	if topo == nil {
+		return nil
+	}
 	var levels []string
-	for _, lvItem := range asSlice(asMap(topoDoc["spec"])["levels"]) {
-		if nl := asString(asMap(lvItem)["nodeLabel"]); nl != "" {
-			levels = append(levels, nl)
+	for _, lv := range topo.Spec.Levels {
+		if lv.NodeLabel != "" {
+			levels = append(levels, lv.NodeLabel)
 		}
 	}
 	return levels
@@ -166,7 +171,7 @@ func selectTargetResources(reqs map[string]string, coveredToFlavors map[string][
 }
 
 type psaEntryResult struct {
-	PSA          map[string]any
+	PSA          kueuev1beta2.PodSetAssignment
 	AssignedFlvs map[string]bool
 	TASTopology  string
 }
@@ -178,14 +183,14 @@ func buildPodSetAssignmentEntry(
 	reqs map[string]string,
 	coveredToFlavors map[string][]string,
 	allCQFlavors []string,
-	flavorsByName map[string]map[string]any,
-	sampleNode map[string]any,
-	podSpec map[string]any,
+	flavorsByName map[string]*kueuev1beta2.ResourceFlavor,
+	sampleNode *corev1.Node,
+	podSpec *corev1.PodSpec,
 	pickScraped func(rk string, cands []string) string,
 ) psaEntryResult {
-	flavorsMap := make(map[string]any, len(targetResources))
+	flavorsMap := make(map[corev1.ResourceName]kueuev1beta2.ResourceFlavorReference, len(targetResources))
 	assignedFlvs := make(map[string]bool, len(targetResources))
-	resourceUsage := make(map[string]any, len(targetResources))
+	resourceUsage := make(corev1.ResourceList, len(targetResources))
 	tasTopology := ""
 
 	for _, rk := range targetResources {
@@ -212,26 +217,31 @@ func buildPodSetAssignmentEntry(
 				}
 			}
 		}
-		flavorsMap[rk] = flvName
+		rn := corev1.ResourceName(rk)
+		flavorsMap[rn] = kueuev1beta2.ResourceFlavorReference(flvName)
 		assignedFlvs[flvName] = true
 		rawQty := reqs[rk]
 		if rawQty == "" {
 			rawQty = "0"
 		}
-		resourceUsage[rk] = schema.MultiplyK8sQuantityExact(rawQty, count, rk)
+		if qty, err := resource.ParseQuantity(schema.MultiplyK8sQuantityExact(rawQty, count, rk)); err == nil {
+			resourceUsage[rn] = qty
+		} else {
+			resourceUsage[rn] = *resource.NewQuantity(0, resource.DecimalSI)
+		}
 		if tasTopology == "" {
-			if flvDoc := flavorsByName[flvName]; flvDoc != nil {
-				tasTopology = asString(asMap(flvDoc["spec"])["topologyName"])
+			if flvDoc := flavorsByName[flvName]; flvDoc != nil && flvDoc.Spec.TopologyName != nil {
+				tasTopology = string(*flvDoc.Spec.TopologyName)
 			}
 		}
 	}
 
 	return psaEntryResult{
-		PSA: map[string]any{
-			"name":          name,
-			"count":         count,
-			"flavors":       flavorsMap,
-			"resourceUsage": resourceUsage,
+		PSA: kueuev1beta2.PodSetAssignment{
+			Name:          kueuev1beta2.PodSetReference(name),
+			Count:         ptr.To(int32(count)),
+			Flavors:       flavorsMap,
+			ResourceUsage: resourceUsage,
 		},
 		AssignedFlvs: assignedFlvs,
 		TASTopology:  tasTopology,
@@ -240,43 +250,50 @@ func buildPodSetAssignmentEntry(
 
 func buildPreAdmittedWorkloadStatus(
 	clusterQueue string,
-	podSetAssignments []any,
+	podSetAssignments []kueuev1beta2.PodSetAssignment,
 	ts, admittedMsg string,
 	admissionChecks []string,
 	checkMsg string,
-) map[string]any {
-	cond := func(condType, reason, msg string) map[string]any {
-		return map[string]any{
-			"type":               condType,
-			"status":             "True",
-			"reason":             reason,
-			"message":            msg,
-			"lastTransitionTime": ts,
-			"observedGeneration": 1,
+) kueuev1beta2.WorkloadStatus {
+	var transitionTime metav1.Time
+	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(ts)); err == nil {
+		transitionTime = metav1.NewTime(parsed.UTC())
+	}
+	cond := func(condType, reason, msg string) metav1.Condition {
+		return metav1.Condition{
+			Type:               condType,
+			Status:             metav1.ConditionTrue,
+			Reason:             reason,
+			Message:            msg,
+			LastTransitionTime: transitionTime,
+			ObservedGeneration: 1,
 		}
 	}
-	statusDoc := map[string]any{
-		"admission": map[string]any{
-			"clusterQueue":      clusterQueue,
-			"podSetAssignments": podSetAssignments,
+	if podSetAssignments == nil {
+		podSetAssignments = []kueuev1beta2.PodSetAssignment{}
+	}
+	statusDoc := kueuev1beta2.WorkloadStatus{
+		Admission: &kueuev1beta2.Admission{
+			ClusterQueue:      kueuev1beta2.ClusterQueueReference(clusterQueue),
+			PodSetAssignments: podSetAssignments,
 		},
-		"conditions": []any{
-			cond("QuotaReserved", "QuotaReserved", admittedMsg),
-			cond("Admitted", "Admitted", admittedMsg),
-			cond("PodsReady", "Started", "All pods reached readiness and the workload is running"),
+		Conditions: []metav1.Condition{
+			cond(kueuev1beta2.WorkloadQuotaReserved, "QuotaReserved", admittedMsg),
+			cond(kueuev1beta2.WorkloadAdmitted, "Admitted", admittedMsg),
+			cond(kueuev1beta2.WorkloadPodsReady, "Started", "All pods reached readiness and the workload is running"),
 		},
 	}
 	if len(admissionChecks) > 0 {
-		acList := make([]any, 0, len(admissionChecks))
+		acList := make([]kueuev1beta2.AdmissionCheckState, 0, len(admissionChecks))
 		for _, acName := range admissionChecks {
-			acList = append(acList, map[string]any{
-				"name":               acName,
-				"state":              "Ready",
-				"lastTransitionTime": ts,
-				"message":            checkMsg,
+			acList = append(acList, kueuev1beta2.AdmissionCheckState{
+				Name:               kueuev1beta2.AdmissionCheckReference(acName),
+				State:              kueuev1beta2.CheckStateReady,
+				LastTransitionTime: transitionTime,
+				Message:            checkMsg,
 			})
 		}
-		statusDoc["admissionChecks"] = acList
+		statusDoc.AdmissionChecks = acList
 	}
 	return statusDoc
 }

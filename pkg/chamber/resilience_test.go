@@ -43,6 +43,8 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -645,8 +647,8 @@ func TestPrepareExtensionImagesBeforeDeployAndRegistryMemoryUsageError(t *testin
 
 	extOK := &ChamberExtension{
 		Name: "ext-local",
-		HostDocs: []map[string]any{
-			{
+		HostDocs: []*unstructured.Unstructured{
+			{Object: map[string]any{
 				"apiVersion": "apps/v1",
 				"kind":       "Deployment",
 				"metadata":   map[string]any{"name": "ext-ctrl"},
@@ -660,7 +662,7 @@ func TestPrepareExtensionImagesBeforeDeployAndRegistryMemoryUsageError(t *testin
 						},
 					},
 				},
-			},
+			}},
 		},
 		OverriddenContainers: map[[2]string]bool{},
 	}
@@ -693,8 +695,8 @@ func TestPrepareExtensionImagesBeforeDeployAndRegistryMemoryUsageError(t *testin
 	// imagePullPolicy=Never with missing local image must fail fast.
 	extNever := &ChamberExtension{
 		Name: "ext-never",
-		HostDocs: []map[string]any{
-			{
+		HostDocs: []*unstructured.Unstructured{
+			{Object: map[string]any{
 				"apiVersion": "apps/v1",
 				"kind":       "Deployment",
 				"metadata":   map[string]any{"name": "ext-ctrl"},
@@ -707,7 +709,7 @@ func TestPrepareExtensionImagesBeforeDeployAndRegistryMemoryUsageError(t *testin
 						},
 					},
 				},
-			},
+			}},
 		},
 		OverriddenContainers: map[[2]string]bool{},
 	}
@@ -1018,19 +1020,13 @@ func TestQueryClusterStatusDeadWorkerFastFail404AndMidQueryWatchFallback(t *test
 		}
 		return false, nil, nil
 	})
+	kueueCS := kueuefake.NewSimpleClientset(&kueuev1beta2.ClusterQueue{
+		ObjectMeta: metav1.ObjectMeta{Name: "cq-cached"},
+		Status:     kueuev1beta2.ClusterQueueStatus{AdmittedWorkloads: 2},
+	})
 	scheme := k8sruntime.NewScheme()
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{
-		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
-		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
-	},
-		&unstructured.Unstructured{Object: map[string]any{
-			"apiVersion": "kueue.x-k8s.io/v1beta2",
-			"kind":       "ClusterQueue",
-			"metadata":   map[string]any{"name": "cq-cached"},
-			"status":     map[string]any{"admittedWorkloads": int64(2)},
-		}},
-	)
-	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, dyn, false)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[k8sschema.GroupVersionResource]string{})
+	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, kueueCS, dyn, false)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("wc.Start: %v", err)
 	}
@@ -1044,7 +1040,7 @@ func TestQueryClusterStatusDeadWorkerFastFail404AndMidQueryWatchFallback(t *test
 			// Watch cache goes unhealthy mid-query right after Step 1 (ClusterQueues) succeeded!
 			blockReopen.Store(true)
 			wc.MarkUnhealthy()
-			_, _ = w.Write([]byte(`{"items":[]}`))
+			_, _ = w.Write([]byte(`{"apiVersion":"jobset.x-k8s.io/v1alpha2","kind":"JobSetList","items":[]}`))
 		case strings.Contains(r.URL.Path, "workloads"):
 			_, _ = w.Write([]byte(`{"items":[{"metadata":{"name":"wl-live","namespace":"default"},"status":{"conditions":[{"type":"Admitted","status":"True"}]}}]}`))
 		case strings.Contains(r.URL.Path, "/pods"):
@@ -1189,7 +1185,7 @@ func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *
 	disconnSnap := queryClusterStatusCore(ctx, disconnMgr, clusterStatusQuerySpec{
 		IncludeWorkloads:   true,
 		IncludePods:        true,
-		PreloadedWorkloads: []map[string]any{},
+		PreloadedWorkloads: []*kueuev1beta2.Workload{},
 		FastFail:           true,
 	})
 	if disconnSnap.Reachable {
@@ -1219,7 +1215,7 @@ func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *
 	snap404 := queryClusterStatusCore(ctx, mgr404, clusterStatusQuerySpec{
 		IncludeWorkloads:   true,
 		IncludePods:        true,
-		PreloadedWorkloads: []map[string]any{},
+		PreloadedWorkloads: []*kueuev1beta2.Workload{},
 		FastFail:           true,
 		RequestTimeout:     500 * time.Millisecond,
 	})
@@ -1230,7 +1226,7 @@ func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *
 	// Manager lightweight query with ONLY PreloadedWorkloads (needsLive == false) stays Reachable=true.
 	mgrPreSnap := queryClusterStatusCore(ctx, disconnMgr, clusterStatusQuerySpec{
 		IncludeWorkloads:   true,
-		PreloadedWorkloads: []map[string]any{},
+		PreloadedWorkloads: []*kueuev1beta2.Workload{},
 	})
 	if !mgrPreSnap.Reachable {
 		t.Errorf("preloaded-only query (no live steps requested) expected Reachable=true")
@@ -1917,11 +1913,10 @@ func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 	}
 	foundWPCDesc := false
 	for _, d := range crdDocs {
-		meta, _ := d["metadata"].(map[string]any)
-		if meta["name"] != "workloadpriorityclasses.kueue.x-k8s.io" {
+		if d.GetName() != "workloadpriorityclasses.kueue.x-k8s.io" {
 			continue
 		}
-		versions := d["spec"].(map[string]any)["versions"].([]any)
+		versions := d.Object["spec"].(map[string]any)["versions"].([]any)
 		vProps := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)["properties"].(map[string]any)
 		if dp, ok := vProps["description"].(map[string]any); ok && dp["type"] == "string" {
 			foundWPCDesc = true
@@ -1940,7 +1935,7 @@ func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 			muClean.Lock()
 			getPaths = append(getPaths, r.URL.Path)
 			muClean.Unlock()
-			_, _ = w.Write([]byte(`{"items":[]}`))
+			writeEmptyK8sList(w, r.URL.Path)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -1981,7 +1976,7 @@ func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 		k8sclient.WorkloadV1Beta2GVR:     "WorkloadList",
 		k8sclient.ClusterQueueV1Beta2GVR: "ClusterQueueList",
 	})
-	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, dynWC, false)
+	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, kueuefake.NewSimpleClientset(), dynWC, false)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("wc.Start: %v", err)
 	}
@@ -2052,7 +2047,7 @@ func TestPass8RestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
 		return true, watch.NewFake(), nil
 	})
 
-	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, dynWC, false)
+	wc := k8sclient.NewClusterWatchCacheFromClients(csWC, kueuefake.NewSimpleClientset(), dynWC, false)
 	if err := wc.Start(ctx, 5*time.Second); err != nil {
 		t.Fatalf("wc.Start: %v", err)
 	}

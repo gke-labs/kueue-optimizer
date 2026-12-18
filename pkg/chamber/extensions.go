@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -211,13 +212,13 @@ type VirtualWebhookService struct {
 type ChamberExtension struct {
 	Name                   string
 	SourcePath             string
-	CRDDocs                []map[string]any
+	CRDDocs                []*unstructured.Unstructured
 	CRDNames               []string
-	BootstrapManifestDocs  []map[string]any
-	ManifestDocs           []map[string]any
+	BootstrapManifestDocs  []*unstructured.Unstructured
+	ManifestDocs           []*unstructured.Unstructured
 	AdmissionCheckNames    []string
 	VirtualWebhookServices []VirtualWebhookService
-	HostDocs               []map[string]any
+	HostDocs               []*unstructured.Unstructured
 	DeploymentNames        []string
 	ServiceNames           []string
 	AdmissionCheckPolicy   ExtensionAdmissionCheckPolicy
@@ -287,10 +288,10 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 	}
 	crdNames := make([]string, 0, len(crdDocs))
 	for _, d := range crdDocs {
-		if schema.AsString(d["kind"]) != "CustomResourceDefinition" {
-			return nil, fmt.Errorf("extension %q: spec.crds must contain only CustomResourceDefinition objects (got %q)", extName, schema.AnyToString(d["kind"]))
+		if d.GetKind() != "CustomResourceDefinition" {
+			return nil, fmt.Errorf("extension %q: spec.crds must contain only CustomResourceDefinition objects (got %q)", extName, schema.FormatScalar(d.Object["kind"]))
 		}
-		crdName, err := schema.ValidateDNSSubdomain(schema.MetaName(d), fmt.Sprintf("extension '%s' CRD metadata.name", extName))
+		crdName, err := schema.ValidateDNSSubdomain(d.GetName(), fmt.Sprintf("extension '%s' CRD metadata.name", extName))
 		if err != nil {
 			return nil, err
 		}
@@ -306,7 +307,7 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 		return nil, err
 	}
 
-	allVirtualDocs := make([]map[string]any, 0, len(bootstrapDocs)+len(manifestDocs))
+	allVirtualDocs := make([]*unstructured.Unstructured, 0, len(bootstrapDocs)+len(manifestDocs))
 	allVirtualDocs = append(allVirtualDocs, bootstrapDocs...)
 	allVirtualDocs = append(allVirtualDocs, manifestDocs...)
 
@@ -315,14 +316,15 @@ func LoadChamberExtension(rawPath string) (*ChamberExtension, error) {
 	definedSet := map[DefinedAdmissionCheck]bool{}
 	var definedChecks []DefinedAdmissionCheck
 	for _, d := range allVirtualDocs {
-		if schema.AsString(d["kind"]) != "AdmissionCheck" {
+		if d.GetKind() != "AdmissionCheck" {
 			continue
 		}
-		acName, err := schema.ValidateDNSSubdomain(schema.MetaName(d), fmt.Sprintf("extension '%s' AdmissionCheck metadata.name", extName))
+		acName, err := schema.ValidateDNSSubdomain(d.GetName(), fmt.Sprintf("extension '%s' AdmissionCheck metadata.name", extName))
 		if err != nil {
 			return nil, err
 		}
-		ctrlName := strings.TrimSpace(schema.AnyToString(schema.AsMap(d["spec"])["controllerName"]))
+		rawCtrl, _, _ := unstructured.NestedFieldNoCopy(d.Object, "spec", "controllerName")
+		ctrlName := strings.TrimSpace(schema.FormatScalar(rawCtrl))
 		dc := DefinedAdmissionCheck{Name: acName, ControllerName: ctrlName}
 		if !definedSet[dc] {
 			definedSet[dc] = true
@@ -411,7 +413,7 @@ func LoadChamberExtensions(paths []string, imageOverrides []string) ([]*ChamberE
 		}
 		seenExtNames[ext.Name] = true
 		for _, doc := range ext.HostDocs {
-			key := [2]string{schema.AnyToString(doc["kind"]), schema.MetaName(doc)}
+			key := [2]string{doc.GetKind(), doc.GetName()}
 			if prevExt, exists := seenHostRes[key]; exists {
 				return nil, fmt.Errorf("host resource %s/%s in extension %q collides with extension %q", key[0], key[1], ext.Name, prevExt)
 			}

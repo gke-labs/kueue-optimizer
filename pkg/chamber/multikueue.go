@@ -22,6 +22,10 @@ import (
 	"strconv"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/runtime"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -484,10 +488,10 @@ func buildChamberQueueBundleDocs(
 	topology *MultiKueueTopology,
 	totalCPU, totalMemoryGB, totalPods int,
 	enableFairSharing bool,
-	fairSharingWeight any,
+	fairSharingWeight *resource.Quantity,
 	admissionChecks []string,
-) ([]map[string]any, error) {
-	var docs []map[string]any
+) ([]runtime.Object, error) {
+	var docs []runtime.Object
 	if topology.WorkloadNamespace != "default" {
 		docs = append(docs, BuildNamespaceManifest(topology.WorkloadNamespace, schema.MultiKueuePartOfLabelValue, false, nil))
 	}
@@ -519,9 +523,9 @@ func BuildWorkerChamberManifests(
 	topology *MultiKueueTopology,
 	worker WorkerChamberSpec,
 	enableFairSharing bool,
-	fairSharingWeight any,
-) ([]map[string]any, []map[string]any, error) {
-	nodeDocs := make([]map[string]any, 0, worker.NodeCount)
+	fairSharingWeight *resource.Quantity,
+) ([]*corev1.Node, []runtime.Object, error) {
+	nodeDocs := make([]*corev1.Node, 0, worker.NodeCount)
 	for i := 0; i < worker.NodeCount; i++ {
 		nodeDocs = append(nodeDocs, BuildKWOKNodeManifest(KWOKNodeOptions{
 			Name:          fmt.Sprintf("kwok-node-%d", i),
@@ -548,9 +552,9 @@ func BuildManagerChamberManifests(
 	topology *MultiKueueTopology,
 	workerKubeconfigs map[string]string,
 	enableFairSharing bool,
-	fairSharingWeight any,
-) ([]map[string]any, []map[string]any, error) {
-	var mkDocs []map[string]any
+	fairSharingWeight *resource.Quantity,
+) ([]runtime.Object, []runtime.Object, error) {
+	var mkDocs []runtime.Object
 	clusterNames := make([]string, 0, len(topology.Workers))
 	for _, w := range topology.Workers {
 		clusterNames = append(clusterNames, w.ClusterName)

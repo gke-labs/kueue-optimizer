@@ -26,6 +26,11 @@ import (
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -123,14 +128,14 @@ func TestPodGroupDeleteAndReaddNoDoubleCount(t *testing.T) {
 		},
 	})
 
-	events, err := schema.LoadJSONLEvents(wfPath, false)
+	events, err := schema.LoadWorkflowEvents(wfPath, false)
 	if err != nil {
 		t.Fatalf("load workflows: %v", err)
 	}
 	t0, _, _ := schema.ParseRFC3339Epoch("2026-01-01T00:00:00Z", false)
 	epochs := make([]float64, len(events))
 	for i, ev := range events {
-		ep, _, _ := schema.ParseRFC3339Epoch(asString(ev["timestamp"]), false)
+		ep, _, _ := schema.ParseRFC3339Epoch(ev.Timestamp, false)
 		epochs[i] = ep
 	}
 	execIdx, _ := schema.IndexExecutionTimes(filepath.Join(dir, "missing-exec.json"), true, false)
@@ -150,7 +155,7 @@ func TestPodGroupDeleteAndReaddNoDoubleCount(t *testing.T) {
 	if len(members) != 2 {
 		t.Fatalf("expected 2 PodGroup members after delete+re-add, got %d", len(members))
 	}
-	gotNames := []string{schema.MetaName(members[0]), schema.MetaName(members[1])}
+	gotNames := []string{members[0].GetName(), members[1].GetName()}
 	wantNames := []string{"p1", "p2"}
 	if !reflect.DeepEqual(gotNames, wantNames) {
 		t.Fatalf("member order = %v, want %v", gotNames, wantNames)
@@ -174,10 +179,10 @@ func TestPodGroupDeleteAndReaddNoDoubleCount(t *testing.T) {
 			},
 		},
 	})
-	eventsDel, _ := schema.LoadJSONLEvents(wfPath, false)
+	eventsDel, _ := schema.LoadWorkflowEvents(wfPath, false)
 	epochsDel := make([]float64, len(eventsDel))
 	for i, ev := range eventsDel {
-		ep, _, _ := schema.ParseRFC3339Epoch(asString(ev["timestamp"]), false)
+		ep, _, _ := schema.ParseRFC3339Epoch(ev.Timestamp, false)
 		epochsDel[i] = ep
 	}
 	resDel, err := scheduleWorkflows(eventsDel, epochsDel, map[schema.OwnerKindNameKey]bool{}, execIdx, scheduleWorkflowsOptions{
@@ -252,7 +257,7 @@ func TestTranslateLWSWorkerTemplateFallback(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			lwt := map[string]any{"size": tc.size}
+			lwt := map[string]any{"size": int64(tc.size)}
 			if tc.leader != nil {
 				lwt["leaderTemplate"] = tc.leader
 			}
@@ -263,37 +268,37 @@ func TestTranslateLWSWorkerTemplateFallback(t *testing.T) {
 				"apiVersion": "leaderworkerset.x-k8s.io/v1",
 				"kind":       "LeaderWorkerSet",
 				"metadata":   map[string]any{"name": "lws-a", "namespace": "default"},
-				"spec":       map[string]any{"replicas": 1, "leaderWorkerTemplate": lwt},
+				"spec":       map[string]any{"replicas": int64(1), "leaderWorkerTemplate": lwt},
 			}
-			js := TranslateUnsupportedWorkflowToJobSet(lws, "LeaderWorkerSet", "pause:latest", false, "lq", false)
-			rjs := asSlice(asMap(js["spec"])["replicatedJobs"])
+			js := TranslateUnsupportedWorkflowToJobSet(&unstructured.Unstructured{Object: lws}, "LeaderWorkerSet", "pause:latest", false, "lq", false)
+			rjs := schema.AsSlice(schema.AsMap(js.Object["spec"])["replicatedJobs"])
 			if len(rjs) != tc.wantJobs {
 				t.Fatalf("replicatedJobs len = %d, want %d", len(rjs), tc.wantJobs)
 			}
 			extractCPU := func(rj map[string]any) (string, int) {
-				jSpec := asMap(asMap(rj["template"])["spec"])
-				tpl := asMap(jSpec["template"])
-				ctrs := asSlice(asMap(tpl["spec"])["containers"])
+				jSpec := schema.AsMap(schema.AsMap(rj["template"])["spec"])
+				tpl := schema.AsMap(jSpec["template"])
+				ctrs := schema.AsSlice(schema.AsMap(tpl["spec"])["containers"])
 				if len(ctrs) == 0 {
-					return "", asInt(jSpec["parallelism"], 0)
+					return "", schema.ParseIntOr(jSpec["parallelism"], 0)
 				}
-				reqs := asMap(asMap(asMap(ctrs[0])["resources"])["requests"])
-				return asString(reqs["cpu"]), asInt(jSpec["parallelism"], 0)
+				reqs := schema.AsMap(schema.AsMap(schema.AsMap(ctrs[0])["resources"])["requests"])
+				return schema.AsString(reqs["cpu"]), schema.ParseIntOr(jSpec["parallelism"], 0)
 			}
 			if tc.wantJobs == 2 {
-				lCPU, _ := extractCPU(asMap(rjs[0]))
-				wCPU, wPara := extractCPU(asMap(rjs[1]))
+				lCPU, _ := extractCPU(schema.AsMap(rjs[0]))
+				wCPU, wPara := extractCPU(schema.AsMap(rjs[1]))
 				if lCPU != tc.wantLeaderCPU || wCPU != tc.wantWorkerCPU || wPara != tc.wantWorkerPara {
 					t.Fatalf("got leader=%q worker=%q para=%d, want %q/%q/%d",
 						lCPU, wCPU, wPara, tc.wantLeaderCPU, tc.wantWorkerCPU, tc.wantWorkerPara)
 				}
 				// Also verify schema.IterWorkflowPodTemplates agrees on workerTemplate: {} fallback.
 				tpls := schema.IterWorkflowPodTemplates(lws, "LeaderWorkerSet")
-				if len(tpls) != 2 || len(asSlice(asMap(tpls[1].Template["spec"])["containers"])) == 0 {
+				if len(tpls) != 2 || len(schema.AsSlice(schema.AsMap(tpls[1].Template["spec"])["containers"])) == 0 {
 					t.Fatalf("IterWorkflowPodTemplates did not fall back empty workerTemplate: %+v", tpls)
 				}
 			} else {
-				wCPU, wPara := extractCPU(asMap(rjs[0]))
+				wCPU, wPara := extractCPU(schema.AsMap(rjs[0]))
 				if wCPU != tc.wantWorkerCPU || wPara != tc.wantWorkerPara {
 					t.Fatalf("got worker=%q para=%d, want %q/%d", wCPU, wPara, tc.wantWorkerCPU, tc.wantWorkerPara)
 				}
@@ -306,32 +311,35 @@ func TestTranslateLWSWorkerTemplateFallback(t *testing.T) {
 // when >12 pods share identical (topology, node, podName) sort keys.
 func TestTier3UnclaimedPodSortIsStable(t *testing.T) {
 	pi := &parsedInfra{
-		Nodes:      map[string]map[string]any{},
-		Topologies: map[string]map[string]any{},
-		CQs:        map[string]map[string]any{},
-		Namespaces: map[string]map[string]any{},
-		LQsByKey:   map[schema.NamespaceNameKey]map[string]any{},
+		Nodes:      map[string]*corev1.Node{},
+		Topologies: map[string]*kueuev1beta2.Topology{},
+		CQs:        map[string]*kueuev1beta2.ClusterQueue{},
+		Namespaces: map[string]*corev1.Namespace{},
+		LQsByKey:   map[schema.NamespaceNameKey]*kueuev1beta2.LocalQueue{},
 	}
-	pi.Nodes["node-1"] = map[string]any{"metadata": map[string]any{"name": "node-1", "labels": map[string]any{"zone": "z1"}}}
-	pi.Topologies["topo-1"] = map[string]any{"metadata": map[string]any{"name": "topo-1"}, "spec": map[string]any{"levels": []any{map[string]any{"nodeLabel": "zone"}}}}
-	pi.CQs["cq-1"] = map[string]any{"metadata": map[string]any{"name": "cq-1"}}
-	pi.LQsByKey[schema.NamespaceNameKey{Namespace: "default", Name: "lq-1"}] = map[string]any{
-		"metadata": map[string]any{"namespace": "default", "name": "lq-1"},
-		"spec":     map[string]any{"clusterQueue": "cq-1"},
+	pi.Nodes["node-1"] = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"zone": "z1"}}}
+	pi.Topologies["topo-1"] = &kueuev1beta2.Topology{
+		ObjectMeta: metav1.ObjectMeta{Name: "topo-1"},
+		Spec:       kueuev1beta2.TopologySpec{Levels: []kueuev1beta2.TopologyLevel{{NodeLabel: "zone"}}},
+	}
+	pi.CQs["cq-1"] = &kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq-1"}}
+	pi.LQsByKey[schema.NamespaceNameKey{Namespace: "default", Name: "lq-1"}] = &kueuev1beta2.LocalQueue{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "lq-1"},
+		Spec:       kueuev1beta2.LocalQueueSpec{ClusterQueue: "cq-1"},
 	}
 
 	const n = 20
-	pods := make([]schema.InitialPodEntry, n)
+	pods := make([]schema.ScrapedPodEntry, n)
 	for i := 0; i < n; i++ {
 		delEp := float64(100 + i)
-		pods[i] = schema.InitialPodEntry{
+		pods[i] = schema.ScrapedPodEntry{
 			Namespace:   "default",
 			PodName:     "reused-pod",
 			EvEpoch:     float64(i),
 			DeleteEpoch: &delEp,
-			Payload: map[string]any{
-				"placement":       "node-1",
-				"resourceRequest": map[string]any{"cpu": "2"},
+			Payload: &schema.ScrapedPodPayload{
+				Placement:       "node-1",
+				ResourceRequest: schema.FlexStringMap{"cpu": "2"},
 			},
 		}
 	}
@@ -341,18 +349,18 @@ func TestTier3UnclaimedPodSortIsStable(t *testing.T) {
 		Name:              "job-tier3",
 		LocalQueueName:    "lq-1",
 		FromWorkflowsJSON: true,
-		RawObj: map[string]any{
+		RawObj: &unstructured.Unstructured{Object: map[string]any{
 			"kind":     "Job",
 			"metadata": map[string]any{"name": "job-tier3", "namespace": "default"},
 			"spec": map[string]any{
-				"parallelism": 3,
+				"parallelism": int64(3),
 				"template": map[string]any{
 					"spec": map[string]any{
 						"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "2"}}}},
 					},
 				},
 			},
-		},
+		}},
 	}
 
 	execIdx, _ := schema.IndexExecutionTimes(filepath.Join(t.TempDir(), "missing-exec.json"), true, false)
@@ -403,9 +411,9 @@ func TestDeterministicSortedInfraOrderAndEdgeCases(t *testing.T) {
 	if bundle.QueueingStrategy != "BestEffortFIFO" {
 		t.Fatalf("QueueingStrategy = %q, want BestEffortFIFO (deterministic sorted CQ order)", bundle.QueueingStrategy)
 	}
-	if len(bundle.Nodes) != 2 || schema.MetaName(bundle.Nodes[0]) != "node-0" || schema.MetaName(bundle.Nodes[1]) != "node-1" {
+	if len(bundle.Nodes) != 2 || bundle.Nodes[0].Name != "node-0" || bundle.Nodes[1].Name != "node-1" {
 		t.Fatalf("Nodes order = [%s, %s], want sorted [node-0, node-1]",
-			schema.MetaName(bundle.Nodes[0]), schema.MetaName(bundle.Nodes[1]))
+			bundle.Nodes[0].Name, bundle.Nodes[1].Name)
 	}
 }
 
@@ -425,41 +433,43 @@ func TestLoaderCanonicalProfilesAndEdgeCases(t *testing.T) {
 
 	// Lazy allowedTADomains: empty level must NOT create an empty allowed set blocking preferUnused.
 	pi := &parsedInfra{
-		Nodes:      map[string]map[string]any{},
-		Topologies: map[string]map[string]any{},
-		CQs:        map[string]map[string]any{},
-		Namespaces: map[string]map[string]any{},
+		Nodes:      map[string]*corev1.Node{},
+		Topologies: map[string]*kueuev1beta2.Topology{},
+		CQs:        map[string]*kueuev1beta2.ClusterQueue{},
+		Namespaces: map[string]*corev1.Namespace{},
 	}
-	pi.Nodes["n0"] = map[string]any{"metadata": map[string]any{"name": "n0", "labels": map[string]any{"rack": "r1"}}}
-	pi.Nodes["n1"] = map[string]any{"metadata": map[string]any{"name": "n1", "labels": map[string]any{"rack": "r2"}}}
-	pi.CQs["cq1"] = map[string]any{"metadata": map[string]any{"name": "cq1"}}
+	pi.Nodes["n0"] = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n0", Labels: map[string]string{"rack": "r1"}}}
+	pi.Nodes["n1"] = &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n1", Labels: map[string]string{"rack": "r2"}}}
+	pi.CQs["cq1"] = &kueuev1beta2.ClusterQueue{ObjectMeta: metav1.ObjectMeta{Name: "cq1"}}
 	remAlloc := map[string]map[string]float64{
 		"n0": {"cpu": 8},
 		"n1": {"cpu": 8},
 	}
 	cand := &admittedInitialCandidate{
 		Namespace: "default", Kind: "Job", Name: "j1", FromWorkflowsJSON: true,
-		RawObj: map[string]any{
+		RawObj: &unstructured.Unstructured{Object: map[string]any{
 			"kind": "Job", "metadata": map[string]any{"name": "j1", "namespace": "default"},
-			"spec": map[string]any{"parallelism": 2, "template": map[string]any{"spec": map[string]any{
+			"spec": map[string]any{"parallelism": int64(2), "template": map[string]any{"spec": map[string]any{
 				"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "2"}}}},
 			}}},
-		},
+		}},
 		ExecInfo: &schema.WorkloadExecutionInfo{
-			PodSetAssignments: []map[string]any{
+			PodSetAssignments: []kueuev1beta2.PodSetAssignment{
 				{
-					"name": "main",
-					"topologyAssignment": map[string]any{
-						"levels": []any{"rack"},
-						"slices": []any{map[string]any{"valuesPerLevel": []any{map[string]any{}}}},
+					Name: "main",
+					TopologyAssignment: &kueuev1beta2.TopologyAssignment{
+						Levels: []string{"rack"},
+						Slices: []kueuev1beta2.TopologyAssignmentSlice{
+							{ValuesPerLevel: []kueuev1beta2.TopologyAssignmentSliceLevelValues{{}}},
+						},
 					},
 				},
 			},
 		},
 	}
-	existing := []schema.InitialPodEntry{{
+	existing := []schema.ScrapedPodEntry{{
 		Namespace: "default", PodName: "j1-0", EvEpoch: 0,
-		Payload: map[string]any{"placement": "n0", "resourceRequest": map[string]any{"cpu": "2"}},
+		Payload: &schema.ScrapedPodPayload{Placement: "n0", ResourceRequest: schema.FlexStringMap{"cpu": "2"}},
 	}}
 	outPods, err := synthesizeMissingT0Pods(cand, existing, "lq1", "cq1", pi, remAlloc, initialBuildOptions{
 		T0Epoch: 0, EffectiveStartEpoch: 0, Speedup: 1, DefaultExecSec: 10, MinPodDurationSec: 0.1,
@@ -467,24 +477,24 @@ func TestLoaderCanonicalProfilesAndEdgeCases(t *testing.T) {
 	if err != nil || len(outPods) != 2 {
 		t.Fatalf("synthesizeMissingT0Pods = (%d, %v), want 2 pods", len(outPods), err)
 	}
-	if plc := asString(outPods[1].Payload["placement"]); plc != "n1" {
+	if plc := outPods[1].Payload.Placement; plc != "n1" {
 		t.Fatalf("expected unused node n1 when TA level has no roots/universal, got %q", plc)
 	}
 
-	// parseIntAny coerces floats & numeric strings, rejects bool/nil/NaN.
-	if v, ok := parseIntAny("42"); !ok || v != 42 {
-		t.Fatalf("parseIntAny(\"42\") = (%d, %v)", v, ok)
+	// schema.ParseInt coerces floats & numeric strings, rejects bool/nil/NaN.
+	if v, ok := schema.ParseInt("42"); !ok || v != 42 {
+		t.Fatalf("schema.ParseInt(\"42\") = (%d, %v)", v, ok)
 	}
-	if v, ok := parseIntAny(2.9); !ok || v != 2 {
-		t.Fatalf("parseIntAny(2.9) = (%d, %v)", v, ok)
+	if v, ok := schema.ParseInt(2.9); !ok || v != 2 {
+		t.Fatalf("schema.ParseInt(2.9) = (%d, %v)", v, ok)
 	}
-	if _, ok := parseIntAny(true); ok {
-		t.Fatalf("parseIntAny(true) should be false")
+	if _, ok := schema.ParseInt(true); ok {
+		t.Fatalf("schema.ParseInt(true) should be false")
 	}
 
 	// classifyDeploymentSpecUpdate treats nil and {} strategy as identical (no StrategyChange/Upgrade).
-	prevDep := map[string]any{"spec": map[string]any{"replicas": 2, "template": map[string]any{}}}
-	newDep := map[string]any{"spec": map[string]any{"replicas": 2, "strategy": map[string]any{}, "template": map[string]any{}}}
+	prevDep := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"replicas": int64(2), "template": map[string]any{}}}}
+	newDep := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"replicas": int64(2), "strategy": map[string]any{}, "template": map[string]any{}}}}
 	if upd := classifyDeploymentSpecUpdate(prevDep, newDep, nil); !reflect.DeepEqual(upd, []string{"SpecUpdate"}) {
 		t.Fatalf("expected fallback [SpecUpdate] without StrategyChange/Upgrade for nil vs {} strategy, got %v", upd)
 	}
@@ -497,11 +507,11 @@ func TestLoaderCanonicalProfilesAndEdgeCases(t *testing.T) {
 	}
 
 	// outline summarizeQueueLoad uses comma-ok on lqToCQ (empty clusterQueue stays "", not lq name).
-	lqs := []map[string]any{
-		{"metadata": map[string]any{"namespace": "default", "name": "lq-empty-cq"}, "spec": map[string]any{"clusterQueue": ""}},
+	lqs := []*kueuev1beta2.LocalQueue{
+		{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "lq-empty-cq"}, Spec: kueuev1beta2.LocalQueueSpec{ClusterQueue: ""}},
 	}
 	sched := []ScheduledWorkflow{
-		{Namespace: "default", LocalQueueName: "lq-empty-cq", ObjectKind: "Job", PodCount: 1, Manifest: map[string]any{"kind": "Job"}},
+		{Namespace: "default", LocalQueueName: "lq-empty-cq", ObjectKind: "Job", PodCount: 1, Manifest: &unstructured.Unstructured{Object: map[string]any{"kind": "Job"}}},
 	}
 	ql := summarizeQueueLoad(lqs, sched)
 	if _, wrong := ql.wfStatsByCQ["lq-empty-cq"]; wrong {
@@ -561,7 +571,7 @@ func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
 	infCand := &admittedInitialCandidate{
 		Kind: "JobSet",
 		Name: "init-inf-0",
-		RawObj: map[string]any{
+		RawObj: &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "jobset.x-k8s.io/v1alpha2",
 			"kind":       "JobSet",
 			"metadata": map[string]any{
@@ -571,7 +581,7 @@ func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
 					"kueue-optimizer.gke.io/infinite-duration":          "true",
 				},
 			},
-		},
+		}},
 	}
 	gotInf, err := resolveT0PodEndEpoch(infCand, nil, opts, nil, nil, "full_duration", true)
 	if err != nil {
@@ -585,7 +595,7 @@ func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
 	finCand := &admittedInitialCandidate{
 		Kind: "JobSet",
 		Name: "init-fin-0",
-		RawObj: map[string]any{
+		RawObj: &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "jobset.x-k8s.io/v1alpha2",
 			"kind":       "JobSet",
 			"metadata": map[string]any{
@@ -594,7 +604,7 @@ func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
 					"kueue-optimizer.gke.io/pod-execution-time-seconds": "32",
 				},
 			},
-		},
+		}},
 	}
 	gotFin, err := resolveT0PodEndEpoch(finCand, nil, opts, nil, nil, "full_duration", true)
 	if err != nil {
@@ -624,14 +634,14 @@ func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
 				t.Fatalf("mk09 management t0 %q pod %q unexpectedly finite (rem=%.1fs)", iwl.OwnerName, p.Name, p.RemainingDurationSec)
 			}
 		}
-		if len(iwl.RawParentManifest) == 0 {
+		if iwl.RawParentManifest == nil || len(iwl.RawParentManifest.Object) == 0 {
 			t.Fatalf("mk09 management t0 %q missing RawParentManifest", iwl.OwnerName)
 		}
 		if !isWorkflowMarkedInfinite(iwl.RawParentManifest) {
 			t.Fatalf("mk09 management t0 %q RawParentManifest lost infinite-duration annotation", iwl.OwnerName)
 		}
-		for _, tpl := range schema.IterWorkflowPodTemplates(iwl.RawParentManifest, "") {
-			if asString(schema.MetaAnnotations(tpl.Template)["kueue-optimizer.gke.io/infinite-duration"]) != "true" {
+		for _, tpl := range schema.IterWorkflowPodTemplates(iwl.RawParentManifest.Object, "") {
+			if schema.AsString(schema.MetaAnnotations(tpl.Template)["kueue-optimizer.gke.io/infinite-duration"]) != "true" {
 				t.Fatalf("mk09 management t0 %q pod template missing infinite-duration=true: %+v", iwl.OwnerName, schema.MetaAnnotations(tpl.Template))
 			}
 		}

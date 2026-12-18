@@ -17,12 +17,19 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"strings"
 	"sync"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -65,58 +72,37 @@ func (h *T0HoldState) Set(pods [][2]string, holdPodCompletion bool) {
 }
 
 // CQApplicableAdmissionChecks returns ordered AdmissionCheck names applicable to a Workload given its CQ and flavors.
-func CQApplicableAdmissionChecks(cqDoc map[string]any, assignedFlavors map[string]bool) []string {
-	if cqDoc == nil {
-		return nil
-	}
-	cqSpec := asMap(cqDoc["spec"])
-	if cqSpec == nil {
+func CQApplicableAdmissionChecks(cq *kueuev1beta2.ClusterQueue, assignedFlavors map[string]bool) []string {
+	if cq == nil || cq.Spec.AdmissionChecksStrategy == nil {
 		return nil
 	}
 	var names []string
 	seen := make(map[string]bool)
-	for _, rawItem := range asSlice(cqSpec["admissionChecks"]) {
-		acName := strings.TrimSpace(asString(rawItem))
-		if acName != "" && !seen[acName] {
-			seen[acName] = true
-			names = append(names, acName)
-		}
-	}
-	for _, acsKey := range []string{"admissionChecksStrategy", "admissionCheckStrategy"} {
-		rawACS := asMap(cqSpec[acsKey])
-		if rawACS == nil {
+	for _, entry := range cq.Spec.AdmissionChecksStrategy.AdmissionChecks {
+		acName := strings.TrimSpace(string(entry.Name))
+		if acName == "" || seen[acName] {
 			continue
 		}
-		for _, rawEntry := range asSlice(rawACS["admissionChecks"]) {
-			entry := asMap(rawEntry)
-			if entry == nil {
-				continue
+		var onFlavors []string
+		for _, rawF := range entry.OnFlavors {
+			if fs := strings.TrimSpace(string(rawF)); fs != "" {
+				onFlavors = append(onFlavors, fs)
 			}
-			acName := strings.TrimSpace(asString(entry["name"]))
-			if acName == "" || seen[acName] {
-				continue
-			}
-			var onFlavors []string
-			for _, rawF := range asSlice(entry["onFlavors"]) {
-				if fs := strings.TrimSpace(asString(rawF)); fs != "" {
-					onFlavors = append(onFlavors, fs)
-				}
-			}
-			if len(onFlavors) > 0 && assignedFlavors != nil {
-				matched := false
-				for _, f := range onFlavors {
-					if assignedFlavors[f] {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-			}
-			seen[acName] = true
-			names = append(names, acName)
 		}
+		if len(onFlavors) > 0 && assignedFlavors != nil {
+			matched := false
+			for _, f := range onFlavors {
+				if assignedFlavors[f] {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		seen[acName] = true
+		names = append(names, acName)
 	}
 	return names
 }
@@ -133,77 +119,65 @@ func StampInitialWorkloadsForBootstrap(initialWorkloads []InitialWorkloadPodGrou
 	ageOffsets := ComputeT0AdmissionAgeOffsets(rawAges)
 	stamped := make([]k8sclient.PreAdmittedWorkload, 0, len(initialWorkloads))
 	for i, w := range initialWorkloads {
-		wlTS := nowTime.Add(-time.Duration(ageOffsets[i] * float64(time.Second))).UTC().Format(time.RFC3339)
-		stCopy := deepCopyMap(w.WorkloadStatus)
-		if stCopy == nil {
-			stCopy = make(map[string]any)
-		}
-		conds := asSlice(stCopy["conditions"])
+		wlTime := metav1.NewTime(nowTime.Add(-time.Duration(ageOffsets[i] * float64(time.Second))).UTC().Truncate(time.Second))
+		stCopy := *w.WorkloadStatus.DeepCopy()
 		hasPodsReady := false
-		for _, rawC := range conds {
-			c := asMap(rawC)
-			if c == nil {
-				continue
-			}
-			c["lastTransitionTime"] = wlTS
-			if asString(c["type"]) == "PodsReady" {
+		for ci := range stCopy.Conditions {
+			c := &stCopy.Conditions[ci]
+			c.LastTransitionTime = wlTime
+			if c.Type == kueuev1beta2.WorkloadPodsReady {
 				hasPodsReady = true
-				c["status"] = "True"
-				if asString(c["reason"]) == "" {
-					c["reason"] = "Started"
+				c.Status = metav1.ConditionTrue
+				if c.Reason == "" {
+					c.Reason = "Started"
 				}
 			}
 		}
 		if !hasPodsReady {
-			conds = append(conds, map[string]any{
-				"type":               "PodsReady",
-				"status":             "True",
-				"reason":             "Started",
-				"message":            "All pods reached readiness and the workload is running",
-				"lastTransitionTime": wlTS,
-				"observedGeneration": 1,
+			stCopy.Conditions = append(stCopy.Conditions, metav1.Condition{
+				Type:               kueuev1beta2.WorkloadPodsReady,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Started",
+				Message:            "All pods reached readiness and the workload is running",
+				LastTransitionTime: wlTime,
+				ObservedGeneration: 1,
 			})
 		}
-		stCopy["conditions"] = conds
 
 		assignedFlavors := make(map[string]bool)
-		if adm := asMap(stCopy["admission"]); adm != nil {
-			for _, rawPSA := range asSlice(adm["podSetAssignments"]) {
-				if psa := asMap(rawPSA); psa != nil {
-					for _, rawFN := range asMap(psa["flavors"]) {
-						if fn := asString(rawFN); fn != "" {
-							assignedFlavors[fn] = true
-						}
+		if stCopy.Admission != nil {
+			for _, psa := range stCopy.Admission.PodSetAssignments {
+				for _, rawFN := range psa.Flavors {
+					if fn := string(rawFN); fn != "" {
+						assignedFlavors[fn] = true
 					}
 				}
 			}
 		}
 		applicableChecks := CQApplicableAdmissionChecks(w.CQDoc, assignedFlavors)
 		if len(applicableChecks) > 0 {
-			existingAC := make(map[string]map[string]any)
-			for _, rawEntry := range asSlice(stCopy["admissionChecks"]) {
-				if entry := asMap(rawEntry); entry != nil {
-					if name := asString(entry["name"]); name != "" {
-						existingAC[name] = entry
-					}
+			existingAC := make(map[string]kueuev1beta2.AdmissionCheckState, len(stCopy.AdmissionChecks))
+			for _, entry := range stCopy.AdmissionChecks {
+				if name := string(entry.Name); name != "" {
+					existingAC[name] = entry
 				}
 			}
-			acStates := make([]any, 0, len(applicableChecks))
+			acStates := make([]kueuev1beta2.AdmissionCheckState, 0, len(applicableChecks))
 			for _, acName := range applicableChecks {
-				if prev := existingAC[acName]; prev != nil && asString(prev["state"]) == "Ready" {
-					ec := copyStringAnyMap(prev)
-					ec["lastTransitionTime"] = wlTS
+				if prev, ok := existingAC[acName]; ok && prev.State == kueuev1beta2.CheckStateReady {
+					ec := *prev.DeepCopy()
+					ec.LastTransitionTime = wlTime
 					acStates = append(acStates, ec)
 				} else {
-					acStates = append(acStates, map[string]any{
-						"name":               acName,
-						"state":              "Ready",
-						"lastTransitionTime": wlTS,
-						"message":            "Pre-admitted at t0",
+					acStates = append(acStates, kueuev1beta2.AdmissionCheckState{
+						Name:               kueuev1beta2.AdmissionCheckReference(acName),
+						State:              kueuev1beta2.CheckStateReady,
+						LastTransitionTime: wlTime,
+						Message:            "Pre-admitted at t0",
 					})
 				}
 			}
-			stCopy["admissionChecks"] = acStates
+			stCopy.AdmissionChecks = acStates
 		}
 		stamped = append(stamped, k8sclient.PreAdmittedWorkload{
 			Workload: w.WorkloadManifest,
@@ -213,28 +187,43 @@ func StampInitialWorkloadsForBootstrap(initialWorkloads []InitialWorkloadPodGrou
 	return stamped
 }
 
-// HoldFiniteT0PodCompletion returns copied manifests with T0CompletionHoldAnnotation set on finite pods and their keys.
-func HoldFiniteT0PodCompletion(pods []InitialPodSpec) ([]map[string]any, [][2]string) {
-	manifests := make([]map[string]any, 0, len(pods))
+// HoldFiniteT0PodCompletion returns copied Pod manifests with T0CompletionHoldAnnotation set on finite pods and their keys.
+func HoldFiniteT0PodCompletion(pods []InitialPodSpec) ([]*corev1.Pod, [][2]string) {
+	manifests := make([]*corev1.Pod, 0, len(pods))
 	var held [][2]string
 	for _, p := range pods {
 		if p.IsInfinite {
 			manifests = append(manifests, p.Manifest)
 			continue
 		}
-		doc := deepCopyMap(p.Manifest)
-		meta := ensureMap(doc, "metadata")
-		name := asString(meta["name"])
+		var doc *corev1.Pod
+		if p.Manifest != nil {
+			doc = p.Manifest.DeepCopy()
+		} else {
+			doc = &corev1.Pod{}
+		}
+		name := doc.Name
 		if name == "" {
 			name = p.Name
 		}
 		if name != "" {
-			ensureMap(meta, "annotations")[T0CompletionHoldAnnotation] = "true"
+			if doc.Annotations == nil {
+				doc.Annotations = make(map[string]string)
+			}
+			doc.Annotations[T0CompletionHoldAnnotation] = "true"
 			held = append(held, [2]string{p.Namespace, name})
 		}
 		manifests = append(manifests, doc)
 	}
 	return manifests, held
+}
+
+type metadataAnnotationsPatchBody struct {
+	Annotations map[string]*string `json:"annotations"`
+}
+
+type metadataAnnotationsPatch struct {
+	Metadata metadataAnnotationsPatchBody `json:"metadata"`
 }
 
 type podHoldTarget struct {
@@ -253,11 +242,16 @@ func releasePodCompletionHolds(
 	if len(targets) == 0 {
 		return nil, 0, nil
 	}
-	clearAnns := map[string]any{T0CompletionHoldAnnotation: nil}
+	clearAnns := map[string]*string{T0CompletionHoldAnnotation: nil}
 	if clearFiniteHold {
 		clearAnns[FiniteT0HoldAnnotation] = nil
 	}
-	patchBody := map[string]any{"metadata": map[string]any{"annotations": clearAnns}}
+	payload, err := json.Marshal(metadataAnnotationsPatch{
+		Metadata: metadataAnnotationsPatchBody{Annotations: clearAnns},
+	})
+	if err != nil {
+		return nil, 0, fmt.Errorf("marshal pod completion hold release patch: %w", err)
+	}
 
 	var mu sync.Mutex
 	released := make(map[[3]string]bool, len(targets))
@@ -266,22 +260,25 @@ func releasePodCompletionHolds(
 
 	if err := runParallel(ctx, len(targets), min(maxWorkers, len(targets)), func(c context.Context, i int) {
 		t := targets[i]
-		stCode, _, err := CheckedAPIRequest(
-			c, t.client, "PATCH",
-			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", t.ns, t.podName),
-			patchBody, "application/merge-patch+json", true,
-			fmt.Sprintf("Release t0 completion hold on Pod '%s/%s'", t.ns, t.podName),
-		)
+		var patchErr error
+		if t.client == nil || t.client.Clientset() == nil {
+			patchErr = fmt.Errorf("Release t0 completion hold on Pod '%s/%s': chamber client is nil", t.ns, t.podName)
+		} else {
+			reqCtx, cancel := withDefaultClientTimeout(c)
+			_, patchErr = t.client.Clientset().CoreV1().Pods(t.ns).Patch(reqCtx, t.podName, types.MergePatchType, payload, metav1.PatchOptions{})
+			cancel()
+		}
+		notFound := k8sclient.IsStatusNotFound(patchErr)
 		mu.Lock()
 		defer mu.Unlock()
-		if err != nil {
+		if patchErr != nil && !notFound {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = fmt.Errorf("Release t0 completion hold on Pod '%s/%s': %w", t.ns, t.podName, patchErr)
 			}
 			return
 		}
 		released[[3]string{t.cluster, t.ns, t.podName}] = true
-		if stCode != 404 {
+		if !notFound {
 			existingCount++
 		}
 	}); err != nil && firstErr == nil {
@@ -362,7 +359,10 @@ func CompensateFiniteT0PodsForBootstrapLag(
 	outcomes := make([]outcome, len(finitePods))
 	runErr := runParallel(ctx, len(finitePods), min(16, len(finitePods)), func(c context.Context, i int) {
 		podSpec := finitePods[i]
-		podName := asString(asMap(podSpec.Manifest["metadata"])["name"])
+		podName := ""
+		if podSpec.Manifest != nil {
+			podName = podSpec.Manifest.Name
+		}
 		if podName == "" {
 			podName = podSpec.Name
 		}
@@ -372,69 +372,71 @@ func CompensateFiniteT0PodsForBootstrapLag(
 		}
 		podKey := [2]string{podSpec.Namespace, podName}
 		podRef := podSpec.Namespace + "/" + podName
-		podPath := fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", podSpec.Namespace, podName)
+		if client == nil || client.Clientset() == nil {
+			outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (chamber client is nil)", podRef), key: podKey, hasKey: true}
+			return
+		}
 
 		if !held {
-			stGet, rawGet, err := client.APIRequest(c, "GET", podPath, nil, "", k8sclient.DefaultRequestOptions())
-			if err != nil && stGet == 0 {
-				outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (GET err: %v)", podRef, err), key: podKey, hasKey: true}
-				return
-			}
-			if stGet == 404 {
+			reqCtx, cancel := withDefaultClientTimeout(c)
+			podObj, err := client.Clientset().CoreV1().Pods(podSpec.Namespace).Get(reqCtx, podName, metav1.GetOptions{})
+			cancel()
+			if k8sclient.IsStatusNotFound(err) {
 				outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
 				return
 			}
-			if stGet < 200 || stGet >= 300 {
-				outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (GET HTTP %d)", podRef, stGet), key: podKey, hasKey: true}
-				return
-			}
-			var podObj map[string]any
-			if len(rawGet) > 0 {
-				if err := json.Unmarshal(rawGet, &podObj); err != nil {
-					outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (invalid GET JSON)", podRef), key: podKey, hasKey: true}
-					return
+			if err != nil {
+				var apiStatus apierrors.APIStatus
+				if errors.As(err, &apiStatus) && apiStatus.Status().Code > 0 {
+					outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (GET HTTP %d)", podRef, apiStatus.Status().Code), key: podKey, hasKey: true}
+				} else {
+					outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (GET err: %v)", podRef, err), key: podKey, hasKey: true}
 				}
+				return
 			}
-			phase := asString(asMap(podObj["status"])["phase"])
-			if phase == "Succeeded" || phase == "Failed" {
+			phase := podObj.Status.Phase
+			if phase == corev1.PodSucceeded || phase == corev1.PodFailed {
 				outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
 				return
 			}
-			if phase != "Running" {
+			if phase != corev1.PodRunning {
 				outcomes[i] = outcome{status: "skipped", detail: podRef, key: podKey, hasKey: true}
 				return
 			}
 		}
 
 		execStr := schema.FormatPodExecutionSeconds(math.Max(0.05, podSpec.RemainingDurationSec), 0.05)
-		patchAnns := map[string]any{
-			"kueue-optimizer.gke.io/pod-execution-time-seconds":     execStr,
-			"kueue-optimizer.gke.io/bootstrap-lag-compensation-sec": fmt.Sprintf("%.3f", bootstrapLagSec),
+		lagStr := fmt.Sprintf("%.3f", bootstrapLagSec)
+		patchAnns := map[string]*string{
+			"kueue-optimizer.gke.io/pod-execution-time-seconds":     &execStr,
+			"kueue-optimizer.gke.io/bootstrap-lag-compensation-sec": &lagStr,
 		}
 		if held {
 			patchAnns[FiniteT0HoldAnnotation] = nil
 			patchAnns[T0CompletionHoldAnnotation] = nil
 		}
-		patchBody := map[string]any{"metadata": map[string]any{"annotations": patchAnns}}
+		payload, mErr := json.Marshal(metadataAnnotationsPatch{
+			Metadata: metadataAnnotationsPatchBody{Annotations: patchAnns},
+		})
+		if mErr != nil {
+			outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (marshal PATCH: %v)", podRef, mErr), key: podKey, hasKey: true}
+			return
+		}
 
-		lastStatus := 0
+		var lastErr error
 		for attempt := 0; attempt < effAttempts; attempt++ {
-			stCode, rawResp, _ := client.APIRequest(c, "PATCH", podPath, patchBody, "application/merge-patch+json", k8sclient.DefaultRequestOptions())
-			lastStatus = stCode
-			if stCode == 404 {
+			reqCtx, cancel := withDefaultClientTimeout(c)
+			patchedPod, pErr := client.Clientset().CoreV1().Pods(podSpec.Namespace).Patch(reqCtx, podName, types.MergePatchType, payload, metav1.PatchOptions{})
+			cancel()
+			lastErr = pErr
+			if k8sclient.IsStatusNotFound(pErr) {
 				outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
 				return
 			}
-			if stCode >= 200 && stCode < 300 {
-				if len(rawResp) > 0 {
-					var patchedObj map[string]any
-					if json.Unmarshal(rawResp, &patchedObj) == nil {
-						phase := asString(asMap(patchedObj["status"])["phase"])
-						if phase == "Succeeded" || phase == "Failed" {
-							outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
-							return
-						}
-					}
+			if pErr == nil {
+				if patchedPod != nil && (patchedPod.Status.Phase == corev1.PodSucceeded || patchedPod.Status.Phase == corev1.PodFailed) {
+					outcomes[i] = outcome{status: "expired", detail: podRef, key: podKey, hasKey: true}
+					return
 				}
 				outcomes[i] = outcome{status: "patched", detail: podRef, key: podKey, hasKey: true}
 				return
@@ -445,7 +447,12 @@ func CompensateFiniteT0PodsForBootstrapLag(
 				}
 			}
 		}
-		outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (PATCH HTTP %d)", podRef, lastStatus), key: podKey, hasKey: true}
+		var apiStatus apierrors.APIStatus
+		if errors.As(lastErr, &apiStatus) && apiStatus.Status().Code > 0 {
+			outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (PATCH HTTP %d)", podRef, apiStatus.Status().Code), key: podKey, hasKey: true}
+		} else {
+			outcomes[i] = outcome{status: "failed", detail: fmt.Sprintf("%s (PATCH err: %v)", podRef, lastErr), key: podKey, hasKey: true}
+		}
 	})
 
 	if held && hold != nil {

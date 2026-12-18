@@ -22,27 +22,28 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
 func TestEnsureMultiKueueClusterKubeconfig(t *testing.T) {
-	doc := map[string]any{
-		"apiVersion": "kueue.x-k8s.io/v1beta2",
-		"kind":       "MultiKueueCluster",
-		"metadata":   map[string]any{"name": "worker-1"},
-		"spec": map[string]any{
-			"clusterSource": map[string]any{
-				"clusterProfileRef": map[string]any{"name": "cp-1"},
-				"kubeConfig":        map[string]any{"locationType": "Path", "location": "/etc/secret"},
+	doc := &kueuev1beta2.MultiKueueCluster{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "MultiKueueCluster"},
+		ObjectMeta: metav1.ObjectMeta{Name: "worker-1"},
+		Spec: kueuev1beta2.MultiKueueClusterSpec{
+			ClusterSource: kueuev1beta2.ClusterSource{
+				ClusterProfileRef: &kueuev1beta2.ClusterProfileReference{Name: "cp-1"},
+				KubeConfig:        &kueuev1beta2.KubeConfig{LocationType: kueuev1beta2.PathLocationType, Location: "/etc/secret"},
 			},
 		},
 	}
 	EnsureMultiKueueClusterKubeconfig(doc, "mk-worker-1-kc", true)
-	cs := asMap(asMap(doc["spec"])["clusterSource"])
-	if _, hasCPR := cs["clusterProfileRef"]; hasCPR {
+	if doc.Spec.ClusterSource.ClusterProfileRef != nil {
 		t.Fatalf("expected clusterProfileRef to be stripped")
 	}
-	kc := asMap(cs["kubeConfig"])
-	if asString(kc["locationType"]) != "Secret" || asString(kc["location"]) != "mk-worker-1-kc" {
+	kc := doc.Spec.ClusterSource.KubeConfig
+	if kc == nil || kc.LocationType != kueuev1beta2.SecretLocationType || kc.Location != "mk-worker-1-kc" {
 		t.Fatalf("unexpected kubeConfig: %+v", kc)
 	}
 }

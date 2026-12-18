@@ -228,9 +228,9 @@ func partitionAdmittedCandidates(
 
 			if !isWorkerMKCopy &&
 				cand.FromWorkflowsJSON &&
-				len(cand.RawObj) > 0 &&
+				t0HasObject(cand.RawObj) &&
 				cand.Kind != "PodGroup" &&
-				(schema.HasKueueQueueOrDomain(cand.RawObj, cand.LocalQueueName, false) ||
+				(schema.HasKueueQueueOrDomain(cand.RawObj.Object, cand.LocalQueueName, false) ||
 					cand.ExecInfo != nil ||
 					(opts.ManageJobsWithoutQueueName && !schema.SystemNamespaces[cand.OrigNamespace])) {
 				for _, pSeq := range cand.preemptSeqs() {
@@ -427,7 +427,6 @@ func partitionAdmittedCandidates(
 				Kind:              ownerKind,
 				Name:              ownerName,
 				LocalQueueName:    wInfo.LocalQueueName,
-				RawObj:            map[string]any{},
 				ExecInfo:          wInfo,
 				FromWorkflowsJSON: false,
 			})
@@ -440,16 +439,16 @@ func partitionAdmittedCandidates(
 
 func matchInitialPodsToCandidates(
 	activeCandidates []*admittedInitialCandidate,
-	qualifyingInitialPods []schema.InitialPodEntry,
+	qualifyingInitialPods []schema.ScrapedPodEntry,
 	pi *parsedInfra,
 	execIndex *schema.ExecutionTimeIndex,
 	scheduledNotAdmittedOwners map[schema.NamespaceNameKey]bool,
 	opts initialBuildOptions,
-) ([]*admittedInitialCandidate, map[int][]schema.InitialPodEntry, map[int]bool) {
+) ([]*admittedInitialCandidate, map[int][]schema.ScrapedPodEntry, map[int]bool) {
 	candidates := append([]*admittedInitialCandidate(nil), activeCandidates...)
 	hasEnrichedLinkage := false
 	for _, pe := range qualifyingInitialPods {
-		if asString(pe.Payload["workloadName"]) != "" || asString(pe.Payload["ownerName"]) != "" {
+		if pe.Payload != nil && (pe.Payload.WorkloadName != "" || pe.Payload.OwnerName != "") {
 			hasEnrichedLinkage = true
 			break
 		}
@@ -473,18 +472,18 @@ func matchInitialPodsToCandidates(
 		}
 	}
 
-	matchedPodsByCand := make(map[int][]schema.InitialPodEntry, len(candidates))
+	matchedPodsByCand := make(map[int][]schema.ScrapedPodEntry, len(candidates))
 	claimedPodIndices := map[int]bool{}
 	rejectedTier1WLs := map[schema.NamespaceNameKey]bool{}
 
 	// Tier 1: exact enriched linkage (workloadName / ownerKind+ownerName / ownerName).
 	for pIdx, pe := range qualifyingInitialPods {
-		if isAggregatedUnmanagedPodPayload(pe.Payload) {
+		if pe.Payload == nil || isAggregatedUnmanagedPodPayload(pe.Payload) {
 			continue
 		}
-		pWL := asString(pe.Payload["workloadName"])
-		pOKind := asString(pe.Payload["ownerKind"])
-		pOName := asString(pe.Payload["ownerName"])
+		pWL := pe.Payload.WorkloadName
+		pOKind := pe.Payload.OwnerKind
+		pOName := pe.Payload.OwnerName
 		if pWL == "" && pOName == "" {
 			continue
 		}
@@ -512,10 +511,7 @@ func matchInitialPodsToCandidates(
 		if targetIdx < 0 && pWL != "" &&
 			!scheduledNotAdmittedOwners[wlKey] &&
 			(pOName == "" || !scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: pe.Namespace, Name: pOName}]) {
-			origPNS := strings.TrimSpace(asString(pe.Payload["namespace"]))
-			if origPNS == "" {
-				origPNS = strings.TrimSpace(asString(asMap(pe.Payload["metadata"])["namespace"]))
-			}
+			origPNS := t0PodOrigNamespace(pe.Payload)
 			if origPNS == "" {
 				origPNS = "default"
 			}
@@ -566,7 +562,6 @@ func matchInitialPodsToCandidates(
 				Kind:              kind,
 				Name:              name,
 				LocalQueueName:    lq,
-				RawObj:            map[string]any{},
 				ExecInfo:          wInfo,
 				FromWorkflowsJSON: false,
 			})
@@ -614,7 +609,7 @@ func matchInitialPodsToCandidates(
 				continue
 			}
 			maxPods := 1000000
-			if len(cand.RawObj) > 0 || len(cand.MemberObjs) > 0 {
+			if t0HasObject(cand.RawObj) || len(cand.MemberObjs) > 0 {
 				psGroups := extractCandidatePodSetTemplates(cand)
 				if len(psGroups) > 0 {
 					maxPods = 0
@@ -672,12 +667,17 @@ func matchInitialPodsToCandidates(
 		sort.SliceStable(unclaimed, func(i, j int) bool {
 			piEntry := qualifyingInitialPods[unclaimed[i]]
 			pjEntry := qualifyingInitialPods[unclaimed[j]]
-			ni := asString(piEntry.Payload["placement"])
-			nj := asString(pjEntry.Payload["placement"])
-			li := asMap(asMap(pi.Nodes[ni]["metadata"])["labels"])
-			lj := asMap(asMap(pi.Nodes[nj]["metadata"])["labels"])
+			ni := t0PodPlacement(piEntry.Payload)
+			nj := t0PodPlacement(pjEntry.Payload)
+			var li, lj map[string]string
+			if nodeI := pi.Nodes[ni]; nodeI != nil {
+				li = nodeI.Labels
+			}
+			if nodeJ := pi.Nodes[nj]; nodeJ != nil {
+				lj = nodeJ.Labels
+			}
 			for _, k := range allTopoKeys {
-				vi, vj := asString(li[k]), asString(lj[k])
+				vi, vj := li[k], lj[k]
 				if vi != vj {
 					return vi < vj
 				}
@@ -696,10 +696,13 @@ func matchInitialPodsToCandidates(
 		unclaimedAccel := map[nsProfileKey][]int{}
 		for _, pIdx := range unclaimed {
 			pe := qualifyingInitialPods[pIdx]
-			reqs := asMap(pe.Payload["resourceRequest"])
-			fk := nsProfileKey{ns: pe.Namespace, profile: canonicalResourceProfileKey(reqs)}
+			var reqs map[string]string
+			if pe.Payload != nil {
+				reqs = pe.Payload.ResourceRequest
+			}
+			fk := nsProfileKey{ns: pe.Namespace, profile: canonicalResourceProfileKeyStr(reqs)}
 			unclaimedFull[fk] = append(unclaimedFull[fk], pIdx)
-			if ap := canonicalAccelProfileKey(reqs); ap != "" {
+			if ap := canonicalAccelProfileKeyStr(reqs); ap != "" {
 				ak := nsProfileKey{ns: pe.Namespace, profile: ap}
 				unclaimedAccel[ak] = append(unclaimedAccel[ak], pIdx)
 			}
@@ -709,7 +712,7 @@ func matchInitialPodsToCandidates(
 		accelCursor := map[nsProfileKey]int{}
 
 		for cIdx, cand := range candidates {
-			if len(matchedPodsByCand[cIdx]) > 0 || (len(cand.RawObj) == 0 && len(cand.MemberObjs) == 0) {
+			if len(matchedPodsByCand[cIdx]) > 0 || (!t0HasObject(cand.RawObj) && len(cand.MemberObjs) == 0) {
 				continue
 			}
 			lqChk, cqChk := resolveCQAndLQForCandidate(cand, pi, opts.ManageJobsWithoutQueueName)

@@ -21,8 +21,57 @@ import (
 	"sort"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+func unstructuredObject(u *unstructured.Unstructured) map[string]any {
+	if u == nil {
+		return nil
+	}
+	return u.Object
+}
+
+func ensureUnstructuredObject(u *unstructured.Unstructured) *unstructured.Unstructured {
+	if u == nil {
+		return &unstructured.Unstructured{Object: map[string]any{}}
+	}
+	if u.Object == nil {
+		u.Object = map[string]any{}
+	}
+	return u
+}
+
+func unstructuredMetaStringMap(u *unstructured.Unstructured, field string) map[string]string {
+	if u == nil || u.Object == nil {
+		return nil
+	}
+	raw := schema.AsMap(schema.AsMap(u.Object["metadata"])[field])
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(raw))
+	for k, v := range raw {
+		out[k] = schema.FormatScalar(v)
+	}
+	return out
+}
+
+func unstructuredAnnotationOrLabel(u *unstructured.Unstructured, key string) string {
+	if u == nil || u.Object == nil {
+		return ""
+	}
+	if anns := schema.MetaAnnotations(u.Object); anns != nil {
+		if v := strings.TrimSpace(schema.FormatScalar(anns[key])); v != "" {
+			return v
+		}
+	}
+	if lbls := schema.MetaLabels(u.Object); lbls != nil {
+		return strings.TrimSpace(schema.FormatScalar(lbls[key]))
+	}
+	return ""
+}
 
 type admittedInitialCandidate struct {
 	Namespace                string
@@ -30,12 +79,12 @@ type admittedInitialCandidate struct {
 	Kind                     string
 	Name                     string
 	LocalQueueName           string
-	RawObj                   map[string]any
+	RawObj                   *unstructured.Unstructured
 	ExecInfo                 *schema.WorkloadExecutionInfo
 	PreemptItem              *ScheduledWorkflow
 	PreemptSeqs              []int
 	FromWorkflowsJSON        bool
-	MemberObjs               []map[string]any
+	MemberObjs               []*unstructured.Unstructured
 	FirstSeenEpoch           float64
 	CreationEpoch            *float64
 	DeletedEpoch             *float64
@@ -70,7 +119,7 @@ func (c *admittedInitialCandidate) preemptSeqs() []int {
 type pendingNotAdmitted struct {
 	EvEpoch       float64
 	EvTSStr       string
-	RawObj        map[string]any
+	RawObj        *unstructured.Unstructured
 	LQName        string
 	CreationEpoch *float64
 	TriggerReason string
@@ -88,16 +137,16 @@ type workflowIncarnation struct {
 	FirstSeenEpoch       float64
 	FirstSeenState       string
 	CreationEpoch        *float64
-	RawObj               map[string]any
+	RawObj               *unstructured.Unstructured
 	LQName               string
 	ScheduledItem        *ScheduledWorkflow
 	PendingNotAdmitted   *pendingNotAdmitted
 	DeletedEpoch         *float64
 	DeletedTSStr         string
-	MemberObjs           map[string]map[string]any
+	MemberObjs           map[string]*unstructured.Unstructured
 	ReadyReplicas        *int
 	LastSpecDigest       string
-	LastPreparedManifest map[string]any
+	LastPreparedManifest *unstructured.Unstructured
 	Updates              []ScheduledWorkflowUpdate
 	AssignedClusterName  string
 	MultiKueueOrigin     string
@@ -107,35 +156,34 @@ type workflowIncarnation struct {
 	NotAdmittedEpoch     *float64
 }
 
-func extractMultiKueueWorkflowFields(pl, rawObj map[string]any) (assigned, origin, prebuilt, wlName, originUID string) {
-	meta := asMap(rawObj["metadata"])
-	lbls := asMap(meta["labels"])
-	anns := asMap(meta["annotations"])
-	assigned = strings.TrimSpace(asString(pl["assignedClusterName"]))
+func extractMultiKueueWorkflowFields(pl schema.WorkflowPayload, rawObj *unstructured.Unstructured) (assigned, origin, prebuilt, wlName, originUID string) {
+	lbls := unstructuredMetaStringMap(rawObj, "labels")
+	anns := unstructuredMetaStringMap(rawObj, "annotations")
+	assigned = strings.TrimSpace(pl.AssignedClusterName)
 	origin = firstNonEmpty(
-		strings.TrimSpace(asString(pl["multiKueueOrigin"])),
-		strings.TrimSpace(asString(lbls["kueue.x-k8s.io/multikueue-origin"])),
-		strings.TrimSpace(asString(anns["kueue.x-k8s.io/multikueue-origin"])),
+		strings.TrimSpace(pl.MultiKueueOrigin),
+		strings.TrimSpace(lbls["kueue.x-k8s.io/multikueue-origin"]),
+		strings.TrimSpace(anns["kueue.x-k8s.io/multikueue-origin"]),
 	)
 	prebuilt = firstNonEmpty(
-		strings.TrimSpace(asString(pl["prebuiltWorkloadName"])),
-		strings.TrimSpace(asString(lbls["kueue.x-k8s.io/prebuilt-workload-name"])),
-		strings.TrimSpace(asString(anns["kueue.x-k8s.io/prebuilt-workload-name"])),
+		strings.TrimSpace(pl.PrebuiltWorkloadName),
+		strings.TrimSpace(lbls["kueue.x-k8s.io/prebuilt-workload-name"]),
+		strings.TrimSpace(anns["kueue.x-k8s.io/prebuilt-workload-name"]),
 	)
 	wlName = firstNonEmpty(
-		strings.TrimSpace(asString(pl["workloadName"])),
-		strings.TrimSpace(asString(anns["kueue.x-k8s.io/workload"])),
+		strings.TrimSpace(pl.WorkloadName),
+		strings.TrimSpace(anns["kueue.x-k8s.io/workload"]),
 	)
 	originUID = firstNonEmpty(
-		strings.TrimSpace(asString(pl["multiKueueOriginUID"])),
-		strings.TrimSpace(asString(lbls["kueue.x-k8s.io/multikueue-origin-uid"])),
-		strings.TrimSpace(asString(anns["kueue.x-k8s.io/multikueue-origin-uid"])),
+		strings.TrimSpace(pl.MultiKueueOriginUID),
+		strings.TrimSpace(lbls["kueue.x-k8s.io/multikueue-origin-uid"]),
+		strings.TrimSpace(anns["kueue.x-k8s.io/multikueue-origin-uid"]),
 	)
 	return
 }
 
 type buildScheduledWorkflowParams struct {
-	RawObj                       map[string]any
+	RawObj                       *unstructured.Unstructured
 	Kind                         string
 	Name                         string
 	Namespace                    string
@@ -231,11 +279,11 @@ func isWorkerMultiKueueCopy(origin, prebuilt, originUID string, execInfo *schema
 }
 
 func prepareDeploymentManifest(
-	rawObj map[string]any,
+	rawObj *unstructured.Unstructured,
 	lqName, pauseImageOverride, overrideWorkloadNS string,
 	speedup, minPodDurationSec float64,
 	preserveMultiKueue bool,
-) map[string]any {
+) *unstructured.Unstructured {
 	depDoc, _ := InjectPodExecutionTimeAndSanitizeWorkflow(rawObj, SanitizeWorkflowOptions{
 		ExecStr:                  "1",
 		RawDurationSec:           1.0,
@@ -247,19 +295,18 @@ func prepareDeploymentManifest(
 		TranslateUnsupportedCRDs: true,
 		PreserveMultiKueue:       preserveMultiKueue,
 	})
-	if lqName != "" {
-		depMeta := ensureMap(depDoc, "metadata")
-		depLabels := copyStringAnyMap(asMap(depMeta["labels"]))
-		if asString(depLabels["kueue.x-k8s.io/queue-name"]) == "" {
+	if lqName != "" && depDoc != nil {
+		depDoc = ensureUnstructuredObject(depDoc)
+		depLabels := schema.EnsureMap(schema.EnsureMap(depDoc.Object, "metadata"), "labels")
+		if schema.FormatScalar(depLabels["kueue.x-k8s.io/queue-name"]) == "" {
 			depLabels["kueue.x-k8s.io/queue-name"] = lqName
-			depMeta["labels"] = depLabels
 		}
 	}
 	return depDoc
 }
 
 func resolveWorkflowExecDuration(
-	rawObj map[string]any,
+	rawObj *unstructured.Unstructured,
 	execIndex *schema.ExecutionTimeIndex,
 	origNS, kind, name string,
 	defaultExecSec float64,
@@ -269,12 +316,13 @@ func resolveWorkflowExecDuration(
 	incarnationIndex int,
 	parentJobSetName, pgName string,
 ) (float64, bool, bool, error) {
-	existingPodAnn, hasExplicit := schema.ExtractExistingPodExecSeconds(rawObj)
+	rawMap := unstructuredObject(rawObj)
+	existingPodAnn, hasExplicit := schema.ExtractExistingPodExecSeconds(rawMap)
 	fallbackDur := defaultExecSec
 	if hasExplicit && existingPodAnn > 0 {
 		fallbackDur = existingPodAnn
 	}
-	wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(rawObj)
+	wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(rawMap)
 	durOpts := &schema.ResolveDurationOptions{
 		InterruptedDurationMultiplier: interruptedMult,
 		InterruptedDurationOverride:   interruptedOverride,
@@ -324,57 +372,67 @@ func defaultManifestGVKForKind(kind string) (string, string) {
 	}
 }
 
-func extractDeploymentTemplateHash(manifest map[string]any) string {
-	return asString(asMap(asMap(asMap(asMap(manifest["spec"])["template"])["metadata"])["annotations"])["kueue-optimizer.gke.io/template-hash"])
+func extractDeploymentTemplateHash(manifest *unstructured.Unstructured) string {
+	if manifest == nil || manifest.Object == nil {
+		return ""
+	}
+	v, _, _ := unstructured.NestedString(manifest.Object, "spec", "template", "metadata", "annotations", "kueue-optimizer.gke.io/template-hash")
+	return v
 }
 
-func deploymentSpecDigest(manifest map[string]any) (string, error) {
-	meta := asMap(manifest["metadata"])
+func deploymentSpecDigest(manifest *unstructured.Unstructured) (string, error) {
 	labels := map[string]string{}
-	for k, v := range asMap(meta["labels"]) {
+	for k, v := range unstructuredMetaStringMap(manifest, "labels") {
 		if k != "kueue-optimizer.gke.io/testrunner" {
-			labels[k] = asString(v)
+			labels[k] = v
 		}
 	}
 	anns := map[string]string{}
-	for k, v := range asMap(meta["annotations"]) {
+	for k, v := range unstructuredMetaStringMap(manifest, "annotations") {
 		if !strings.HasPrefix(k, "deployment.kubernetes.io/") &&
 			k != "kueue-optimizer.gke.io/pod-execution-time-seconds" &&
 			k != "kueue-optimizer.gke.io/real-duration-sec" &&
 			k != "kueue-optimizer.gke.io/compressed-duration-sec" {
-			anns[k] = asString(v)
+			anns[k] = v
 		}
 	}
-	spec := asMap(manifest["spec"])
-	if spec == nil {
-		spec = map[string]any{}
+	var spec any = struct{}{}
+	if manifest != nil && manifest.Object != nil {
+		if s, ok, _ := unstructured.NestedMap(manifest.Object, "spec"); ok && s != nil {
+			spec = s
+		}
 	}
-	raw, err := json.Marshal(map[string]any{
-		"annotations": anns,
-		"labels":      labels,
-		"spec":        spec,
-	})
+	payload := struct {
+		Annotations map[string]string `json:"annotations"`
+		Labels      map[string]string `json:"labels"`
+		Spec        any               `json:"spec"`
+	}{
+		Annotations: anns,
+		Labels:      labels,
+		Spec:        spec,
+	}
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return "", fmt.Errorf("marshal deployment spec digest: %w", err)
 	}
 	return string(raw), nil
 }
 
-func classifyDeploymentSpecUpdate(prevManifest, newManifest map[string]any, explicitTypes any) []string {
-	prevSpec := asMap(prevManifest["spec"])
-	newSpec := asMap(newManifest["spec"])
+func classifyDeploymentSpecUpdate(prevManifest, newManifest *unstructured.Unstructured, explicitTypes []string) []string {
+	prevSpec := schema.AsMap(unstructuredObject(prevManifest)["spec"])
+	newSpec := schema.AsMap(unstructuredObject(newManifest)["spec"])
 	prevRep := 1
 	if prevSpec != nil && prevSpec["replicas"] != nil {
-		prevRep = asInt(prevSpec["replicas"], 1)
+		prevRep = schema.ParseIntOr(prevSpec["replicas"], 1)
 	}
 	newRep := 1
 	if newSpec != nil && newSpec["replicas"] != nil {
-		newRep = asInt(newSpec["replicas"], 1)
+		newRep = schema.ParseIntOr(newSpec["replicas"], 1)
 	}
-	prevPaused := asBool(prevSpec["paused"])
-	newPaused := asBool(newSpec["paused"])
+	prevPaused, _ := schema.AsBool(prevSpec["paused"])
+	newPaused, _ := schema.AsBool(newSpec["paused"])
 	normMap := func(v any) map[string]any {
-		if m := asMap(v); m != nil {
+		if m := schema.AsMap(v); m != nil {
 			return m
 		}
 		return map[string]any{}
@@ -400,11 +458,10 @@ func classifyDeploymentSpecUpdate(prevManifest, newManifest map[string]any, expl
 		inferred = append(inferred, "StrategyChange")
 	}
 
-	if expList := asSlice(explicitTypes); expList != nil {
+	if explicitTypes != nil {
 		var clean []string
 		seen := map[string]bool{}
-		for _, x := range expList {
-			s := asString(x)
+		for _, s := range explicitTypes {
 			if s != "" && s != "StateTransition" && !seen[s] {
 				clean = append(clean, s)
 				seen[s] = true

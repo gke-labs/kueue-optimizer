@@ -16,36 +16,45 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
 	"sync"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlDoc map[string]any, placement, wlTS string) map[string]any {
-	podSets := asSlice(asMap(wlDoc["spec"])["podSets"])
+type workloadStatusMergePatch struct {
+	Status kueuev1beta2.WorkloadStatus `json:"status"`
+}
+
+func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wl *kueuev1beta2.Workload, placement, wlTS string) kueuev1beta2.WorkloadStatus {
 	psName := "main"
-	if len(podSets) > 0 {
-		if n := asString(asMap(podSets[0])["name"]); n != "" {
-			psName = n
-		}
+	if wl != nil && len(wl.Spec.PodSets) > 0 && wl.Spec.PodSets[0].Name != "" {
+		psName = string(wl.Spec.PodSets[0].Name)
 	}
 
 	coveredToFlavors, allCQFlavors := extractCQResourceGroupFlavors(idep.CQDoc)
 
-	var nodeDoc map[string]any
+	var node *corev1.Node
 	if placement != "" {
-		nodeDoc = idep.NodesByName[placement]
+		node = idep.NodesByName[placement]
 	}
 
 	scrapedFlavorsByRK := make(map[string]map[string]bool)
 	for _, sPSA := range idep.ScrapedPodSetAssignments {
-		for rk, rawFN := range asMap(sPSA["flavors"]) {
-			fn := asString(rawFN)
+		for rawRK, rawFN := range sPSA.Flavors {
+			rk := string(rawRK)
+			fn := string(rawFN)
 			if _, ok := idep.FlavorsByName[fn]; ok {
 				if scrapedFlavorsByRK[rk] == nil {
 					scrapedFlavorsByRK[rk] = make(map[string]bool)
@@ -60,9 +69,9 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlD
 			return ""
 		}
 		sortedCands := sortedMapKeys(cands)
-		if nodeDoc != nil {
+		if node != nil {
 			for _, fn := range sortedCands {
-				if nodeMatchesFlavor(nodeDoc, idep.FlavorsByName[fn]) {
+				if nodeMatchesFlavor(node, idep.FlavorsByName[fn]) {
 					return fn
 				}
 			}
@@ -77,20 +86,20 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wlD
 	targetResources := selectTargetResources(idep.PerPodRequests, coveredToFlavors, false)
 	entry := buildPodSetAssignmentEntry(
 		psName, 1, targetResources, idep.PerPodRequests,
-		coveredToFlavors, allCQFlavors, idep.FlavorsByName, nodeDoc, nil, pickScrapedFlv,
+		coveredToFlavors, allCQFlavors, idep.FlavorsByName, node, nil, pickScrapedFlv,
 	)
 	psa := entry.PSA
 	if entry.TASTopology != "" && placement != "" {
 		if topoDoc, ok := idep.TopologiesByName[entry.TASTopology]; ok {
 			if ta := schema.BuildTopologyAssignment([]string{placement}, extractTopologyLevels(topoDoc), idep.NodesByName); ta != nil {
-				psa["topologyAssignment"] = ta
+				psa.TopologyAssignment = ta
 			}
 		}
 	}
 
 	return buildPreAdmittedWorkloadStatus(
 		idep.ClusterQueueName,
-		[]any{psa},
+		[]kueuev1beta2.PodSetAssignment{psa},
 		wlTS,
 		"Pre-admitted initial Deployment replica at scenario start",
 		CQApplicableAdmissionChecks(idep.CQDoc, entry.AssignedFlvs),
@@ -121,19 +130,19 @@ func BootstrapInitialDeployments(
 		)
 	}
 
-	initialApplyDocs := make([]map[string]any, 0, len(initialDeployments))
-	var pausedToRestore []map[string]any
+	initialApplyDocs := make([]*appsv1.Deployment, 0, len(initialDeployments))
+	var pausedToRestore []*appsv1.Deployment
 	for _, d := range initialDeployments {
-		if d.AdmittedReplicas > 0 && asBool(asMap(d.Manifest["spec"])["paused"]) {
-			unpaused := deepCopyMap(d.Manifest)
-			ensureMap(unpaused, "spec")["paused"] = false
+		if d.AdmittedReplicas > 0 && d.Manifest != nil && d.Manifest.Spec.Paused {
+			unpaused := d.Manifest.DeepCopy()
+			unpaused.Spec.Paused = false
 			initialApplyDocs = append(initialApplyDocs, unpaused)
 			pausedToRestore = append(pausedToRestore, d.Manifest)
 		} else {
 			initialApplyDocs = append(initialApplyDocs, d.Manifest)
 		}
 	}
-	if err := client.ApplyManifestsParallel(ctx, initialApplyDocs, 16, ""); err != nil {
+	if err := k8sclient.ApplySliceParallel(ctx, client, initialApplyDocs, 16, ""); err != nil {
 		return err
 	}
 
@@ -177,7 +186,7 @@ func BootstrapInitialDeployments(
 	namespaces := sortedMapKeys(nsSet)
 	type podWLPair struct {
 		podName string
-		wlDoc   map[string]any
+		wl      *kueuev1beta2.Workload
 	}
 	matchedByIdx := make(map[int][]podWLPair)
 	waitStart := time.Now()
@@ -186,39 +195,61 @@ func BootstrapInitialDeployments(
 	for time.Now().Before(waitDeadline) {
 		rsByDep := make(map[[2]string]map[string]bool)
 		podsByRS := make(map[[2]string][]string)
-		wlByPod := make(map[[2]string]map[string]any)
+		wlByPod := make(map[[2]string]*kueuev1beta2.Workload)
 
 		for _, nsQ := range namespaces {
-			if rsItems, err := client.ListItems(ctx, fmt.Sprintf("/apis/apps/v1/namespaces/%s/replicasets", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
-				for _, rsIt := range rsItems {
-					rsn := schema.MetaName(rsIt)
-					if rsn == "" {
-						continue
-					}
-					for _, depName := range schema.OwnerRefNames(rsIt, "Deployment") {
-						k := [2]string{nsQ, depName}
-						if rsByDep[k] == nil {
-							rsByDep[k] = make(map[string]bool)
+			if client != nil && client.Clientset() != nil {
+				rsCtx, rsCancel := withDefaultClientTimeout(ctx)
+				rsList, err := client.Clientset().AppsV1().ReplicaSets(nsQ).List(rsCtx, metav1.ListOptions{})
+				rsCancel()
+				if err == nil && rsList != nil {
+					for i := range rsList.Items {
+						rsIt := &rsList.Items[i]
+						if rsIt.Name == "" {
+							continue
 						}
-						rsByDep[k][rsn] = true
+						for _, ref := range rsIt.OwnerReferences {
+							if ref.Kind != "Deployment" || ref.Name == "" {
+								continue
+							}
+							k := [2]string{nsQ, ref.Name}
+							if rsByDep[k] == nil {
+								rsByDep[k] = make(map[string]bool)
+							}
+							rsByDep[k][rsIt.Name] = true
+						}
+					}
+				}
+				podCtx, podCancel := withDefaultClientTimeout(ctx)
+				podList, err := client.Clientset().CoreV1().Pods(nsQ).List(podCtx, metav1.ListOptions{})
+				podCancel()
+				if err == nil && podList != nil {
+					for i := range podList.Items {
+						pIt := &podList.Items[i]
+						if pIt.Name == "" {
+							continue
+						}
+						for _, ref := range pIt.OwnerReferences {
+							if ref.Kind == "ReplicaSet" && ref.Name != "" {
+								podsByRS[[2]string{nsQ, ref.Name}] = append(podsByRS[[2]string{nsQ, ref.Name}], pIt.Name)
+							}
+						}
 					}
 				}
 			}
-			if podItems, err := client.ListItems(ctx, fmt.Sprintf("/api/v1/namespaces/%s/pods", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
-				for _, pIt := range podItems {
-					pn := schema.MetaName(pIt)
-					if pn == "" {
-						continue
-					}
-					for _, rsName := range schema.OwnerRefNames(pIt, "ReplicaSet") {
-						podsByRS[[2]string{nsQ, rsName}] = append(podsByRS[[2]string{nsQ, rsName}], pn)
-					}
-				}
-			}
-			if wlItems, err := client.ListItems(ctx, fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads", nsQ), k8sclient.DefaultRequestOptions()); err == nil {
-				for _, wlIt := range wlItems {
-					if podNames := schema.OwnerRefNames(wlIt, "Pod"); len(podNames) > 0 {
-						wlByPod[[2]string{nsQ, podNames[0]}] = wlIt
+			if client != nil && client.Kueue() != nil {
+				wlCtx, wlCancel := withDefaultClientTimeout(ctx)
+				wlList, err := client.Kueue().KueueV1beta2().Workloads(nsQ).List(wlCtx, metav1.ListOptions{})
+				wlCancel()
+				if err == nil && wlList != nil {
+					for i := range wlList.Items {
+						wlIt := &wlList.Items[i]
+						for _, ref := range wlIt.OwnerReferences {
+							if ref.Kind == "Pod" && ref.Name != "" {
+								wlByPod[[2]string{nsQ, ref.Name}] = wlIt
+								break
+							}
+						}
 					}
 				}
 			}
@@ -237,8 +268,8 @@ func BootstrapInitialDeployments(
 			slices.Sort(ownedPods)
 			var curPairs []podWLPair
 			for _, pn := range ownedPods {
-				if wlDoc, ok := wlByPod[[2]string{ad.idep.Namespace, pn}]; ok {
-					curPairs = append(curPairs, podWLPair{podName: pn, wlDoc: wlDoc})
+				if wl, ok := wlByPod[[2]string{ad.idep.Namespace, pn}]; ok {
+					curPairs = append(curPairs, podWLPair{podName: pn, wl: wl})
 				}
 			}
 			allDesired := len(ownedPods) >= ad.idep.DesiredReplicas && len(curPairs) >= ad.idep.DesiredReplicas
@@ -277,7 +308,7 @@ func BootstrapInitialDeployments(
 	type patchTask struct {
 		ns     string
 		wlName string
-		status map[string]any
+		status kueuev1beta2.WorkloadStatus
 	}
 	var initialTasks []patchTask
 	var finalTasks []patchTask
@@ -285,18 +316,18 @@ func BootstrapInitialDeployments(
 	for _, ad := range activeDeps {
 		wlTS := refNow.Add(-time.Duration(depAgeOffsets[ad.idx] * float64(time.Second))).UTC().Format(time.RFC3339)
 		for idxP, pair := range matchedByIdx[ad.idx] {
-			wlName := asString(asMap(pair.wlDoc["metadata"])["name"])
+			wlName := pair.wl.Name
 			plc := ""
 			if idxP < len(ad.idep.Placements) {
 				plc = ad.idep.Placements[idxP]
 			}
 			initialTasks = append(initialTasks, patchTask{
 				ns: ad.idep.Namespace, wlName: wlName,
-				status: buildSinglePodDeploymentWorkloadStatus(ad.idep, pair.wlDoc, plc, nowTS),
+				status: buildSinglePodDeploymentWorkloadStatus(ad.idep, pair.wl, plc, nowTS),
 			})
 			finalTasks = append(finalTasks, patchTask{
 				ns: ad.idep.Namespace, wlName: wlName,
-				status: buildSinglePodDeploymentWorkloadStatus(ad.idep, pair.wlDoc, plc, wlTS),
+				status: buildSinglePodDeploymentWorkloadStatus(ad.idep, pair.wl, plc, wlTS),
 			})
 			admittedPodKeys = append(admittedPodKeys, [2]string{ad.idep.Namespace, pair.podName})
 		}
@@ -307,12 +338,19 @@ func BootstrapInitialDeployments(
 		var firstErr error
 		if err := runParallel(ctx, len(tasks), min(16, len(tasks)), func(c context.Context, i int) {
 			t := tasks[i]
-			_, _, err := CheckedAPIRequest(
-				c, client, "PATCH",
-				fmt.Sprintf("/apis/kueue.x-k8s.io/v1beta2/namespaces/%s/workloads/%s/status", t.ns, t.wlName),
-				map[string]any{"status": t.status}, "application/merge-patch+json", false,
-				fmt.Sprintf("Failed to patch t0 Deployment Workload status '%s/%s'", t.ns, t.wlName),
-			)
+			var err error
+			if client == nil || client.Kueue() == nil {
+				err = fmt.Errorf("Failed to patch t0 Deployment Workload status '%s/%s': chamber client is nil", t.ns, t.wlName)
+			} else if payload, mErr := json.Marshal(workloadStatusMergePatch{Status: t.status}); mErr != nil {
+				err = fmt.Errorf("Failed to patch t0 Deployment Workload status '%s/%s': %w", t.ns, t.wlName, mErr)
+			} else {
+				reqCtx, cancel := withDefaultClientTimeout(c)
+				_, pErr := client.Kueue().KueueV1beta2().Workloads(t.ns).Patch(reqCtx, t.wlName, types.MergePatchType, payload, metav1.PatchOptions{}, "status")
+				cancel()
+				if pErr != nil {
+					err = fmt.Errorf("Failed to patch t0 Deployment Workload status '%s/%s': %w", t.ns, t.wlName, pErr)
+				}
+			}
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {
@@ -336,7 +374,7 @@ func BootstrapInitialDeployments(
 		return err
 	}
 	if len(pausedToRestore) > 0 {
-		if err := client.ApplyManifestsParallel(ctx, pausedToRestore, 16, ""); err != nil {
+		if err := k8sclient.ApplySliceParallel(ctx, client, pausedToRestore, 16, ""); err != nil {
 			return err
 		}
 	}

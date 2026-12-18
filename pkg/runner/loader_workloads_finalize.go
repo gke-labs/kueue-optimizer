@@ -17,6 +17,8 @@ package runner
 import (
 	"sort"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -63,7 +65,7 @@ func finalizeWorkflowIncarnations(
 
 			orderedMembers := sortedMapValues(inc.MemberObjs)
 			if orderedMembers == nil {
-				orderedMembers = []map[string]any{}
+				orderedMembers = []*unstructured.Unstructured{}
 			}
 
 			if isWorkerMultiKueueCopy(inc.MultiKueueOrigin, inc.PrebuiltWorkloadName, inc.MultiKueueOriginUID, info, opts.IsMultiKueueWorker) {
@@ -152,12 +154,13 @@ func finalizeWorkflowIncarnations(
 				if info != nil && len(candIntEpochs) > 0 {
 					preemptEpoch := candIntEpochs[0]
 					preemptFromExecIndex = true
-					existingPodAnn, hasExplicitPodAnn := schema.ExtractExistingPodExecSeconds(inc.RawObj)
+					rawObjMap := unstructuredObject(inc.RawObj)
+					existingPodAnn, hasExplicitPodAnn := schema.ExtractExistingPodExecSeconds(rawObjMap)
 					fallbackDur := opts.DefaultExecSec
 					if hasExplicitPodAnn && existingPodAnn > 0 {
 						fallbackDur = existingPodAnn
 					}
-					wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(inc.RawObj)
+					wfTrueDur, wfMult := schema.ExtractWorkflowTrueDurationAndMultiplier(rawObjMap)
 					rawDur, err := info.ResolvedDurationSec(fallbackDur, &schema.ResolveDurationOptions{
 						InterruptedDurationMultiplier: opts.InterruptedDurationMultiplier,
 						InterruptedDurationOverride:   opts.InterruptedDurationOverride,
@@ -269,16 +272,18 @@ func finalizeWorkflowIncarnations(
 				if !completedCleanly || hasLaterIncarnation {
 					var mAPI, mKind, appliedName string
 					if inc.ScheduledItem != nil {
-						mAPI = asString(inc.ScheduledItem.Manifest["apiVersion"])
-						mKind = asString(inc.ScheduledItem.Manifest["kind"])
-						appliedName = asString(asMap(inc.ScheduledItem.Manifest["metadata"])["name"])
+						if inc.ScheduledItem.Manifest != nil {
+							mAPI = inc.ScheduledItem.Manifest.GetAPIVersion()
+							mKind = inc.ScheduledItem.Manifest.GetKind()
+							appliedName = inc.ScheduledItem.Manifest.GetName()
+						}
 						if appliedName == "" {
 							appliedName = inc.Name
 						}
 					} else {
 						mAPI, mKind = defaultManifestGVKForKind(inc.Kind)
 						appliedName = inc.Name
-						if len(inc.RawObj) > 0 && inc.Kind != "PodGroup" {
+						if inc.RawObj != nil && len(inc.RawObj.Object) > 0 && inc.Kind != "PodGroup" {
 							tmpDoc, _ := InjectPodExecutionTimeAndSanitizeWorkflow(inc.RawObj, SanitizeWorkflowOptions{
 								ExecStr:                  "1",
 								RawDurationSec:           1.0,
@@ -290,14 +295,14 @@ func finalizeWorkflowIncarnations(
 								PreserveMultiKueue:       opts.PreserveMultiKueue,
 								LocalQueueName:           inc.LQName,
 							})
-							if len(tmpDoc) > 0 {
-								if v := asString(tmpDoc["apiVersion"]); v != "" {
+							if tmpDoc != nil && len(tmpDoc.Object) > 0 {
+								if v := tmpDoc.GetAPIVersion(); v != "" {
 									mAPI = v
 								}
-								if v := asString(tmpDoc["kind"]); v != "" {
+								if v := tmpDoc.GetKind(); v != "" {
 									mKind = v
 								}
-								if v := asString(asMap(tmpDoc["metadata"])["name"]); v != "" {
+								if v := tmpDoc.GetName(); v != "" {
 									appliedName = v
 								}
 							}
@@ -310,7 +315,10 @@ func finalizeWorkflowIncarnations(
 					}
 					if len(expandedLWS) > 1 {
 						for _, repSW := range expandedLWS {
-							repApplied := asString(asMap(repSW.Manifest["metadata"])["name"])
+							var repApplied string
+							if repSW.Manifest != nil {
+								repApplied = repSW.Manifest.GetName()
+							}
 							if repApplied == "" {
 								repApplied = repSW.Name
 							}
@@ -373,7 +381,7 @@ func finalizeWorkflowIncarnations(
 	}, nil
 }
 
-func newAdmittedCandidateFromInc(inc *workflowIncarnation, info *schema.WorkloadExecutionInfo, orderedMembers []map[string]any) *admittedInitialCandidate {
+func newAdmittedCandidateFromInc(inc *workflowIncarnation, info *schema.WorkloadExecutionInfo, orderedMembers []*unstructured.Unstructured) *admittedInitialCandidate {
 	return &admittedInitialCandidate{
 		Namespace:            inc.NS,
 		OrigNamespace:        inc.OrigNS,

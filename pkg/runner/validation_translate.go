@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -73,13 +75,20 @@ func formatLWSNameLabelValue(origOwner string) string {
 	return prefix + "-" + hashTag
 }
 
-func normalizeWorkflowName(meta, ann map[string]any, maxNameLen int) string {
-	curName := asString(meta["name"])
+func normalizeWorkflowName(u *unstructured.Unstructured, maxNameLen int) string {
+	if u == nil {
+		return "workflow"
+	}
+	u = ensureUnstructuredObject(u)
+	meta := schema.EnsureMap(u.Object, "metadata")
+	curName := schema.FormatScalar(meta["name"])
 	if curName == "" {
 		curName = "workflow"
 	}
 	if len(curName) > maxNameLen || !isASCIIAlpha(curName[0]) {
-		orig := asString(ann["kueue-optimizer.gke.io/original-name"])
+		normalizeMetadataStringMaps(meta)
+		ann := schema.EnsureMap(meta, "annotations")
+		orig := schema.FormatScalar(ann["kueue-optimizer.gke.io/original-name"])
 		if orig == "" {
 			orig = curName
 		}
@@ -90,31 +99,34 @@ func normalizeWorkflowName(meta, ann map[string]any, maxNameLen int) string {
 		}
 		meta["name"] = "w-" + schema.SanitizeK8sName(base, maxNameLen-2)
 	}
-	if name := asString(meta["name"]); name != "" {
+	if name := schema.FormatScalar(meta["name"]); name != "" {
 		return name
 	}
 	return curName
 }
 
-func maxWorkflowNameLen(obj map[string]any, kind string) int {
-	spec := asMap(obj["spec"])
+func maxWorkflowNameLen(obj *unstructured.Unstructured, kind string) int {
+	if obj == nil {
+		obj = &unstructured.Unstructured{}
+	}
+	spec := schema.AsMap(obj.Object["spec"])
 	switch kind {
 	case "JobSet":
 		maxExtra := 13 // len("jobset-") + len("-abcde")
-		for idx, rjItem := range asSlice(spec["replicatedJobs"]) {
-			rj := asMap(rjItem)
+		for idx, rjItem := range schema.AsSlice(spec["replicatedJobs"]) {
+			rj := schema.AsMap(rjItem)
 			if rj == nil {
 				continue
 			}
-			rjName := asString(rj["name"])
+			rjName := schema.FormatScalar(rj["name"])
 			if rjName == "" {
 				rjName = fmt.Sprintf("ps-%d", idx)
 			}
-			replicas := max(1, asInt(rj["replicas"], 1))
-			jSpec := asMap(asMap(rj["template"])["spec"])
-			completions := asInt(jSpec["completions"], 0)
+			replicas := max(1, schema.ParseIntOr(rj["replicas"], 1))
+			jSpec := schema.AsMap(schema.AsMap(rj["template"])["spec"])
+			completions := schema.ParseIntOr(jSpec["completions"], 0)
 			if completions <= 0 {
-				completions = asInt(jSpec["parallelism"], 1)
+				completions = schema.ParseIntOr(jSpec["parallelism"], 1)
 			}
 			completions = max(1, completions)
 			podSuffix := fmt.Sprintf("-%s-%d-%d-abcde", rjName, replicas-1, completions-1)
@@ -124,9 +136,9 @@ func maxWorkflowNameLen(obj map[string]any, kind string) int {
 		}
 		return max(10, MaxK8sNameLen-maxExtra)
 	case "Job":
-		completions := asInt(spec["completions"], 0)
+		completions := schema.ParseIntOr(spec["completions"], 0)
 		if completions <= 0 {
-			completions = asInt(spec["parallelism"], 1)
+			completions = schema.ParseIntOr(spec["parallelism"], 1)
 		}
 		completions = max(1, completions)
 		maxExtra := max(10, len(fmt.Sprintf("-%d-abcde", completions-1)))
@@ -141,33 +153,41 @@ func maxWorkflowNameLen(obj map[string]any, kind string) int {
 // TranslateUnsupportedWorkflowToJobSet translates LeaderWorkerSet, RayJob, or RayCluster
 // into an equivalent gang-scheduled jobset.x-k8s.io/v1alpha2 JobSet.
 func TranslateUnsupportedWorkflowToJobSet(
-	obj map[string]any,
-	kind string,
-	pauseImage string,
+	obj *unstructured.Unstructured,
+	kind, pauseImage string,
 	preserveMultiKueue bool,
 	localQueueName string,
 	alreadyCopied bool,
-) map[string]any {
-	spec := asMap(obj["spec"])
-	meta := copyStringAnyMap(asMap(obj["metadata"]))
-	labels := copyStringAnyMap(asMap(meta["labels"]))
-	ann := copyStringAnyMap(asMap(meta["annotations"]))
+) *unstructured.Unstructured {
+	if obj == nil {
+		obj = &unstructured.Unstructured{}
+	}
+	rawObj := obj.Object
+	spec := schema.AsMap(rawObj["spec"])
+	jsDoc := ensureUnstructuredObject(nil)
+	jsDoc.SetAPIVersion("jobset.x-k8s.io/v1alpha2")
+	jsDoc.SetKind("JobSet")
+	if copiedMeta := schema.DeepCopyMap(schema.AsMap(rawObj["metadata"])); copiedMeta != nil {
+		jsDoc.Object["metadata"] = copiedMeta
+	}
+	meta := schema.EnsureMap(jsDoc.Object, "metadata")
+	normalizeMetadataStringMaps(meta)
+	labels := schema.EnsureMap(meta, "labels")
+	ann := schema.EnsureMap(meta, "annotations")
 	ann["kueue-optimizer.gke.io/translated-from-kind"] = kind
-	meta["annotations"] = ann
-	meta["labels"] = labels
 
 	findKueueMetaValue := func(key string) string {
-		if topVal := strings.TrimSpace(asString(ann[key])); topVal != "" {
+		if topVal := strings.TrimSpace(schema.FormatScalar(ann[key])); topVal != "" {
 			return topVal
 		}
-		for _, wfTpl := range schema.IterWorkflowPodTemplates(obj, kind) {
-			tMeta := asMap(wfTpl.Template["metadata"])
+		for _, wfTpl := range schema.IterWorkflowPodTemplates(rawObj, kind) {
+			tMeta := schema.AsMap(wfTpl.Template["metadata"])
 			if tMeta == nil {
 				continue
 			}
 			for _, mk := range []string{"labels", "annotations"} {
-				if m := asMap(tMeta[mk]); m != nil {
-					if val := strings.TrimSpace(asString(m[key])); val != "" {
+				if m := schema.AsMap(tMeta[mk]); m != nil {
+					if val := strings.TrimSpace(schema.FormatScalar(m[key])); val != "" {
 						return val
 					}
 				}
@@ -176,7 +196,7 @@ func TranslateUnsupportedWorkflowToJobSet(
 		return ""
 	}
 
-	if strings.TrimSpace(asString(labels["kueue.x-k8s.io/queue-name"])) == "" {
+	if strings.TrimSpace(schema.FormatScalar(labels["kueue.x-k8s.io/queue-name"])) == "" {
 		resolvedLQ := findKueueMetaValue("kueue.x-k8s.io/queue-name")
 		if resolvedLQ == "" {
 			resolvedLQ = strings.TrimSpace(localQueueName)
@@ -185,26 +205,22 @@ func TranslateUnsupportedWorkflowToJobSet(
 			labels["kueue.x-k8s.io/queue-name"] = resolvedLQ
 		}
 	}
-	if strings.TrimSpace(asString(labels["kueue.x-k8s.io/priority-class"])) == "" {
+	if strings.TrimSpace(schema.FormatScalar(labels["kueue.x-k8s.io/priority-class"])) == "" {
 		if resolvedPC := findKueueMetaValue("kueue.x-k8s.io/priority-class"); resolvedPC != "" {
 			labels["kueue.x-k8s.io/priority-class"] = resolvedPC
 		}
 	}
 
 	ensurePodTpl := func(rawTpl any) map[string]any {
-		var tpl map[string]any
-		if m := asMap(rawTpl); m != nil {
-			if alreadyCopied {
-				tpl = m
-			} else {
-				tpl = deepCopyMap(m)
-			}
-		} else {
+		tpl := schema.AsMap(rawTpl)
+		if tpl == nil {
 			tpl = map[string]any{}
+		} else if !alreadyCopied {
+			tpl = schema.DeepCopyMap(tpl)
 		}
-		pSpec := ensureMap(tpl, "spec")
+		pSpec := schema.EnsureMap(tpl, "spec")
 		pSpec["restartPolicy"] = "Never"
-		if len(asSlice(pSpec["containers"])) == 0 {
+		if len(schema.AsSlice(pSpec["containers"])) == 0 {
 			pSpec["containers"] = []any{map[string]any{"name": "pause", "image": pauseImage}}
 		}
 		return tpl
@@ -213,11 +229,11 @@ func TranslateUnsupportedWorkflowToJobSet(
 	makeReplicatedJob := func(name string, replicas, parallelism int, tpl map[string]any) map[string]any {
 		return map[string]any{
 			"name":     name,
-			"replicas": replicas,
+			"replicas": int64(replicas),
 			"template": map[string]any{
 				"spec": map[string]any{
-					"parallelism": parallelism,
-					"completions": parallelism,
+					"parallelism": int64(parallelism),
+					"completions": int64(parallelism),
 					"template":    tpl,
 				},
 			},
@@ -229,17 +245,20 @@ func TranslateUnsupportedWorkflowToJobSet(
 	case "LeaderWorkerSet":
 		replicas := 1
 		if spec != nil && spec["replicas"] != nil {
-			replicas = max(0, asInt(spec["replicas"], 1))
+			replicas = max(0, schema.ParseIntOr(spec["replicas"], 1))
 		}
-		lwt := asMap(spec["leaderWorkerTemplate"])
-		size := max(1, asInt(lwt["size"], 1))
-		leaderRaw := nonEmptyMap(lwt["leaderTemplate"])
+		lwt := schema.AsMap(spec["leaderWorkerTemplate"])
+		size := max(1, schema.ParseIntOr(lwt["size"], 1))
+		leaderRaw := schema.AsMap(lwt["leaderTemplate"])
+		if len(leaderRaw) == 0 {
+			leaderRaw = nil
+		}
 		hasLeader := leaderRaw != nil
 		if hasLeader && size > 1 {
 			leaderTpl := ensurePodTpl(leaderRaw)
-			workerRaw := nonEmptyMap(lwt["workerTemplate"])
-			if workerRaw == nil {
-				workerRaw = deepCopyMap(leaderRaw)
+			workerRaw := schema.AsMap(lwt["workerTemplate"])
+			if len(workerRaw) == 0 {
+				workerRaw = schema.DeepCopyMap(leaderRaw)
 			}
 			workerTpl := ensurePodTpl(workerRaw)
 			replicatedJobs = append(replicatedJobs,
@@ -247,8 +266,8 @@ func TranslateUnsupportedWorkflowToJobSet(
 				makeReplicatedJob("worker", replicas, size-1, workerTpl),
 			)
 		} else {
-			onlyRaw := nonEmptyMap(lwt["workerTemplate"])
-			if hasLeader || onlyRaw == nil {
+			onlyRaw := schema.AsMap(lwt["workerTemplate"])
+			if hasLeader || len(onlyRaw) == 0 {
 				onlyRaw = leaderRaw
 			}
 			replicatedJobs = append(replicatedJobs, makeReplicatedJob("worker", replicas, size, ensurePodTpl(onlyRaw)))
@@ -257,31 +276,31 @@ func TranslateUnsupportedWorkflowToJobSet(
 	case "RayJob", "RayCluster":
 		rcs := spec
 		if kind == "RayJob" {
-			rcs = asMap(spec["rayClusterSpec"])
+			rcs = schema.AsMap(spec["rayClusterSpec"])
 		}
 		if rcs != nil {
-			if headGrp := asMap(rcs["headGroupSpec"]); len(headGrp) > 0 {
+			if headGrp := schema.AsMap(rcs["headGroupSpec"]); len(headGrp) > 0 {
 				replicatedJobs = append(replicatedJobs, makeReplicatedJob("head", 1, 1, ensurePodTpl(headGrp["template"])))
 			}
 			seenRJNames := map[string]bool{"head": true, "submitter": true}
-			for idx, wgItem := range asSlice(rcs["workerGroupSpecs"]) {
-				wg := asMap(wgItem)
+			for idx, wgItem := range schema.AsSlice(rcs["workerGroupSpecs"]) {
+				wg := schema.AsMap(wgItem)
 				if wg == nil {
 					continue
 				}
 				wgRep := 1
 				if wg["replicas"] != nil {
-					wgRep = max(0, asInt(wg["replicas"], 1))
+					wgRep = max(0, schema.ParseIntOr(wg["replicas"], 1))
 				}
 				wgHosts := 1
 				if wg["numOfHosts"] != nil {
-					wgHosts = max(1, asInt(wg["numOfHosts"], 1))
+					wgHosts = max(1, schema.ParseIntOr(wg["numOfHosts"], 1))
 				}
 				wgPods := wgRep * wgHosts
 				if wgPods <= 0 {
 					continue
 				}
-				rawWGName := asString(wg["groupName"])
+				rawWGName := schema.FormatScalar(wg["groupName"])
 				if rawWGName == "" {
 					rawWGName = fmt.Sprintf("wg%d", idx)
 				}
@@ -309,8 +328,8 @@ func TranslateUnsupportedWorkflowToJobSet(
 				replicatedJobs = append(replicatedJobs, makeReplicatedJob(wgName, 1, wgPods, ensurePodTpl(wg["template"])))
 			}
 		}
-		subMode := strings.TrimSpace(asString(spec["submissionMode"]))
-		subTpl := asMap(spec["submitterPodTemplate"])
+		subMode := strings.TrimSpace(schema.FormatScalar(spec["submissionMode"]))
+		subTpl := schema.AsMap(spec["submitterPodTemplate"])
 		if kind == "RayJob" && len(subTpl) > 0 && (subMode == "" || subMode == "K8sJobMode" || len(replicatedJobs) == 0) {
 			replicatedJobs = append(replicatedJobs, makeReplicatedJob("submitter", 1, 1, ensurePodTpl(subTpl)))
 		}
@@ -320,24 +339,23 @@ func TranslateUnsupportedWorkflowToJobSet(
 		replicatedJobs = append(replicatedJobs, makeReplicatedJob("main", 1, 1, ensurePodTpl(nil)))
 	}
 
-	jsSpec := map[string]any{
-		"suspend":        true,
-		"replicatedJobs": replicatedJobs,
-	}
-	if preserveMultiKueue && spec != nil && spec["managedBy"] != nil && asString(spec["managedBy"]) != "" {
+	jsSpec := schema.EnsureMap(jsDoc.Object, "spec")
+	jsSpec["suspend"] = true
+	jsSpec["replicatedJobs"] = replicatedJobs
+	if preserveMultiKueue && spec != nil && spec["managedBy"] != nil && schema.FormatScalar(spec["managedBy"]) != "" {
 		jsSpec["managedBy"] = spec["managedBy"]
 	}
 	if kind == "RayJob" && spec != nil {
 		if rayDL, has := spec["activeDeadlineSeconds"]; has {
-			if rayDLInt, ok := asIntExact(rayDL); ok {
+			if rayDLInt, ok := schema.AsIntExact(rayDL); ok {
 				if rayDLInt > 0 {
-					jsSpec["activeDeadlineSeconds"] = rayDLInt
+					jsSpec["activeDeadlineSeconds"] = int64(rayDLInt)
 				} else if rayDLInt == 0 {
 					for _, rjItem := range replicatedJobs {
-						rj := asMap(rjItem)
-						rjJobSpec := ensureMap(ensureMap(rj, "template"), "spec")
+						rj := schema.AsMap(rjItem)
+						rjJobSpec := schema.EnsureMap(schema.EnsureMap(rj, "template"), "spec")
 						if _, exists := rjJobSpec["activeDeadlineSeconds"]; !exists {
-							rjJobSpec["activeDeadlineSeconds"] = 0
+							rjJobSpec["activeDeadlineSeconds"] = int64(0)
 						}
 					}
 				}
@@ -345,14 +363,7 @@ func TranslateUnsupportedWorkflowToJobSet(
 		}
 	}
 
-	jsDoc := map[string]any{
-		"apiVersion": "jobset.x-k8s.io/v1alpha2",
-		"kind":       "JobSet",
-		"metadata":   meta,
-		"spec":       jsSpec,
-	}
-	maxJSLen := maxWorkflowNameLen(jsDoc, "JobSet")
-	normalizeWorkflowName(meta, ann, maxJSLen)
+	normalizeWorkflowName(jsDoc, maxWorkflowNameLen(jsDoc, "JobSet"))
 	return jsDoc
 }
 
@@ -368,9 +379,9 @@ func formatLWSReplicaName(origOwner, baseName string, rIdx, maxLen int, repAnn m
 	}
 	suffix := fmt.Sprintf("-r%d", rIdx)
 	repName := baseName + suffix
-	preTruncated := repAnn != nil && asString(repAnn["kueue-optimizer.gke.io/original-name"]) != "" && origOwner != "" && baseName != origOwner
+	preTruncated := repAnn != nil && schema.FormatScalar(repAnn["kueue-optimizer.gke.io/original-name"]) != "" && origOwner != "" && baseName != origOwner
 	if preTruncated || len(repName) > maxLen || len(repName) == 0 || !isASCIIAlpha(repName[0]) {
-		if repAnn != nil && asString(repAnn["kueue-optimizer.gke.io/original-name"]) == "" && origOwner != "" {
+		if repAnn != nil && schema.FormatScalar(repAnn["kueue-optimizer.gke.io/original-name"]) == "" && origOwner != "" {
 			repAnn["kueue-optimizer.gke.io/original-name"] = origOwner
 		}
 		sum := sha256.Sum256([]byte(origOwner))
@@ -425,7 +436,12 @@ func parseBoundedLWSReplicas(raw any, ns, name string, def int) (int, error) {
 		}
 	case string:
 		trimmed := strings.TrimSpace(v)
-		if _, err := strconv.Atoi(trimmed); errors.Is(err, strconv.ErrRange) {
+		if n, err := strconv.Atoi(trimmed); err == nil {
+			if n > MaxLeaderWorkerSetReplicas {
+				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%d, exceeding maximum supported expansion of %d", ns, name, n, MaxLeaderWorkerSetReplicas)
+			}
+			return max(0, n), nil
+		} else if errors.Is(err, strconv.ErrRange) {
 			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range replicas=%q", ns, name, v)
 		}
 		if f, err := strconv.ParseFloat(trimmed, 64); errors.Is(err, strconv.ErrRange) || (err == nil && (math.IsNaN(f) || math.IsInf(f, 0))) {
@@ -434,7 +450,7 @@ func parseBoundedLWSReplicas(raw any, ns, name string, def int) (int, error) {
 			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%q, exceeding maximum supported expansion of %d", ns, name, v, MaxLeaderWorkerSetReplicas)
 		}
 	}
-	if n, ok := parseIntAny(raw); ok {
+	if n, ok := schema.AsIntExact(raw); ok {
 		if n > MaxLeaderWorkerSetReplicas {
 			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%d, exceeding maximum supported expansion of %d", ns, name, n, MaxLeaderWorkerSetReplicas)
 		}
@@ -450,17 +466,17 @@ func parseBoundedLWSReplicas(raw any, ns, name string, def int) (int, error) {
 // (replicas > 1) into independent per-replica JobSets (each replicas=1, size=S) so Kueue
 // admits and preempts each LWS replica as an independent Workload, matching upstream Kueue LWS semantics.
 // Replica 0 retains sw.Seq; additional replicas allocate unique monotonic Seqs from nextSeq.
-func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string]any, nextSeq *int) ([]ScheduledWorkflow, error) {
-	if sw.Manifest == nil {
+func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS *unstructured.Unstructured, nextSeq *int) ([]ScheduledWorkflow, error) {
+	if sw.Manifest == nil || sw.Manifest.Object == nil {
 		return []ScheduledWorkflow{sw}, nil
 	}
 	origOwner := sw.OwnerName()
 	// Derive replica count from the translated manifest first so it always matches sw.Manifest
 	// even if later Update events mutated inc.RawObj after sw was built.
 	replicas := 0
-	if mSpec := asMap(sw.Manifest["spec"]); mSpec != nil {
-		for _, rawRJ := range asSlice(mSpec["replicatedJobs"]) {
-			if rj := asMap(rawRJ); rj != nil {
+	if mSpec := schema.AsMap(sw.Manifest.Object["spec"]); mSpec != nil {
+		for _, rawRJ := range schema.AsSlice(mSpec["replicatedJobs"]) {
+			if rj := schema.AsMap(rawRJ); rj != nil {
 				r, err := parseBoundedLWSReplicas(rj["replicas"], sw.Namespace, origOwner, 0)
 				if err != nil {
 					return nil, err
@@ -471,8 +487,8 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 			}
 		}
 	}
-	if rawLWS != nil {
-		lwsSpec := asMap(rawLWS["spec"])
+	if rawLWS != nil && rawLWS.Object != nil {
+		lwsSpec := schema.AsMap(rawLWS.Object["spec"])
 		if lwsSpec != nil && lwsSpec["replicas"] != nil {
 			rawReplicas, err := parseBoundedLWSReplicas(lwsSpec["replicas"], sw.Namespace, origOwner, 1)
 			if err != nil {
@@ -498,13 +514,13 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 		} else {
 			cp.Seq = sw.Seq + rIdx
 		}
-		repManifest := deepCopyMap(sw.Manifest)
+		repManifest := copyUnstructured(sw.Manifest)
 		perReplicaPods := 0
-		if repSpec := asMap(repManifest["spec"]); repSpec != nil {
-			for _, rawRJ := range asSlice(repSpec["replicatedJobs"]) {
-				if rj := asMap(rawRJ); rj != nil {
-					rj["replicas"] = 1
-					rjJobSpec := asMap(asMap(rj["template"])["spec"])
+		if repSpec := schema.AsMap(repManifest.Object["spec"]); repSpec != nil {
+			for _, rawRJ := range schema.AsSlice(repSpec["replicatedJobs"]) {
+				if rj := schema.AsMap(rawRJ); rj != nil {
+					rj["replicas"] = int64(1)
+					rjJobSpec := schema.AsMap(schema.AsMap(rj["template"])["spec"])
 					par, _, _ := jobParallelismAndWaves(rjJobSpec)
 					perReplicaPods += max(1, par)
 				}
@@ -514,12 +530,12 @@ func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string
 			perReplicaPods = max(1, sw.PodCount/replicas)
 		}
 		cp.PodCount = perReplicaPods
-		repMeta := ensureMap(repManifest, "metadata")
-		repLabels := ensureMap(repMeta, "labels")
-		repAnn := ensureMap(repMeta, "annotations")
-		baseName := asString(repMeta["name"])
+		repMeta := schema.EnsureMap(repManifest.Object, "metadata")
+		repLabels := schema.EnsureMap(repMeta, "labels")
+		repAnn := schema.EnsureMap(repMeta, "annotations")
+		baseName := schema.FormatScalar(repMeta["name"])
 		repLabels["leaderworkerset.sigs.k8s.io/name"] = formatLWSNameLabelValue(origOwner)
-		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = fmt.Sprintf("%d", rIdx)
+		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = strconv.Itoa(rIdx)
 		maxLen := maxWorkflowNameLen(repManifest, "JobSet")
 		repMeta["name"] = formatLWSReplicaName(origOwner, baseName, rIdx, maxLen, repAnn)
 		cp.CanonicalOwnerName = origOwner
@@ -545,12 +561,12 @@ func ScaleActiveDeadlineSeconds(
 	if !has {
 		return
 	}
-	intVal, ok := asIntExact(rawVal)
+	intVal, ok := schema.AsIntExact(rawVal)
 	if !ok || intVal < 0 {
 		return
 	}
 	if intVal == 0 {
-		targetSpec["activeDeadlineSeconds"] = 0
+		targetSpec["activeDeadlineSeconds"] = int64(0)
 		return
 	}
 	effSpeedup := max(1e-6, speedup)
@@ -565,5 +581,5 @@ func ScaleActiveDeadlineSeconds(
 			scaled = minHealthy
 		}
 	}
-	targetSpec["activeDeadlineSeconds"] = scaled
+	targetSpec["activeDeadlineSeconds"] = int64(scaled)
 }

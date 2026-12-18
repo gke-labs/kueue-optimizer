@@ -16,12 +16,9 @@ package metrics
 
 import (
 	"context"
-	"encoding/json"
 	"math"
-	"reflect"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -64,12 +61,12 @@ func LoadOrFetchClusterSnapshot(
 	chamberNamespace string,
 	kubeconfigPath string,
 	rootDir string,
-) map[string]any {
+) *k8sclient.ClusterSnapshot {
 	snap, _ := loadOrFetchClusterSnapshotWithError(ctx, snapshotJSONPath, chamberNamespace, kubeconfigPath, rootDir)
 	return snap
 }
 
-func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.ChamberClient) map[string]any {
+func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.ChamberClient) *k8sclient.ClusterSnapshot {
 	snap, err := FetchClusterSnapshotFromClientWithError(ctx, client)
 	if err != nil {
 		return nil
@@ -78,20 +75,14 @@ func FetchClusterSnapshotFromClient(ctx context.Context, client *k8sclient.Chamb
 }
 
 func IntegrateClusterCapacity(
-	nodes []map[string]any,
+	nodes []corev1.Node,
 	startEpoch, endEpoch float64,
-	nodeTimeline []map[string]any,
+	nodeTimeline []k8sclient.NodeCapacityPoint,
 ) (map[string]float64, map[string]float64) {
-	typedNodes := make([]corev1.Node, 0, len(nodes))
-	for _, m := range nodes {
-		if n := decodeTypedNode(m); n != nil {
-			typedNodes = append(typedNodes, *n)
-		}
-	}
-	return integrateTypedClusterCapacity(typedNodes, startEpoch, endEpoch, nodeTimeline)
+	return integrateTypedClusterCapacity(nodes, startEpoch, endEpoch, nodeTimeline)
 }
 
-func ComputeEffectiveClusterSaturation(snapshot map[string]any, startEpoch, endEpoch float64) ([][]string, string) {
+func ComputeEffectiveClusterSaturation(snapshot *k8sclient.ClusterSnapshot, startEpoch, endEpoch float64) ([][]string, string) {
 	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
 	if !ok {
 		return [][]string{}, ""
@@ -104,76 +95,13 @@ func ComputeEffectiveClusterSaturation(snapshot map[string]any, startEpoch, endE
 }
 
 func ClassifyWorkloadForSaturation(
-	wl map[string]any,
-	assocPods []map[string]any,
+	wl *kueuev1beta2.Workload,
+	assocPods []*corev1.Pod,
 	startEpoch, endEpoch float64,
 ) WorkloadSaturationClassification {
-	return classifyTypedWorkloadForSaturation(decodeTypedWorkload(wl), decodeTypedPodSlice(assocPods), startEpoch, endEpoch)
+	return classifyTypedWorkloadForSaturation(wl, assocPods, startEpoch, endEpoch)
 }
 
-func ExtractWorkloadPodSetSlices(wl map[string]any, assocPods []map[string]any) []PodSetSlice {
-	return extractTypedWorkloadPodSetSlices(decodeTypedWorkload(wl), decodeTypedPodSlice(assocPods))
-}
-
-func ComputeExactWorkloadWaitTimesFromSnapshot(snapshot map[string]any, startEpoch, endEpoch float64) *ExactWorkloadWaitSummary {
-	if snapshot == nil {
-		return nil
-	}
-	return ComputeExactWorkloadWaitTimes(
-		k8sclient.DecodeTypedClusterSnapshot(snapshot),
-		startEpoch,
-		endEpoch,
-		extractLegacyPriorityClassNames(snapshot),
-	)
-}
-
-func decodeTypedObject[T any](m map[string]any) *T {
-	if len(m) == 0 {
-		return nil
-	}
-	var obj T
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, &obj); err == nil {
-		return &obj
-	}
-	if b, err := json.Marshal(m); err == nil {
-		if json.Unmarshal(b, &obj) == nil {
-			return &obj
-		}
-	}
-	return nil
-}
-
-func decodeTypedWorkload(m map[string]any) *kueuev1beta2.Workload {
-	return decodeTypedObject[kueuev1beta2.Workload](m)
-}
-
-func decodeTypedPod(m map[string]any) *corev1.Pod {
-	return decodeTypedObject[corev1.Pod](m)
-}
-
-func decodeTypedPodSlice(rawPods []map[string]any) []*corev1.Pod {
-	if len(rawPods) == 0 {
-		return nil
-	}
-	cache := make(map[uintptr]*corev1.Pod, len(rawPods))
-	out := make([]*corev1.Pod, 0, len(rawPods))
-	for _, m := range rawPods {
-		if m == nil {
-			continue
-		}
-		ptr := reflect.ValueOf(m).Pointer()
-		if cached, ok := cache[ptr]; ok {
-			out = append(out, cached)
-			continue
-		}
-		if p := decodeTypedPod(m); p != nil {
-			cache[ptr] = p
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func decodeTypedNode(m map[string]any) *corev1.Node {
-	return decodeTypedObject[corev1.Node](m)
+func ExtractWorkloadPodSetSlices(wl *kueuev1beta2.Workload, assocPods []*corev1.Pod) []PodSetSlice {
+	return extractTypedWorkloadPodSetSlices(wl, assocPods)
 }

@@ -16,6 +16,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
@@ -39,6 +45,42 @@ const (
 	maxApplyBatchChunk       = 200
 )
 
+func mkCloneClusterSnapshot(snap *k8sclient.ClusterSnapshot) *k8sclient.ClusterSnapshot {
+	if snap == nil {
+		return nil
+	}
+	cp := &k8sclient.ClusterSnapshot{
+		CapturedAtEpoch:          snap.CapturedAtEpoch,
+		PriorityClasses:          maps.Clone(snap.PriorityClasses),
+		LegacyPriorityClassNames: maps.Clone(snap.LegacyPriorityClassNames),
+	}
+	if snap.Nodes != nil {
+		cp.Nodes = make([]corev1.Node, len(snap.Nodes))
+		for i := range snap.Nodes {
+			snap.Nodes[i].DeepCopyInto(&cp.Nodes[i])
+		}
+	}
+	if snap.Pods != nil {
+		cp.Pods = make([]corev1.Pod, len(snap.Pods))
+		for i := range snap.Pods {
+			snap.Pods[i].DeepCopyInto(&cp.Pods[i])
+		}
+	}
+	if snap.Workloads != nil {
+		cp.Workloads = make([]kueuev1beta2.Workload, len(snap.Workloads))
+		for i := range snap.Workloads {
+			snap.Workloads[i].DeepCopyInto(&cp.Workloads[i])
+		}
+	}
+	if snap.NodeCapacityTimeline != nil {
+		cp.NodeCapacityTimeline = make([]k8sclient.NodeCapacityPoint, len(snap.NodeCapacityTimeline))
+		for i, pt := range snap.NodeCapacityTimeline {
+			cp.NodeCapacityTimeline[i] = pt.Clone()
+		}
+	}
+	return cp
+}
+
 // workerHealth encapsulates synchronized simulated-outage and reachability state
 // for a MultiKueue replay session so callers never read or mutate shared maps unlocked.
 type workerHealth struct {
@@ -48,7 +90,7 @@ type workerHealth struct {
 	pendingDownCounts map[string]int
 	outageEpochs      map[string]float64
 	outageIntervals   map[string][]metrics.OutageInterval
-	cachedSnapshots   map[string]map[string]any
+	cachedSnapshots   map[string]*k8sclient.ClusterSnapshot
 }
 
 func newWorkerHealth() *workerHealth {
@@ -58,7 +100,7 @@ func newWorkerHealth() *workerHealth {
 		pendingDownCounts: make(map[string]int),
 		outageEpochs:      make(map[string]float64),
 		outageIntervals:   make(map[string][]metrics.OutageInterval),
-		cachedSnapshots:   make(map[string]map[string]any),
+		cachedSnapshots:   make(map[string]*k8sclient.ClusterSnapshot),
 	}
 }
 
@@ -91,7 +133,7 @@ func (h *workerHealth) ClearUnreachable(cluster string) {
 	h.mu.Unlock()
 }
 
-func (h *workerHealth) BeginOutage(cluster string, outageEpoch float64) (wasOffline bool, prevSnap map[string]any, hadPrevSnap bool) {
+func (h *workerHealth) BeginOutage(cluster string, outageEpoch float64) (wasOffline bool, prevSnap *k8sclient.ClusterSnapshot, hadPrevSnap bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	wasOffline = h.offline[cluster]
@@ -107,13 +149,13 @@ func (h *workerHealth) BeginOutage(cluster string, outageEpoch float64) (wasOffl
 	return wasOffline, prevSnap, hadPrevSnap
 }
 
-func (h *workerHealth) SetSnapshot(cluster string, snap map[string]any) {
+func (h *workerHealth) SetSnapshot(cluster string, snap *k8sclient.ClusterSnapshot) {
 	h.mu.Lock()
 	h.cachedSnapshots[cluster] = snap
 	h.mu.Unlock()
 }
 
-func (h *workerHealth) AbortOutage(cluster string, outageEpoch float64, wasOffline, wroteSnap, hadPrevSnap bool, prevSnap map[string]any) {
+func (h *workerHealth) AbortOutage(cluster string, outageEpoch float64, wasOffline, wroteSnap, hadPrevSnap bool, prevSnap *k8sclient.ClusterSnapshot) {
 	if wasOffline {
 		return
 	}
@@ -201,7 +243,7 @@ func (h *workerHealth) Report() *MultiKueueOutageReport {
 		UnreachableWorkers:    maps.Clone(h.unreachable),
 		WorkerOutageEpochs:    maps.Clone(h.outageEpochs),
 		WorkerOutageIntervals: make(map[string][]metrics.OutageInterval, len(h.outageIntervals)),
-		CachedSnapshots:       make(map[string]map[string]any, len(h.cachedSnapshots)),
+		CachedSnapshots:       make(map[string]*k8sclient.ClusterSnapshot, len(h.cachedSnapshots)),
 	}
 	for k, ivs := range h.outageIntervals {
 		cp := make([]metrics.OutageInterval, len(ivs))
@@ -216,7 +258,7 @@ func (h *workerHealth) Report() *MultiKueueOutageReport {
 	}
 	for k, snap := range h.cachedSnapshots {
 		if snap != nil {
-			rep.CachedSnapshots[k] = deepCopyMap(snap)
+			rep.CachedSnapshots[k] = mkCloneClusterSnapshot(snap)
 		}
 	}
 	return rep
@@ -224,7 +266,7 @@ func (h *workerHealth) Report() *MultiKueueOutageReport {
 
 type outageState struct {
 	health           *workerHealth
-	nodeTimelineOf   func(clusterName string) []map[string]any
+	nodeTimelineOf   func(clusterName string) []k8sclient.NodeCapacityPoint
 	isStopRequested  func() bool
 	enableWatchCache bool
 	out              io.Writer
@@ -314,7 +356,7 @@ func simulateWorkerClusterOutage(
 	}
 
 	outageEpoch := float64(time.Now().UnixNano()) / 1e9
-	var timelineCopy []map[string]any
+	var timelineCopy []k8sclient.NodeCapacityPoint
 	if st.nodeTimelineOf != nil {
 		timelineCopy = st.nodeTimelineOf(clusterName)
 	}
@@ -324,8 +366,8 @@ func simulateWorkerClusterOutage(
 	if !wasOffline {
 		if client := wMgr.ChamberClient(); client != nil {
 			if snap := client.CaptureClusterSaturationSnapshot(ctx, outageEpoch, true, 10*time.Second, nil, timelineCopy); snap != nil {
-				if _, ok := snap["capturedAtEpoch"]; !ok {
-					snap["capturedAtEpoch"] = outageEpoch
+				if snap.CapturedAtEpoch == 0 && outageEpoch != 0 {
+					snap.CapturedAtEpoch = outageEpoch
 				}
 				st.health.SetSnapshot(clusterName, snap)
 				wroteSnap = true
@@ -392,56 +434,63 @@ func simulateWorkerClusterOutage(
 
 func stripPostT0TemplateHoldsOnWorker(ctx context.Context, wMgr *chamber.ChamberManager, namespaces []string, timeout time.Duration) int {
 	client := wMgr.ChamberClient()
-	if client == nil {
+	if client == nil || client.Clientset() == nil {
 		return 0
 	}
 	nsFilter := make(map[string]bool, len(namespaces))
 	for _, ns := range namespaces {
 		nsFilter[ns] = true
 	}
-	path := "/api/v1/pods"
+	listNS := metav1.NamespaceAll
 	if len(namespaces) == 1 {
-		path = fmt.Sprintf("/api/v1/namespaces/%s/pods", namespaces[0])
+		listNS = namespaces[0]
 	}
-	pods, err := client.ListItems(ctx, path, k8sclient.FastFailRequestOptions(timeout))
-	if err != nil || len(pods) == 0 {
+	listCtx, listCancel := k8sclient.WithFastFailTimeout(ctx, timeout)
+	podList, err := mkListPodsNoRetry(listCtx, client, listNS)
+	listCancel()
+	if err != nil || podList == nil || len(podList.Items) == 0 {
 		return 0
 	}
 	var toRelease [][2]string
-	for _, pod := range pods {
-		meta := asMap(pod["metadata"])
-		if meta == nil || meta["deletionTimestamp"] != nil {
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+		if pod.DeletionTimestamp != nil || pod.Name == "" {
 			continue
 		}
-		ns := asString(meta["namespace"])
+		ns := pod.Namespace
 		if ns == "" {
 			ns = "default"
 		}
-		name := asString(meta["name"])
-		if name == "" || (len(nsFilter) > 0 && !nsFilter[ns]) {
+		if len(nsFilter) > 0 && !nsFilter[ns] {
 			continue
 		}
-		phase := asString(asMap(pod["status"])["phase"])
-		if phase == "Succeeded" || phase == "Failed" {
+		if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
 			continue
 		}
-		if strings.EqualFold(asString(asMap(meta["annotations"])[T0CompletionHoldAnnotation]), "true") {
-			toRelease = append(toRelease, [2]string{ns, name})
+		if strings.EqualFold(pod.Annotations[T0CompletionHoldAnnotation], "true") {
+			toRelease = append(toRelease, [2]string{ns, pod.Name})
 		}
 	}
 	if len(toRelease) == 0 {
 		return 0
 	}
-	patchBody := map[string]any{"metadata": map[string]any{"annotations": map[string]any{T0CompletionHoldAnnotation: nil}}}
+	type clearAnnPatch struct {
+		Metadata struct {
+			Annotations map[string]*string `json:"annotations"`
+		} `json:"metadata"`
+	}
+	var patch clearAnnPatch
+	patch.Metadata.Annotations = map[string]*string{T0CompletionHoldAnnotation: nil}
+	patchBody, err := json.Marshal(patch)
+	if err != nil {
+		return 0
+	}
 	released := 0
 	for _, pk := range toRelease {
-		st, _, err := client.APIRequest(
-			ctx, "PATCH",
-			fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", pk[0], pk[1]),
-			patchBody, "application/merge-patch+json",
-			k8sclient.FastFailRequestOptions(timeout),
-		)
-		if err == nil && st >= 200 && st < 300 {
+		pCtx, pCancel := k8sclient.WithFastFailTimeout(ctx, timeout)
+		_, err := client.Clientset().CoreV1().Pods(pk[0]).Patch(pCtx, pk[1], types.MergePatchType, patchBody, metav1.PatchOptions{})
+		pCancel()
+		if err == nil {
 			released++
 		}
 	}

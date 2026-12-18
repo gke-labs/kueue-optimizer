@@ -26,6 +26,8 @@ import (
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -62,20 +64,20 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 	}
 	foundAPI := false
 	for _, d := range apiDocs {
-		if schema.AsString(d["kind"]) != "Deployment" || schema.MetaName(d) != "kwok-kube-apiserver" {
+		if d.GetKind() != "Deployment" || d.GetName() != "kwok-kube-apiserver" {
 			continue
 		}
 		foundAPI = true
-		ctrs := schema.AsSlice(schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])["containers"])
+		ctrs, _, _ := unstructured.NestedSlice(d.Object, "spec", "template", "spec", "containers")
 		ctr := schema.AsMap(ctrs[0])
 		reqs := schema.AsMap(schema.AsMap(ctr["resources"])["requests"])
-		if schema.AnyToString(reqs["cpu"]) != "150m" || schema.AnyToString(reqs["memory"]) != "256Mi" {
+		if schema.FormatScalar(reqs["cpu"]) != "150m" || schema.FormatScalar(reqs["memory"]) != "256Mi" {
 			t.Errorf("apiserver small requests = %v, want 150m/256Mi", reqs)
 		}
 		gotGOMEM := ""
 		for _, em := range schema.SliceOfMaps(ctr["env"]) {
-			if schema.AnyToString(em["name"]) == "GOMEMLIMIT" {
-				gotGOMEM = schema.AnyToString(em["value"])
+			if schema.FormatScalar(em["name"]) == "GOMEMLIMIT" {
+				gotGOMEM = schema.FormatScalar(em["value"])
 			}
 		}
 		if gotGOMEM != "7GiB" {
@@ -97,25 +99,25 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, d := range regDocs {
-		if schema.AsString(d["kind"]) == "Service" && schema.MetaName(d) == "kwok-registry" {
-			ports := schema.AsSlice(schema.AsMap(d["spec"])["ports"])
+		if d.GetKind() == "Service" && d.GetName() == "kwok-registry" {
+			ports, _, _ := unstructured.NestedSlice(d.Object, "spec", "ports")
 			np, _ := schema.AsInt(schema.AsMap(ports[0])["nodePort"])
 			if np != 30555 {
 				t.Errorf("registry Service nodePort = %d, want 30555", np)
 			}
 		}
-		if schema.AsString(d["kind"]) == "Deployment" && schema.MetaName(d) == "kwok-registry" {
-			podSpec := schema.AsMap(schema.AsMap(schema.AsMap(d["spec"])["template"])["spec"])
+		if d.GetKind() == "Deployment" && d.GetName() == "kwok-registry" {
+			podSpec, _, _ := unstructured.NestedMap(d.Object, "spec", "template", "spec")
 			ctrs := schema.AsSlice(podSpec["containers"])
 			reqs := schema.AsMap(schema.AsMap(schema.AsMap(ctrs[0])["resources"])["requests"])
-			if schema.AnyToString(reqs["memory"]) != "32Mi" || schema.AnyToString(reqs["cpu"]) != "25m" {
+			if schema.FormatScalar(reqs["memory"]) != "32Mi" || schema.FormatScalar(reqs["cpu"]) != "25m" {
 				t.Errorf("registry small clamped requests = %v, want 25m/32Mi", reqs)
 			}
 			vols := schema.SliceOfMaps(podSpec["volumes"])
 			if len(vols) == 0 {
 				t.Fatalf("registry volumes missing")
 			}
-			sizeLim := schema.AnyToString(schema.AsMap(vols[0]["emptyDir"])["sizeLimit"])
+			sizeLim := schema.FormatScalar(schema.AsMap(vols[0]["emptyDir"])["sizeLimit"])
 			if sizeLim != "24Mi" {
 				t.Errorf("registry emptyDir.sizeLimit = %q, want 24Mi (< 32Mi limits.memory)", sizeLim)
 			}
@@ -241,7 +243,7 @@ internalCertManagement:
 	if err != nil || len(docs) != 1 {
 		t.Fatalf("re-parse rendered config: len=%d err=%v", len(docs), err)
 	}
-	cfg := docs[0]
+	cfg := docs[0].Object
 	// Sibling integrations.podOptions preserved.
 	if schema.AsMap(schema.AsMap(cfg["integrations"])["podOptions"]) == nil {
 		t.Errorf("integrations.podOptions sibling key was lost")
@@ -380,8 +382,8 @@ images:
 
 	// Builders smoke checks.
 	node := BuildKWOKNodeManifest(KWOKNodeOptions{Name: "kwok-node-0", NodeIdx: 0, CPU: 4, MemGi: 16, AccelResource: "nvidia.com/gpu", AccelCount: 2, UseLegacyCIDR: true})
-	if schema.AnyToString(schema.AsMap(node["spec"])["podCIDR"]) != "10.244.0.0/24" {
-		t.Errorf("unexpected legacy CIDR: %v", node["spec"])
+	if node.Spec.PodCIDR != "10.244.0.0/24" {
+		t.Errorf("unexpected legacy CIDR: %+v", node.Spec)
 	}
 	cq, err := BuildClusterQueueManifest(ClusterQueueOptions{
 		Name:              "cq-a",
@@ -394,8 +396,14 @@ images:
 	if err != nil {
 		t.Fatalf("BuildClusterQueueManifest: %v", err)
 	}
-	if schema.AsMap(schema.AsMap(cq["spec"])["preemption"])["borrowWithinCohort"] == nil {
+	if cq.Spec.Preemption == nil || cq.Spec.Preemption.BorrowWithinCohort == nil {
 		t.Errorf("expected borrowWithinCohort when fairSharing=false")
+	}
+	if cq.Spec.NamespaceSelector == nil {
+		t.Errorf("expected non-nil empty NamespaceSelector")
+	}
+	if _, err := BuildClusterQueueManifest(ClusterQueueOptions{Name: "cq-bad-qty", Resources: []ClusterQueueResource{{Name: "cpu", NominalQuota: "not-a-qty"}}}); err == nil {
+		t.Errorf("expected invalid nominalQuota error")
 	}
 	if _, err := BuildClusterQueueManifest(ClusterQueueOptions{Name: "cq-dup", AdmissionChecks: []string{"ac-1", "ac-1"}}); err == nil {
 		t.Errorf("expected duplicate AdmissionCheck error")
@@ -403,10 +411,10 @@ images:
 	if _, err := BuildMultiKueueConfigManifest("mk-empty", nil); err == nil {
 		t.Errorf("expected error for 0 clusters in MultiKueueConfig")
 	}
-	if schema.AsString(BuildRuntimeClassManifest("rc", "gvisor")["handler"]) != "gvisor" {
+	if BuildRuntimeClassManifest("rc", "gvisor").Handler != "gvisor" {
 		t.Errorf("unexpected RuntimeClass manifest")
 	}
-	if schema.AsString(BuildPriorityClassManifest("pc", 100, false, "desc")["kind"]) != "PriorityClass" {
+	if BuildPriorityClassManifest("pc", 100, false, "desc").Kind != "PriorityClass" {
 		t.Errorf("unexpected PriorityClass manifest")
 	}
 }
@@ -518,7 +526,7 @@ internalCertManagement:
 		if err != nil || len(docs) != 1 {
 			t.Fatalf("re-parse rendered config: len=%d err=%v", len(docs), err)
 		}
-		return rendered, docs[0]
+		return rendered, docs[0].Object
 	}
 
 	renderedEmpty, docEmpty := renderWith(true, parsedEmpty.ManagedJobsNamespaceSelector)

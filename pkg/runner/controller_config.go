@@ -47,13 +47,13 @@ func (c *ResolvedChamberControllerConfig) ApplyToChamberOptions(opts *chamber.Ch
 	opts.AdmissionFairSharing = c.AdmissionFairSharing
 	opts.WaitForPodsReady = c.WaitForPodsReady
 	opts.KueueFeatureGates = maps.Clone(c.KueueFeatureGates)
-	opts.KueueResourcesConfig = deepCopyMap(c.KueueResourcesConfig)
+	opts.KueueResourcesConfig = schema.DeepCopyMap(c.KueueResourcesConfig)
 	if c.ManageJobsWithoutQueueName != nil {
 		v := *c.ManageJobsWithoutQueueName
 		opts.ManageJobsWithoutQueueName = &v
 	}
 	if c.ManagedJobsNamespaceSelector != nil {
-		opts.ManagedJobsNamespaceSelector = deepCopyMap(c.ManagedJobsNamespaceSelector)
+		opts.ManagedJobsNamespaceSelector = schema.DeepCopyMap(c.ManagedJobsNamespaceSelector)
 	}
 	if c.MultiKueueConfig != nil {
 		opts.MultiKueueConfig = c.MultiKueueConfig
@@ -165,7 +165,7 @@ func ResolveChamberControllerConfig(
 	if scCfg != nil {
 		scWFPR = scCfg.WFPRRaw
 	}
-	scRequeue := asMap(scWFPR["requeuingStrategy"])
+	scRequeue := schema.AsMap(scWFPR["requeuingStrategy"])
 
 	cliTimeout := normStrOpt(opts.WaitForPodsReadyTimeout)
 	cliRecovery := normStrOpt(opts.WaitForPodsReadyRecoveryTimeout)
@@ -208,7 +208,7 @@ func ResolveChamberControllerConfig(
 			return cliVal
 		}
 		if scSrc != nil {
-			if b, ok := scSrc[key].(bool); ok {
+			if b, ok := schema.AsBool(scSrc[key]); ok {
 				return &b
 			}
 		}
@@ -222,7 +222,7 @@ func ResolveChamberControllerConfig(
 			return cliVal
 		}
 		if scSrc != nil {
-			if iv, ok := asIntExact(scSrc[key]); ok {
+			if iv, ok := schema.AsIntExact(scSrc[key]); ok {
 				return &iv
 			}
 		}
@@ -236,7 +236,7 @@ func ResolveChamberControllerConfig(
 			return cliVal
 		}
 		if scSrc != nil {
-			return strings.TrimSpace(asString(scSrc[key]))
+			return strings.TrimSpace(schema.FormatScalar(scSrc[key]))
 		}
 		return ""
 	}

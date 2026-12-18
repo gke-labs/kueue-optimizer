@@ -28,26 +28,30 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestSaturationNaNInfAndReversedWindowGuards(t *testing.T) {
-	node := makeNode("n1", "4", "8Gi", iso(50), "")
+	node := makeNode("n1", "4", "8Gi", 50, 0)
 	wl := makeWorkload("wl1", "ai-lab",
-		[]any{makePodSet("main", 1, "2", map[string]any{AnnPodExecTime: "30"}, nil)},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "Succeeded", "lastTransitionTime": iso(130)},
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", map[string]string{AnnPodExecTime: "30"}, nil)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 130, "Succeeded", ""),
 		},
-		nil, nil,
 	)
-	snap := map[string]any{
-		"nodes":     []any{node},
-		"workloads": []any{wl},
-		"pods":      []any{},
+	snap := &k8sclient.ClusterSnapshot{
+		Nodes:     []corev1.Node{node},
+		Workloads: []kueuev1beta2.Workload{wl},
+		Pods:      []corev1.Pod{},
 	}
 	cfg30 := 30.0
 	badPairs := [][2]float64{
@@ -63,7 +67,7 @@ func TestSaturationNaNInfAndReversedWindowGuards(t *testing.T) {
 
 	for _, pair := range badPairs {
 		s, e := pair[0], pair[1]
-		capSec, avgCap := IntegrateClusterCapacity([]map[string]any{node}, s, e, nil)
+		capSec, avgCap := IntegrateClusterCapacity([]corev1.Node{node}, s, e, nil)
 		if len(capSec) != 0 || len(avgCap) != 0 {
 			t.Errorf("IntegrateClusterCapacity(%v,%v) expected empty, got cap=%v avg=%v", s, e, capSec, avgCap)
 		}
@@ -82,7 +86,7 @@ func TestSaturationNaNInfAndReversedWindowGuards(t *testing.T) {
 		if dEffC != 0 || dFullC != 0 || math.IsNaN(dEffC) || math.IsNaN(dFullC) {
 			t.Errorf("CompletedEffectiveDuration(0,10,%v,%v) = (%v,%v), want (0,0)", s, e, dEffC, dFullC)
 		}
-		if cls := ClassifyWorkloadForSaturation(wl, nil, s, e); cls.Outcome != "out_of_window" {
+		if cls := ClassifyWorkloadForSaturation(&wl, nil, s, e); cls.Outcome != "out_of_window" {
 			t.Errorf("ClassifyWorkloadForSaturation(%v,%v) = %+v, want out_of_window", s, e, cls)
 		}
 		if step := ComputeEffectiveStep(s, e, 1.0, DefaultMaxQueryRangePoints); step != 1.0 {
@@ -114,10 +118,16 @@ func TestSaturationNaNInfAndReversedWindowGuards(t *testing.T) {
 	}
 
 	// Non-map capacity entry in timeline must NOT silently fall back to allocatable.
-	tl := []map[string]any{
-		{"epoch": 100.0, "capacity": "not-a-map", "allocatable": map[string]any{"cpu": 4.0}},
+	tlSnap, err := k8sclient.UnmarshalClusterSnapshot([]byte(`{
+		"nodes": [],
+		"nodeCapacityTimeline": [
+			{"epoch": 100.0, "capacity": "not-a-map", "allocatable": {"cpu": 4.0}}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("UnmarshalClusterSnapshot non-map capacity timeline: %v", err)
 	}
-	if capSec, _ := IntegrateClusterCapacity(nil, 100, 200, tl); len(capSec) != 0 {
+	if capSec, _ := IntegrateClusterCapacity(nil, 100, 200, tlSnap.NodeCapacityTimeline); len(capSec) != 0 {
 		t.Errorf("non-map capacity should not fall back to allocatable, got %v", capSec)
 	}
 }
@@ -135,24 +145,31 @@ func TestFetchClusterSnapshotFromClientErrorHandling(t *testing.T) {
 		totalHits.Add(1)
 		switch r.URL.Path {
 		case "/api/v1/nodes":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{makeNode("n1", "4", "8Gi", "", "")}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.NodeList{Items: []corev1.Node{makeNode("n1", "4", "8Gi", 0, 0)}})
 		case "/apis/kueue.x-k8s.io/v1beta2/workloads":
 			code := int(v1beta2Status.Load())
 			if code != http.StatusOK {
 				w.WriteHeader(code)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(kueuev1beta2.WorkloadList{})
 		case "/apis/kueue.x-k8s.io/v1beta1/workloads":
 			v1beta1Hits.Add(1)
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"WorkloadList","items":[]}`))
 		case "/api/v1/pods":
 			code := int(podsStatus.Load())
 			if code != http.StatusOK {
 				w.WriteHeader(code)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(corev1.PodList{})
+		case "/apis/kueue.x-k8s.io/v1beta2/workloadpriorityclasses":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(kueuev1beta2.WorkloadPriorityClassList{})
 		}
 	}))
 	defer srv.Close()
@@ -239,27 +256,27 @@ func TestFormatSaturationReportNilSafety(t *testing.T) {
 
 func TestSaturationAnonymousPodPointerDedupAndDistinctness(t *testing.T) {
 	// Two distinct anonymous pods (no uid, no name) must NOT collide on "/".
-	anonA := map[string]any{
-		"metadata": map[string]any{
-			"namespace": "ai-lab",
-			"labels":    map[string]any{"job-name": "j-anon"},
+	anonA := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ai-lab",
+			Labels:    map[string]string{"job-name": "j-anon"},
 		},
-		"status": map[string]any{"phase": "Running", "startTime": iso(100)},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: epochTimePtr(100)},
 	}
-	anonB := map[string]any{
-		"metadata": map[string]any{
-			"namespace": "ai-lab",
-			"labels":    map[string]any{"job-name": "j-anon"},
+	anonB := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ai-lab",
+			Labels:    map[string]string{"job-name": "j-anon"},
 		},
-		"status": map[string]any{"phase": "Running", "startTime": iso(100)},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: epochTimePtr(100)},
 	}
-	distinct := distinctTypedPodSetPods(decodeTypedPodSlice([]map[string]any{anonA, anonB}), "main", true, phaseRunningOrSucceeded)
+	distinct := distinctTypedPodSetPods([]*corev1.Pod{anonA, anonB}, "main", true, phaseRunningOrSucceeded)
 	if len(distinct) != 2 {
 		t.Fatalf("two distinct anonymous pods must stay distinct, got %d", len(distinct))
 	}
 
 	// The SAME anonymous pod object listed twice must deduplicate by pointer identity (count=1, not 2).
-	dedupSame := distinctTypedPodSetPods(decodeTypedPodSlice([]map[string]any{anonA, anonA}), "main", true, phaseRunningOrSucceeded)
+	dedupSame := distinctTypedPodSetPods([]*corev1.Pod{anonA, anonA}, "main", true, phaseRunningOrSucceeded)
 	if len(dedupSame) != 1 {
 		t.Fatalf("duplicate pointer to same anonymous pod must deduplicate to 1, got %d", len(dedupSame))
 	}
@@ -268,23 +285,24 @@ func TestSaturationAnonymousPodPointerDedupAndDistinctness(t *testing.T) {
 	// causing rawAssoc to include the same anonymous pod pointer twice -> credited ONCE (200 core-s),
 	// plus second distinct anonymous pod -> credited ONCE (200 core-s), total = 400 core-s (not 600!).
 	wl := makeWorkload("j-anon", "ai-lab",
-		[]any{makePodSet("main", 2, "2", nil, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		map[string]any{"ownerReferences": []any{map[string]any{"kind": "Job", "name": "j-owner"}}},
-		nil,
-	)
-	anonDual := map[string]any{
-		"metadata": map[string]any{
-			"namespace":   "ai-lab",
-			"labels":      map[string]any{"job-name": "j-anon"},
-			"annotations": map[string]any{"kueue.x-k8s.io/workload": "j-owner"},
+		[]kueuev1beta2.PodSet{makePodSet("main", 2, "2", nil, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
+		func(w *kueuev1beta2.Workload) {
+			w.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: "j-owner"}}
 		},
-		"status": map[string]any{"phase": "Running", "startTime": iso(100)},
+	)
+	anonDual := corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "ai-lab",
+			Labels:      map[string]string{"job-name": "j-anon"},
+			Annotations: map[string]string{"kueue.x-k8s.io/workload": "j-owner"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: epochTimePtr(100)},
 	}
-	snap := map[string]any{
-		"nodes":     []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-		"workloads": []any{wl},
-		"pods":      []any{anonDual, anonB},
+	snap := &k8sclient.ClusterSnapshot{
+		Nodes:     []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+		Workloads: []kueuev1beta2.Workload{wl},
+		Pods:      []corev1.Pod{anonDual, *anonB},
 	}
 	comp := ComputeSaturationComponents(snap, 100, 200)
 	if comp == nil || math.Abs(comp.Acc.EffResSecActive["cpu"]-400.0) > 1e-6 {
@@ -292,10 +310,10 @@ func TestSaturationAnonymousPodPointerDedupAndDistinctness(t *testing.T) {
 	}
 
 	// Single anonymous pod matched via two keys must NOT be double-credited to 400 core-s (must be 200).
-	snapSingle := map[string]any{
-		"nodes":     []any{makeNode("n1", "4", "8Gi", iso(90), "")},
-		"workloads": []any{wl},
-		"pods":      []any{anonDual},
+	snapSingle := &k8sclient.ClusterSnapshot{
+		Nodes:     []corev1.Node{makeNode("n1", "4", "8Gi", 90, 0)},
+		Workloads: []kueuev1beta2.Workload{wl},
+		Pods:      []corev1.Pod{anonDual},
 	}
 	compSingle := ComputeSaturationComponents(snapSingle, 100, 200)
 	if compSingle == nil || math.Abs(compSingle.Acc.EffResSecActive["cpu"]-200.0) > 1e-6 {
@@ -306,128 +324,154 @@ func TestSaturationAnonymousPodPointerDedupAndDistinctness(t *testing.T) {
 func TestSaturationJobSetDedupMultiPodSetRecoveryAndPSASupplement(t *testing.T) {
 	// 1. JobSet parent deduplicates child Job Workload in same namespace; orphan child Job kept.
 	jsParent := makeWorkload("jobset-train", "ai-lab",
-		[]any{makePodSet("workers", 2, "4", nil, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		map[string]any{"ownerReferences": []any{map[string]any{"kind": "JobSet", "name": "train"}}},
-		nil,
+		[]kueuev1beta2.PodSet{makePodSet("workers", 2, "4", nil, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
+		func(w *kueuev1beta2.Workload) {
+			w.OwnerReferences = []metav1.OwnerReference{{Kind: "JobSet", Name: "train"}}
+		},
 	)
 	jsChild := makeWorkload("job-train-workers-0", "ai-lab",
-		[]any{makePodSet("main", 2, "4", nil, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		map[string]any{
-			"labels":          map[string]any{"jobset.sigs.k8s.io/jobset-name": "train"},
-			"ownerReferences": []any{map[string]any{"kind": "Job", "name": "train-workers-0"}},
+		[]kueuev1beta2.PodSet{makePodSet("main", 2, "4", nil, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
+		func(w *kueuev1beta2.Workload) {
+			w.Labels = map[string]string{"jobset.sigs.k8s.io/jobset-name": "train"}
+			w.OwnerReferences = []metav1.OwnerReference{{Kind: "Job", Name: "train-workers-0"}}
 		},
-		nil,
 	)
 	orphanChild := makeWorkload("job-other-0", "ai-lab",
-		[]any{makePodSet("main", 1, "2", nil, nil)},
-		[]any{map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)}},
-		map[string]any{"labels": map[string]any{"jobset.sigs.k8s.io/jobset-name": "other-js"}},
-		nil,
+		[]kueuev1beta2.PodSet{makePodSet("main", 1, "2", nil, nil)},
+		[]metav1.Condition{makeCond("Admitted", metav1.ConditionTrue, 100, "", "")},
+		func(w *kueuev1beta2.Workload) {
+			w.Labels = map[string]string{"jobset.sigs.k8s.io/jobset-name": "other-js"}
+		},
 	)
-	deduped := iterDeduplicatedTypedWorkloads([]kueuev1beta2.Workload{
-		*decodeTypedWorkload(jsParent),
-		*decodeTypedWorkload(jsChild),
-		*decodeTypedWorkload(orphanChild),
-	})
+	deduped := iterDeduplicatedTypedWorkloads([]kueuev1beta2.Workload{jsParent, jsChild, orphanChild})
 	if len(deduped) != 2 || deduped[0].Name != "jobset-train" || deduped[1].Name != "job-other-0" {
 		t.Fatalf("JobSet parent dedup failed: got %d workloads", len(deduped))
 	}
 
 	// 2. Multi-PodSet completed JobFinished with replaced failed pod -> allPodSetsRecovered + partitionPodsByPodSet.
 	multiWL := makeWorkload("wl-multi", "ai-lab",
-		[]any{
+		[]kueuev1beta2.PodSet{
 			makePodSet("leader", 1, "2", nil, nil),
 			makePodSet("worker", 2, "4", nil, nil),
 		},
-		[]any{
-			map[string]any{"type": "Admitted", "status": "True", "lastTransitionTime": iso(100)},
-			map[string]any{"type": "Finished", "status": "True", "reason": "JobFinished", "message": "Job finished", "lastTransitionTime": iso(200)},
+		[]metav1.Condition{
+			makeCond("Admitted", metav1.ConditionTrue, 100, "", ""),
+			makeCond("Finished", metav1.ConditionTrue, 200, "JobFinished", "Job finished"),
 		},
-		nil, nil,
 	)
-	multiPods := []map[string]any{
+	multiPods := []*corev1.Pod{
 		{
-			"metadata": map[string]any{"name": "l-0", "uid": "l0", "labels": map[string]any{"leaderworkerset.sigs.k8s.io/worker-index": "0"}},
-			"status": map[string]any{
-				"phase": "Succeeded", "startTime": iso(100),
-				"containerStatuses": []any{map[string]any{"state": map[string]any{"terminated": map[string]any{"finishedAt": iso(200)}}}},
+			ObjectMeta: metav1.ObjectMeta{Name: "l-0", UID: types.UID("l0"), Labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "0"}},
+			Status: corev1.PodStatus{
+				Phase:     corev1.PodSucceeded,
+				StartTime: epochTimePtr(100),
+				ContainerStatuses: []corev1.ContainerStatus{
+					{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: epochTime(200)}}},
+				},
 			},
 		},
 		{
-			"metadata": map[string]any{"name": "w-0-fail", "uid": "wf", "labels": map[string]any{"leaderworkerset.sigs.k8s.io/worker-index": "1"}},
-			"status":   map[string]any{"phase": "Failed", "startTime": iso(100)},
+			ObjectMeta: metav1.ObjectMeta{Name: "w-0-fail", UID: types.UID("wf"), Labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "1"}},
+			Status:     corev1.PodStatus{Phase: corev1.PodFailed, StartTime: epochTimePtr(100)},
 		},
 		{
-			"metadata": map[string]any{"name": "w-0-ok", "uid": "w1", "labels": map[string]any{"leaderworkerset.sigs.k8s.io/worker-index": "1"}},
-			"status": map[string]any{
-				"phase": "Succeeded", "startTime": iso(120),
-				"containerStatuses": []any{map[string]any{"state": map[string]any{"terminated": map[string]any{"finishedAt": iso(200)}}}},
+			ObjectMeta: metav1.ObjectMeta{Name: "w-0-ok", UID: types.UID("w1"), Labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "1"}},
+			Status: corev1.PodStatus{
+				Phase:     corev1.PodSucceeded,
+				StartTime: epochTimePtr(120),
+				ContainerStatuses: []corev1.ContainerStatus{
+					{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: epochTime(200)}}},
+				},
 			},
 		},
 		{
-			"metadata": map[string]any{"name": "w-1-ok", "uid": "w2", "labels": map[string]any{"leaderworkerset.sigs.k8s.io/worker-index": "2"}},
-			"status": map[string]any{
-				"phase": "Succeeded", "startTime": iso(100),
-				"containerStatuses": []any{map[string]any{"state": map[string]any{"terminated": map[string]any{"finishedAt": iso(200)}}}},
+			ObjectMeta: metav1.ObjectMeta{Name: "w-1-ok", UID: types.UID("w2"), Labels: map[string]string{"leaderworkerset.sigs.k8s.io/worker-index": "2"}},
+			Status: corev1.PodStatus{
+				Phase:     corev1.PodSucceeded,
+				StartTime: epochTimePtr(100),
+				ContainerStatuses: []corev1.ContainerStatus{
+					{State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: epochTime(200)}}},
+				},
 			},
 		},
 	}
-	clsMulti := ClassifyWorkloadForSaturation(multiWL, multiPods, 100, 200)
+	clsMulti := ClassifyWorkloadForSaturation(&multiWL, multiPods, 100, 200)
 	// leader: 2 cpu * 100s = 200; worker w1: 4 cpu * 80s = 320; worker w2: 4 cpu * 100s = 400 -> 920 core-s!
 	if clsMulti.Outcome != "completed" || math.Abs(clsMulti.EffResSec["cpu"]-920.0) > 1e-6 {
 		t.Fatalf("multi-PodSet replaced failed pod failed: want completed cpu=920, got %+v", clsMulti)
 	}
 
 	// 3. supplementSlicesFromPSA: (a) empty podSets falls back to "admission" slice, (b) non-1:1 PSA supplements extra resources.
-	wlPSAOnly := makeWorkload("wl-psa-only", "ai-lab", nil, nil, nil, map[string]any{
-		"admission": map[string]any{
-			"podSetAssignments": []any{
-				map[string]any{"name": "main", "count": 3, "resourceUsage": map[string]any{"cpu": "6", "ephemeral-storage": "1Gi"}},
+	wlPSAOnly := makeWorkload("wl-psa-only", "ai-lab", nil, nil, func(w *kueuev1beta2.Workload) {
+		w.Status.Admission = &kueuev1beta2.Admission{
+			PodSetAssignments: []kueuev1beta2.PodSetAssignment{
+				{
+					Name:  "main",
+					Count: int32Ptr(3),
+					ResourceUsage: corev1.ResourceList{
+						corev1.ResourceCPU:              resource.MustParse("6"),
+						corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
+					},
+				},
 			},
-		},
+		}
 	})
-	psaSlices := ExtractWorkloadPodSetSlices(wlPSAOnly, nil)
+	psaSlices := ExtractWorkloadPodSetSlices(&wlPSAOnly, nil)
 	if len(psaSlices) != 1 || psaSlices[0].Name != "admission" || psaSlices[0].PodCount != 3 || psaSlices[0].Resources["cpu"] != 6 {
 		t.Fatalf("empty podSets PSA fallback mismatch: %+v", psaSlices)
 	}
 
 	wlNon1to1 := makeWorkload("wl-non-1to1", "ai-lab",
-		[]any{
+		[]kueuev1beta2.PodSet{
 			makePodSet("ps-a", 1, "2", nil, nil),
 			makePodSet("ps-b", 1, "2", nil, nil),
 		},
-		nil, nil,
-		map[string]any{
-			"admission": map[string]any{
-				"podSetAssignments": []any{
-					map[string]any{"name": "combined", "count": 4, "resourceUsage": map[string]any{"cpu": "8", "nvidia.com/gpu": "2"}},
+		nil,
+		func(w *kueuev1beta2.Workload) {
+			w.Status.Admission = &kueuev1beta2.Admission{
+				PodSetAssignments: []kueuev1beta2.PodSetAssignment{
+					{
+						Name:  "combined",
+						Count: int32Ptr(4),
+						ResourceUsage: corev1.ResourceList{
+							corev1.ResourceCPU:                    resource.MustParse("8"),
+							corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("2"),
+						},
+					},
 				},
-			},
+			}
 		},
 	)
-	non1to1 := ExtractWorkloadPodSetSlices(wlNon1to1, nil)
+	non1to1 := ExtractWorkloadPodSetSlices(&wlNon1to1, nil)
 	if len(non1to1) != 2 || non1to1[0].Resources["nvidia.com/gpu"] != 1 || non1to1[1].Resources["nvidia.com/gpu"] != 1 || non1to1[0].PodCount != 3 {
 		t.Fatalf("non-1:1 PSA supplement mismatch: %+v", non1to1)
 	}
 
 	// 4. supplementSlicesFromPods fills missing resource key (GPU) and per-PodSet duration from Ray head pod.
-	rayPod := map[string]any{
-		"metadata": map[string]any{
-			"name":        "ray-head-0",
-			"labels":      map[string]any{"ray.io/node-type": "head"},
-			"annotations": map[string]any{AnnPodExecTime: "75"},
+	rayPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "ray-head-0",
+			Labels:      map[string]string{"ray.io/node-type": "head"},
+			Annotations: map[string]string{AnnPodExecTime: "75"},
 		},
-		"spec": map[string]any{
-			"containers": []any{map[string]any{
-				"name":      "c",
-				"resources": map[string]any{"requests": map[string]any{"cpu": "2", "nvidia.com/gpu": "1"}},
-			}},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name: "c",
+					Resources: corev1.ResourceRequirements{
+						Requests: corev1.ResourceList{
+							corev1.ResourceCPU:                    resource.MustParse("2"),
+							corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+						},
+					},
+				},
+			},
 		},
 	}
-	wlRay := makeWorkload("wl-ray", "ai-lab", []any{makePodSet("head", 1, "2", nil, nil)}, nil, nil, nil)
-	raySlices := ExtractWorkloadPodSetSlices(wlRay, []map[string]any{rayPod})
+	wlRay := makeWorkload("wl-ray", "ai-lab", []kueuev1beta2.PodSet{makePodSet("head", 1, "2", nil, nil)}, nil)
+	raySlices := ExtractWorkloadPodSetSlices(&wlRay, []*corev1.Pod{rayPod})
 	if len(raySlices) != 1 || raySlices[0].Resources["nvidia.com/gpu"] != 1 || raySlices[0].CfgDurSec == nil || *raySlices[0].CfgDurSec != 75 {
 		t.Fatalf("supplementSlicesFromPods mismatch: %+v", raySlices)
 	}

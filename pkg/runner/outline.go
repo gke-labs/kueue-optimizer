@@ -18,7 +18,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -97,40 +102,56 @@ type queueLoadSummary struct {
 	totalWFMemGi   float64
 }
 
-func summarizeNodeGroups(nodes []map[string]any) clusterNodeSummary {
+func summarizeNodeGroups(nodes []*corev1.Node) clusterNodeSummary {
 	type grpKey struct{ role, nodeType, cpu, mem, accel, sel string }
 	idxMap := map[grpKey]int{}
 	out := clusterNodeSummary{totalAccels: map[string]int{}}
 
 	for _, nd := range nodes {
-		meta := asMap(nd["metadata"])
-		labels := asMap(meta["labels"])
-		alloc := asMap(asMap(nd["status"])["allocatable"])
-		role := firstNonEmpty(asString(labels["kueue-optimizer.gke.io/node-role"]), asString(labels["kubernetes.io/role"]), "agent")
+		if nd == nil {
+			continue
+		}
+		labels := nd.Labels
+		alloc := nd.Status.Allocatable
+		role := firstNonEmpty(labels["kueue-optimizer.gke.io/node-role"], labels["kubernetes.io/role"], "agent")
 		nodeType := firstNonEmpty(
-			asString(labels["cloud.google.com/gke-tpu-accelerator"]),
-			asString(labels["cloud.google.com/gke-accelerator"]),
-			asString(labels["cloud.google.com/machine-family"]),
-			asString(labels["type"]),
+			labels["cloud.google.com/gke-tpu-accelerator"],
+			labels["cloud.google.com/gke-accelerator"],
+			labels["cloud.google.com/machine-family"],
+			labels["type"],
 			role+"-node",
 		)
-		cpuStr := firstNonEmpty(asString(alloc["cpu"]), "0")
-		memStr := firstNonEmpty(asString(alloc["memory"]), "0")
-		podsStr := firstNonEmpty(asString(alloc["pods"]), "110")
-		cpuVal := schema.ParseK8sQuantity(cpuStr, "cpu")
-		memVal := schema.ParseK8sQuantity(memStr, "memory")
-		podsVal := int(math.Round(schema.ParseK8sQuantity(podsStr, "pods")))
+		cpuStr, memStr, podsStr := "0", "0", "110"
+		var cpuVal, memVal float64
+		podsVal := 110
+		if q, ok := alloc[corev1.ResourceCPU]; ok {
+			cpuStr = q.String()
+			cpuVal = schema.QuantityToStandardFloat(q, "cpu")
+		}
+		if q, ok := alloc[corev1.ResourceMemory]; ok {
+			memStr = q.String()
+			memVal = schema.QuantityToStandardFloat(q, "memory")
+		}
+		if q, ok := alloc[corev1.ResourcePods]; ok {
+			podsStr = q.String()
+			podsVal = int(math.Round(schema.QuantityToStandardFloat(q, "pods")))
+		}
 
 		out.totalCPU += cpuVal
 		out.totalMemGi += memVal
 		out.totalPods += podsVal
 
+		allocKeys := make([]string, 0, len(alloc))
+		for rk := range alloc {
+			allocKeys = append(allocKeys, string(rk))
+		}
+		slices.Sort(allocKeys)
 		var accelParts []string
-		for _, rk := range sortedMapKeys(alloc) {
+		for _, rk := range allocKeys {
 			if !schema.IsNonAccelResource(rk) {
-				rv := asString(alloc[rk])
-				accelParts = append(accelParts, rk+"="+rv)
-				out.totalAccels[rk] += int(math.Round(schema.ParseK8sQuantity(rv, rk)))
+				q := alloc[corev1.ResourceName(rk)]
+				accelParts = append(accelParts, rk+"="+q.String())
+				out.totalAccels[rk] += int(math.Round(schema.QuantityToStandardFloat(q, rk)))
 			}
 		}
 		accelStr := "-"
@@ -141,7 +162,7 @@ func summarizeNodeGroups(nodes []map[string]any) clusterNodeSummary {
 		var selParts []string
 		for _, k := range sortedMapKeys(labels) {
 			if !ignoreNodeLabelKeys[k] {
-				selParts = append(selParts, k+"="+asString(labels[k]))
+				selParts = append(selParts, k+"="+labels[k])
 			}
 		}
 		selStr := "type=kwok"
@@ -160,7 +181,7 @@ func summarizeNodeGroups(nodes []map[string]any) clusterNodeSummary {
 			})
 		}
 		out.groups[idx].count++
-		out.groups[idx].nodeNames = append(out.groups[idx].nodeNames, asString(meta["name"]))
+		out.groups[idx].nodeNames = append(out.groups[idx].nodeNames, nd.Name)
 	}
 	return out
 }
@@ -195,7 +216,7 @@ func summarizeInitialPodUsage(pods []InitialPodSpec) initialUsageSummary {
 	return out
 }
 
-func summarizeQueueLoad(lqDocs []map[string]any, scheduled []ScheduledWorkflow) queueLoadSummary {
+func summarizeQueueLoad(lqDocs []*kueuev1beta2.LocalQueue, scheduled []ScheduledWorkflow) queueLoadSummary {
 	lqToCQ := map[schema.NamespaceNameKey]string{}
 	out := queueLoadSummary{
 		lqsForCQ:       map[string][]string{},
@@ -204,18 +225,22 @@ func summarizeQueueLoad(lqDocs []map[string]any, scheduled []ScheduledWorkflow) 
 		wfCountsByReas: map[string]int{},
 	}
 	for _, lq := range lqDocs {
-		meta := asMap(lq["metadata"])
-		ns := firstNonEmpty(asString(meta["namespace"]), "default")
-		name := asString(meta["name"])
-		cqTarget := asString(asMap(lq["spec"])["clusterQueue"])
-		lqToCQ[schema.NamespaceNameKey{Namespace: ns, Name: name}] = cqTarget
-		out.lqsForCQ[cqTarget] = append(out.lqsForCQ[cqTarget], ns+"/"+name)
+		if lq == nil {
+			continue
+		}
+		ns := firstNonEmpty(lq.Namespace, "default")
+		cqTarget := string(lq.Spec.ClusterQueue)
+		lqToCQ[schema.NamespaceNameKey{Namespace: ns, Name: lq.Name}] = cqTarget
+		out.lqsForCQ[cqTarget] = append(out.lqsForCQ[cqTarget], ns+"/"+lq.Name)
 	}
 	for _, sw := range scheduled {
 		out.wfCountsByKind[sw.ObjectKind]++
 		out.wfCountsByReas[sw.TriggerReason]++
-		mKind := firstNonEmpty(asString(sw.Manifest["kind"]), sw.ObjectKind)
-		_, wfTotReqs, _ := schema.ExtractWorkflowPodsAndRequests(sw.Manifest, mKind)
+		var wfTotReqs map[string]float64
+		if sw.Manifest != nil {
+			mKind := firstNonEmpty(sw.Manifest.GetKind(), sw.ObjectKind)
+			_, wfTotReqs, _ = schema.ExtractWorkflowPodsAndRequests(sw.Manifest.Object, mKind)
+		}
 		wCPU := wfTotReqs["cpu"]
 		wMem := wfTotReqs["memory"]
 		out.totalWFPods += sw.PodCount
@@ -248,41 +273,91 @@ func PrintScenarioOutline(w io.Writer, bundle *ScenarioBundle, opts ScenarioOutl
 	if speedup <= 0 {
 		speedup = 1.0
 	}
-	var cqDocs, lqDocs, rfDocs, topoDocs, cohortDocs []map[string]any
+	var (
+		cqDocs     []*kueuev1beta2.ClusterQueue
+		lqDocs     []*kueuev1beta2.LocalQueue
+		rfDocs     []*kueuev1beta2.ResourceFlavor
+		topoDocs   []*kueuev1beta2.Topology
+		cohortDocs []*kueuev1beta2.Cohort
+	)
 	for _, d := range bundle.PrereqAndQueueDocs {
-		switch asString(d["kind"]) {
-		case "ClusterQueue":
-			cqDocs = append(cqDocs, d)
-		case "LocalQueue":
-			lqDocs = append(lqDocs, d)
-		case "ResourceFlavor":
-			rfDocs = append(rfDocs, d)
-		case "Topology":
-			topoDocs = append(topoDocs, d)
-		case "Cohort":
-			cohortDocs = append(cohortDocs, d)
+		switch obj := d.(type) {
+		case *kueuev1beta2.ClusterQueue:
+			if obj != nil {
+				cqDocs = append(cqDocs, obj)
+			}
+		case *kueuev1beta2.LocalQueue:
+			if obj != nil {
+				lqDocs = append(lqDocs, obj)
+			}
+		case *kueuev1beta2.ResourceFlavor:
+			if obj != nil {
+				rfDocs = append(rfDocs, obj)
+			}
+		case *kueuev1beta2.Topology:
+			if obj != nil {
+				topoDocs = append(topoDocs, obj)
+			}
+		case *kueuev1beta2.Cohort:
+			if obj != nil {
+				cohortDocs = append(cohortDocs, obj)
+			}
+		case *unstructured.Unstructured:
+			if obj == nil {
+				continue
+			}
+			switch obj.GetKind() {
+			case "ClusterQueue":
+				if cq, err := schema.FromUnstructured[kueuev1beta2.ClusterQueue](obj); err == nil && cq != nil {
+					cqDocs = append(cqDocs, cq)
+				}
+			case "LocalQueue":
+				if lq, err := schema.FromUnstructured[kueuev1beta2.LocalQueue](obj); err == nil && lq != nil {
+					lqDocs = append(lqDocs, lq)
+				}
+			case "ResourceFlavor":
+				if rf, err := schema.FromUnstructured[kueuev1beta2.ResourceFlavor](obj); err == nil && rf != nil {
+					rfDocs = append(rfDocs, rf)
+				}
+			case "Topology":
+				if t, err := schema.FromUnstructured[kueuev1beta2.Topology](obj); err == nil && t != nil {
+					topoDocs = append(topoDocs, t)
+				}
+			case "Cohort":
+				if ch, err := schema.FromUnstructured[kueuev1beta2.Cohort](obj); err == nil && ch != nil {
+					cohortDocs = append(cohortDocs, ch)
+				}
+			}
 		}
 	}
 
 	seenLQs := map[schema.NamespaceNameKey]bool{}
-	allLQDocs := append([]map[string]any(nil), lqDocs...)
+	allLQDocs := slices.Clone(lqDocs)
 	for _, d := range lqDocs {
-		meta := asMap(d["metadata"])
 		seenLQs[schema.NamespaceNameKey{
-			Namespace: firstNonEmpty(asString(meta["namespace"]), "default"),
-			Name:      asString(meta["name"]),
+			Namespace: firstNonEmpty(d.Namespace, "default"),
+			Name:      d.Name,
 		}] = true
 	}
 	for _, ie := range bundle.ScheduledInfraEvents {
-		if ie.ObjectKind == "LocalQueue" && ie.EventType != "Deleted" && len(ie.Manifest) > 0 {
-			meta := asMap(ie.Manifest["metadata"])
+		if ie.ObjectKind == "LocalQueue" && ie.EventType != "Deleted" && ie.Manifest != nil && len(ie.Manifest.Object) > 0 {
+			lq, err := schema.FromUnstructured[kueuev1beta2.LocalQueue](ie.Manifest)
+			if err != nil || lq == nil {
+				continue
+			}
 			k := schema.NamespaceNameKey{
-				Namespace: firstNonEmpty(asString(meta["namespace"]), ie.Namespace, "default"),
-				Name:      firstNonEmpty(asString(meta["name"]), ie.Name),
+				Namespace: firstNonEmpty(lq.Namespace, ie.Namespace, "default"),
+				Name:      firstNonEmpty(lq.Name, ie.Name),
 			}
 			if !seenLQs[k] {
 				seenLQs[k] = true
-				allLQDocs = append(allLQDocs, ie.Manifest)
+				if lq.Namespace == "" {
+					lq.Namespace = k.Namespace
+				}
+				if lq.Name == "" {
+					lq.Name = k.Name
+				}
+				allLQDocs = append(allLQDocs, lq)
 			}
 		}
 	}

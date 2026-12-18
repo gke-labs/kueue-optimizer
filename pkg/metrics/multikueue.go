@@ -125,7 +125,7 @@ type WorkerTarget struct {
 	PrometheusURL    string
 	SnapshotJSONPath string
 	KubeconfigPath   string
-	Snapshot         map[string]any
+	Snapshot         *k8sclient.ClusterSnapshot
 	PrometheusError  string
 }
 
@@ -136,7 +136,7 @@ type ChamberMetricsPayload struct {
 	RangeByName     map[string][]Series
 	EndHistByName   map[string][]Series
 	StartHistByName map[string][]Series
-	Snapshot        map[string]any
+	Snapshot        *k8sclient.ClusterSnapshot
 	PrometheusError string
 	SnapshotIsStale bool
 }
@@ -162,7 +162,7 @@ type MultiKueueCollectOptions struct {
 	EndEpoch              float64
 	QueryEndEpoch         *float64
 	Step                  float64
-	PreCollectedSnapshots map[string]map[string]any
+	PreCollectedSnapshots map[string]*k8sclient.ClusterSnapshot
 	OfflineWorkers        map[string]bool
 	WorkerOutageEpochs    map[string]float64
 	WorkerOutageIntervals map[string][]OutageInterval
@@ -309,7 +309,7 @@ func fetchSingleChamberPayload(
 		}
 	}
 
-	var snapshot map[string]any
+	var snapshot *k8sclient.ClusterSnapshot
 	if target.Snapshot != nil {
 		snapshot = target.Snapshot
 	} else if !isOffline || strings.TrimSpace(target.SnapshotJSONPath) != "" {

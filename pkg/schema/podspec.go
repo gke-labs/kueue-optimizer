@@ -60,7 +60,7 @@ func nonnegInt(raw any, def int) int {
 	if raw == nil {
 		return def
 	}
-	n, ok := asInt(raw)
+	n, ok := ParseInt(raw)
 	if !ok {
 		return def
 	}
@@ -185,13 +185,13 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 	spec := asNonNilMap(obj["spec"])
 	resolvedKind := strings.TrimSpace(kind)
 	if resolvedKind == "" {
-		resolvedKind = strings.TrimSpace(asString(obj["kind"]))
+		resolvedKind = strings.TrimSpace(AsString(obj["kind"]))
 	}
 	var templates []PodTemplateInfo
 
 	appendJobSetTemplates := func(replicatedJobs any) {
 		for _, rj := range SliceOfMaps(replicatedJobs) {
-			rjName := asString(rj["name"])
+			rjName := AsString(rj["name"])
 			if rjName == "" {
 				rjName = "main"
 			}
@@ -208,7 +208,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 
 	appendLWSTemplates := func(lwt map[string]any, replicas int) {
 		size := 1
-		if rawSize, ok := asInt(lwt["size"]); ok && rawSize > 1 {
+		if rawSize, ok := ParseInt(lwt["size"]); ok && rawSize > 1 {
 			size = rawSize
 		}
 		leaderTpl := AsMap(lwt["leaderTemplate"])
@@ -242,7 +242,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			if wg == nil {
 				continue
 			}
-			wgName := asString(wg["groupName"])
+			wgName := AsString(wg["groupName"])
 			if wgName == "" {
 				wgName = fmt.Sprintf("worker-%d", idxWG)
 			}
@@ -262,7 +262,7 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 			if ps == nil {
 				continue
 			}
-			psName := asString(ps["name"])
+			psName := AsString(ps["name"])
 			if psName == "" {
 				psName = fmt.Sprintf("ps-%d", idxPS)
 			}
@@ -342,8 +342,8 @@ func IterWorkflowPodTemplates(obj map[string]any, kind string) []PodTemplateInfo
 	return templates
 }
 
-// DictHasKueueDomain returns true if d is a map containing any key in the "kueue.x-k8s.io/" domain.
-func DictHasKueueDomain(d any) bool {
+// dictHasKueueDomain returns true if d is a map containing any key in the "kueue.x-k8s.io/" domain.
+func dictHasKueueDomain(d any) bool {
 	if d == nil {
 		return false
 	}
@@ -374,13 +374,13 @@ func HasKueueQueueOrDomain(rawObj map[string]any, lqName string, ignoreNoneSenti
 		return false
 	}
 	if meta := AsMap(rawObj["metadata"]); meta != nil {
-		if DictHasKueueDomain(meta["labels"]) || DictHasKueueDomain(meta["annotations"]) {
+		if dictHasKueueDomain(meta["labels"]) || dictHasKueueDomain(meta["annotations"]) {
 			return true
 		}
 	}
 	for _, tpl := range IterWorkflowPodTemplates(rawObj, "") {
 		if tMeta := AsMap(tpl.Template["metadata"]); tMeta != nil {
-			if DictHasKueueDomain(tMeta["labels"]) || DictHasKueueDomain(tMeta["annotations"]) {
+			if dictHasKueueDomain(tMeta["labels"]) || dictHasKueueDomain(tMeta["annotations"]) {
 				return true
 			}
 		}
