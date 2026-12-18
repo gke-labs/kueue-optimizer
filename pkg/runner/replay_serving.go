@@ -552,15 +552,9 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 			s.retiredServingWorkloads[wk] = docCp
 		} else {
 			// Workload disappeared without a clean retirement or node-failure marker.
-			// Record honest GarbageCollected status rather than fabricating a fake Preempted eviction.
+			// Record honest GarbageCollected status without fabricating a fake Preempted eviction
+			// or rewriting the Admitted condition with a bogus reason.
 			nextC := stripFinished(conds)
-			for _, rawC := range nextC {
-				if c := asMap(rawC); c != nil && asString(c["type"]) == "Admitted" {
-					c["status"] = "False"
-					c["reason"] = "Unsuspended"
-					c["lastTransitionTime"] = retireISO
-				}
-			}
 			nextC = append(nextC, map[string]any{
 				"type":               "Finished",
 				"status":             "True",

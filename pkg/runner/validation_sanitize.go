@@ -39,6 +39,32 @@ type SanitizeWorkflowOptions struct {
 	LocalQueueName           string
 }
 
+// jobParallelismAndWaves computes concurrent pod parallelism, completions, and sequential wave count
+// for a batch/v1 JobSpec following Kubernetes semantics: omitted spec.parallelism defaults to 1
+// (never spec.completions), and explicit spec.parallelism=0 yields 0 concurrent pods with 1 wave.
+func jobParallelismAndWaves(jobSpec map[string]any) (parallelism, completions, waves int) {
+	parallelism = 1
+	if jobSpec != nil {
+		if rawP, has := jobSpec["parallelism"]; has && rawP != nil {
+			parallelism = max(0, asInt(rawP, 1))
+		}
+	}
+	completions = 1
+	if jobSpec != nil && jobSpec["completions"] != nil {
+		completions = max(0, asInt(jobSpec["completions"], 1))
+	} else if parallelism > 0 {
+		completions = parallelism
+	}
+	if parallelism <= 0 {
+		return 0, completions, 1
+	}
+	if completions < parallelism {
+		completions = parallelism
+	}
+	waves = max(1, (completions+parallelism-1)/parallelism)
+	return parallelism, completions, waves
+}
+
 // InjectPodExecutionTimeAndSanitizeWorkflow prepares a workflow manifest for chamber submission,
 // sanitizing metadata, scaling deadlines/delays, translating unsupported CRDs, and stamping pod durations.
 // Returns (preparedManifest, totalPodCount).
@@ -316,16 +342,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 	}
 
 	computeWaveTiming := func(jobSpec map[string]any) (int, int, string, float64, float64, float64, float64) {
-		parallelism := asInt(jobSpec["parallelism"], 0)
-		if parallelism <= 0 {
-			parallelism = asInt(jobSpec["completions"], 1)
-		}
-		parallelism = max(1, parallelism)
-		completions := asInt(jobSpec["completions"], parallelism)
-		if completions < parallelism {
-			completions = parallelism
-		}
-		waves := int(math.Ceil(float64(completions) / float64(parallelism)))
+		parallelism, _, waves := jobParallelismAndWaves(jobSpec)
 		wExecStr := opts.ExecStr
 		jobRawDur := opts.RawDurationSec
 		jobCompDur := opts.CompressedDurationSec

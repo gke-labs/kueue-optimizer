@@ -74,6 +74,7 @@ func schedulePostT0NonKueuePods(
 	}
 	for _, sw := range scheduledWorkflows {
 		addWFName(sw.Namespace, sw.Name)
+		addWFName(sw.Namespace, sw.OwnerName())
 	}
 	for _, iwl := range initialWorkloads {
 		addWFName(iwl.Namespace, iwl.OwnerName)
@@ -339,7 +340,8 @@ func synthesizeReferencedObjects(
 					return nil, nil, err
 				}
 				if _, exists := pi.K8sPriorityClasses[pcK8s]; !exists {
-					pi.K8sPriorityClasses[pcK8s] = chamber.BuildPriorityClassManifest(pcK8s, 1000, false, "")
+					fmt.Fprintf(os.Stderr, "WARNING: PriorityClass %q referenced by t0 workload %q not found in infra.json; synthesizing with neutral priority 0\n", pcK8s, iwl.WorkloadName)
+					pi.K8sPriorityClasses[pcK8s] = chamber.BuildPriorityClassManifest(pcK8s, 0, false, "")
 				}
 			}
 		}
@@ -446,7 +448,8 @@ func synthesizeReferencedObjects(
 					return nil, nil, err
 				}
 				if _, exists := pi.K8sPriorityClasses[pcK8s]; !exists {
-					pi.K8sPriorityClasses[pcK8s] = chamber.BuildPriorityClassManifest(pcK8s, 1000, false, "")
+					fmt.Fprintf(os.Stderr, "WARNING: PriorityClass %q not found in infra.json; synthesizing with neutral priority 0\n", pcK8s)
+					pi.K8sPriorityClasses[pcK8s] = chamber.BuildPriorityClassManifest(pcK8s, 0, false, "")
 				}
 			}
 		}

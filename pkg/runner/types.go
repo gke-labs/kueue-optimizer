@@ -231,6 +231,7 @@ type ScheduledWorkflow struct {
 	EventTimestamp               string
 	ObjectKind                   string
 	Name                         string
+	CanonicalOwnerName           string // Original owner name before multi-replica expansion (e.g. LWS)
 	Namespace                    string
 	LocalQueueName               string
 	WorkloadState                string
@@ -243,6 +244,15 @@ type ScheduledWorkflow struct {
 	CreationEpoch                float64
 	IncarnationIndex             int
 	HasExplicitPodExecAnnotation bool
+}
+
+// OwnerName returns CanonicalOwnerName when set (e.g. expanded LeaderWorkerSet replicas),
+// otherwise Name.
+func (w ScheduledWorkflow) OwnerName() string {
+	if w.CanonicalOwnerName != "" {
+		return w.CanonicalOwnerName
+	}
+	return w.Name
 }
 
 // ScheduledWorkflowUpdate represents a scheduled spec mutation of an active Deployment workflow.

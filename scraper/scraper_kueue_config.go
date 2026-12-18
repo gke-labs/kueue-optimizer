@@ -290,11 +290,13 @@ func extractKueueDeploymentOverrides(deploy *appsv1.Deployment) (cmName string, 
 
 // fetchKueueConfiguration reads the Kueue controller Deployment/ConfigMap once, updates
 // manageJobsWithoutQueueName / managedJobsNamespaceSelector in memory, and returns the
-// sanitized Configuration payload (or (nil, true) on NotFound so caller reconciles deletion,
-// or (nil, false) when disabled or on non-NotFound error).
-func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, bool) {
+// Configuration payload plus the raw parsed managedJobsNamespaceSelector (deferred so callers
+// can sanitize it AFTER protected Namespace/Cohort/Queue names are registered in the hasher).
+// Returns (nil, nil, true) on NotFound so caller reconciles deletion, or (nil, nil, false)
+// when disabled or on non-NotFound error.
+func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, *metav1.LabelSelector, bool) {
 	if s.cfg.DisableKueueConfig || s.kubeClient == nil || s.cfg.KueueNamespace == "" || s.cfg.KueueConfigMapName == "" {
-		return nil, false
+		return nil, nil, false
 	}
 	var cliFeatureGates map[string]bool
 	var discoveredCMName string
@@ -337,16 +339,16 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 					"apiVersion":   "config.kueue.x-k8s.io/v1beta2",
 					"kind":         "Configuration",
 					"featureGates": fgAny,
-				}, true
+				}, nil, true
 			}
-			return nil, true
+			return nil, nil, true
 		}
 		if apierrors.IsForbidden(err) {
 			s.logUnavailableOnce("Configuration", "getting ConfigMap "+s.cfg.KueueNamespace+"/"+targetCM+" for", err)
 		} else {
 			log.Printf("WARN failed to get ConfigMap %s/%s: %v", s.cfg.KueueNamespace, s.cfg.KueueConfigMapName, err)
 		}
-		return nil, false
+		return nil, nil, false
 	}
 	s.clearUnavailable("Configuration")
 	rawYAML := cm.Data["controller_manager_config.yaml"]
@@ -368,10 +370,7 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 		if strings.TrimSpace(rawYAML) != "" {
 			log.Printf("WARN ConfigMap %s/%s did not contain a valid Kueue Configuration YAML; retaining previous configuration", s.cfg.KueueNamespace, cm.Name)
 		}
-		return nil, false
-	}
-	if rawNSLS != nil {
-		attachSanitizedManagedJobsNSSelector(payload, rawNSLS, s.hasher)
+		return nil, nil, false
 	}
 	if len(cliFeatureGates) > 0 {
 		fgMap, _ := payload["featureGates"].(map[string]any)
@@ -389,17 +388,16 @@ func (s *Scraper) fetchKueueConfiguration(ctx context.Context) (map[string]any, 
 	s.managedJobsNamespaceSelector = nsSel
 	s.mu.Unlock()
 	s.logNamespaceScopeSelector(true)
-	return payload, true
+	return payload, rawNSLS, true
 }
 
-func (s *Scraper) scrapeKueueConfiguration(ctx context.Context, now time.Time) {
-	payload, shouldReconcile := s.fetchKueueConfiguration(ctx)
-	if !shouldReconcile {
-		return
-	}
+func (s *Scraper) reconcileFetchedKueueConfiguration(payload map[string]any, rawNSLS *metav1.LabelSelector, now time.Time) {
 	if payload == nil {
 		s.reconcileInfraKind("Configuration", now, nil)
 		return
+	}
+	if rawNSLS != nil {
+		attachSanitizedManagedJobsNSSelector(payload, rawNSLS, s.hasher)
 	}
 	s.reconcileInfraKind("Configuration", now, map[string]cachedObject{
 		"kueue-configuration": {
@@ -409,4 +407,12 @@ func (s *Scraper) scrapeKueueConfiguration(ctx context.Context, now time.Time) {
 			payload:    payload,
 		},
 	})
+}
+
+func (s *Scraper) scrapeKueueConfiguration(ctx context.Context, now time.Time) {
+	payload, rawNSLS, shouldReconcile := s.fetchKueueConfiguration(ctx)
+	if !shouldReconcile {
+		return
+	}
+	s.reconcileFetchedKueueConfiguration(payload, rawNSLS, now)
 }

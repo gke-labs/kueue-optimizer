@@ -380,11 +380,54 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 		shiftScheduledEventOffsets(res.schedWFs, pi.ScheduledInfraEvents, res.schedUpds, res.schedDels, initialJumpRawSec, opts.Speedup)
 	}
 
+	// Expand any unexpanded LeaderWorkerSet deletion whose workflow was expanded into
+	// per-replica JobSets during post_t0_fast_admitted promotion.
+	if len(res.schedDels) > 0 && len(res.schedWFs) > 0 {
+		expandedReplicasByOwner := map[OwnerKey][]ScheduledWorkflow{}
+		for _, w := range res.schedWFs {
+			if w.ObjectKind == "LeaderWorkerSet" && w.CanonicalOwnerName != "" && w.CanonicalOwnerName != w.Name {
+				ok := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.CanonicalOwnerName, IncarnationIndex: w.IncarnationIndex}
+				expandedReplicasByOwner[ok] = append(expandedReplicasByOwner[ok], w)
+			}
+		}
+		if len(expandedReplicasByOwner) > 0 {
+			nextDelSeq := 0
+			for _, d := range res.schedDels {
+				if d.Seq >= nextDelSeq {
+					nextDelSeq = d.Seq + 1
+				}
+			}
+			expandedDels := make([]ScheduledWorkflowDeletion, 0, len(res.schedDels))
+			for _, d := range res.schedDels {
+				ok := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+				if reps := expandedReplicasByOwner[ok]; d.ObjectKind == "LeaderWorkerSet" && d.InitialWorkloadName == "" && len(reps) > 1 {
+					for i, repSW := range reps {
+						cp := d
+						if i > 0 {
+							cp.Seq = nextDelSeq
+							nextDelSeq++
+						}
+						repApplied := asString(asMap(repSW.Manifest["metadata"])["name"])
+						if repApplied == "" {
+							repApplied = repSW.Name
+						}
+						cp.Name = repSW.Name
+						cp.AppliedName = repApplied
+						expandedDels = append(expandedDels, cp)
+					}
+					continue
+				}
+				expandedDels = append(expandedDels, d)
+			}
+			res.schedDels = expandedDels
+		}
+	}
+
 	sortScheduledWorkflows(res.schedWFs)
 	promotedFastKeys := map[[3]string]bool{}
 	for _, w := range res.schedWFs {
 		if w.TriggerReason == "post_t0_fast_admitted" {
-			promotedFastKeys[[3]string{w.Namespace, w.ObjectKind, w.Name}] = true
+			promotedFastKeys[[3]string{w.Namespace, w.ObjectKind, w.OwnerName()}] = true
 		}
 	}
 	skippedAdmitted := wfRes.SkippedAdmitted

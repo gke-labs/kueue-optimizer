@@ -24,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
@@ -33,14 +34,13 @@ import (
 )
 
 // ClusterWatchCache maintains in-memory client-go SharedInformer caches for a virtual chamber's
-// Pods, Nodes, Kueue Workloads, Kueue ClusterQueues, and JobSets so replay progress and status
-// queries read locally in O(1) without blocking the event loop on full-cluster LIST RPCs.
+// Pods, Kueue Workloads, Kueue ClusterQueues, and JobSets so replay progress and status
+// queries read locally without blocking the event loop on full-cluster LIST RPCs.
 type ClusterWatchCache struct {
 	coreFactory informers.SharedInformerFactory
 	dynFactory  dynamicinformer.DynamicSharedInformerFactory
 
-	podLister  corelisters.PodLister
-	nodeLister corelisters.NodeLister
+	podLister corelisters.PodLister
 
 	wlLister  cache.GenericLister
 	cqLister  cache.GenericLister
@@ -49,12 +49,12 @@ type ClusterWatchCache struct {
 	cqSynced  cache.InformerSynced
 	jsSynced  cache.InformerSynced
 	podSynced cache.InformerSynced
-	ndSynced  cache.InformerSynced
 
 	mu       sync.Mutex
 	stopCh   chan struct{}
 	stopped  bool
 	synced   atomic.Bool
+	healthy  atomic.Bool
 	hasJobSt bool
 }
 
@@ -73,7 +73,6 @@ func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interf
 	dynFactory := dynamicinformer.NewDynamicSharedInformerFactory(dyn, 0)
 
 	podInf := coreFactory.Core().V1().Pods()
-	nodeInf := coreFactory.Core().V1().Nodes()
 	wlInf := dynFactory.ForResource(WorkloadV1Beta2GVR)
 	cqInf := dynFactory.ForResource(ClusterQueueV1Beta2GVR)
 
@@ -81,9 +80,7 @@ func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interf
 		coreFactory: coreFactory,
 		dynFactory:  dynFactory,
 		podLister:   podInf.Lister(),
-		nodeLister:  nodeInf.Lister(),
 		podSynced:   podInf.Informer().HasSynced,
-		ndSynced:    nodeInf.Informer().HasSynced,
 		wlLister:    wlInf.Lister(),
 		wlSynced:    wlInf.Informer().HasSynced,
 		cqLister:    cqInf.Lister(),
@@ -91,10 +88,26 @@ func NewClusterWatchCacheFromClients(cs kubernetes.Interface, dyn dynamic.Interf
 		stopCh:      make(chan struct{}),
 		hasJobSt:    watchJobSets,
 	}
+
+	attachHealthHooks := func(inf cache.SharedIndexInformer) {
+		_ = inf.SetWatchErrorHandler(func(_ *cache.Reflector, _ error) {
+			w.healthy.Store(false)
+		})
+		_, _ = inf.AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(_ any) { w.healthy.Store(true) },
+			UpdateFunc: func(_, _ any) { w.healthy.Store(true) },
+			DeleteFunc: func(_ any) { w.healthy.Store(true) },
+		})
+	}
+	attachHealthHooks(podInf.Informer())
+	attachHealthHooks(wlInf.Informer())
+	attachHealthHooks(cqInf.Informer())
+
 	if watchJobSets {
 		jsInf := dynFactory.ForResource(JobSetV1Alpha2GVR)
 		w.jsLister = jsInf.Lister()
 		w.jsSynced = jsInf.Informer().HasSynced
+		attachHealthHooks(jsInf.Informer())
 	}
 	return w
 }
@@ -121,7 +134,7 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 	w.coreFactory.Start(stopCh)
 	w.dynFactory.Start(stopCh)
 
-	syncFuncs := []cache.InformerSynced{w.podSynced, w.ndSynced, w.wlSynced, w.cqSynced}
+	syncFuncs := []cache.InformerSynced{w.podSynced, w.wlSynced, w.cqSynced}
 	if w.hasJobSt && w.jsSynced != nil {
 		syncFuncs = append(syncFuncs, w.jsSynced)
 	}
@@ -132,6 +145,7 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 		w.Stop()
 		return fmt.Errorf("timed out waiting for chamber SharedInformer caches to sync (%s)", syncTimeout)
 	}
+	w.healthy.Store(true)
 	w.synced.Store(true)
 	return nil
 }
@@ -139,6 +153,20 @@ func (w *ClusterWatchCache) Start(ctx context.Context, syncTimeout time.Duration
 // HasSynced reports whether the initial informer list+watch caches have completed syncing.
 func (w *ClusterWatchCache) HasSynced() bool {
 	return w != nil && w.synced.Load()
+}
+
+// IsHealthy reports whether all watch streams are currently healthy (no recent watch/list error
+// since initial sync or latest observed watch event).
+func (w *ClusterWatchCache) IsHealthy() bool {
+	return w != nil && w.synced.Load() && w.healthy.Load()
+}
+
+// MarkUnhealthy forces callers to bypass the cache and fall back to live API queries until
+// watch streams recover or the cache is stopped.
+func (w *ClusterWatchCache) MarkUnhealthy() {
+	if w != nil {
+		w.healthy.Store(false)
+	}
 }
 
 // Stop terminates all background SharedInformer goroutines cleanly.
@@ -150,6 +178,7 @@ func (w *ClusterWatchCache) Stop() {
 	if !w.stopped {
 		w.stopped = true
 		w.synced.Store(false)
+		w.healthy.Store(false)
 		close(w.stopCh)
 	}
 	w.mu.Unlock()
@@ -166,45 +195,29 @@ func (w *ClusterWatchCache) ListPods(namespace string) ([]*corev1.Pod, error) {
 	return w.podLister.Pods(namespace).List(labels.Everything())
 }
 
-// ListNodes returns cached typed *corev1.Node objects.
-func (w *ClusterWatchCache) ListNodes() ([]*corev1.Node, error) {
-	if !w.HasSynced() {
-		return nil, fmt.Errorf("watch cache not synced")
-	}
-	return w.nodeLister.List(labels.Everything())
-}
-
 func listUnstructuredMaps(lister cache.GenericLister, namespace string) ([]map[string]any, error) {
-	var objs []any
+	var (
+		objs []runtime.Object
+		err  error
+	)
 	if namespace == "" {
-		raw, err := lister.List(labels.Everything())
-		if err != nil {
-			return nil, err
-		}
-		objs = make([]any, len(raw))
-		for i, o := range raw {
-			objs[i] = o
-		}
+		objs, err = lister.List(labels.Everything())
 	} else {
-		raw, err := lister.ByNamespace(namespace).List(labels.Everything())
-		if err != nil {
-			return nil, err
-		}
-		objs = make([]any, len(raw))
-		for i, o := range raw {
-			objs[i] = o
-		}
+		objs, err = lister.ByNamespace(namespace).List(labels.Everything())
+	}
+	if err != nil {
+		return nil, err
 	}
 	out := make([]map[string]any, 0, len(objs))
 	for _, o := range objs {
 		if u, ok := o.(*unstructured.Unstructured); ok && u != nil && u.Object != nil {
-			out = append(out, u.Object)
+			out = append(out, u.DeepCopy().Object)
 		}
 	}
 	return out, nil
 }
 
-// ListWorkloads returns cached Kueue Workload objects as maps (all namespaces when namespace == "").
+// ListWorkloads returns deep-copied cached Kueue Workload objects as maps (all namespaces when namespace == "").
 func (w *ClusterWatchCache) ListWorkloads(namespace string) ([]map[string]any, error) {
 	if !w.HasSynced() {
 		return nil, fmt.Errorf("watch cache not synced")
@@ -212,7 +225,7 @@ func (w *ClusterWatchCache) ListWorkloads(namespace string) ([]map[string]any, e
 	return listUnstructuredMaps(w.wlLister, namespace)
 }
 
-// ListClusterQueues returns cached Kueue ClusterQueue objects as maps.
+// ListClusterQueues returns deep-copied cached Kueue ClusterQueue objects as maps.
 func (w *ClusterWatchCache) ListClusterQueues() ([]map[string]any, error) {
 	if !w.HasSynced() {
 		return nil, fmt.Errorf("watch cache not synced")
@@ -220,35 +233,10 @@ func (w *ClusterWatchCache) ListClusterQueues() ([]map[string]any, error) {
 	return listUnstructuredMaps(w.cqLister, "")
 }
 
-// ListJobSets returns cached JobSet objects as maps (all namespaces when namespace == "").
+// ListJobSets returns deep-copied cached JobSet objects as maps (all namespaces when namespace == "").
 func (w *ClusterWatchCache) ListJobSets(namespace string) ([]map[string]any, error) {
 	if !w.HasSynced() || w.jsLister == nil {
 		return nil, fmt.Errorf("jobset watch cache not synced")
 	}
 	return listUnstructuredMaps(w.jsLister, namespace)
-}
-
-// ListPodMaps converts cached typed *corev1.Pod objects into unstructured maps for legacy map consumers.
-func (w *ClusterWatchCache) ListPodMaps(namespace string) ([]map[string]any, error) {
-	pods, err := w.ListPods(namespace)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]map[string]any, 0, len(pods))
-	for _, p := range pods {
-		if p == nil {
-			continue
-		}
-		cp := p.DeepCopy()
-		if cp.APIVersion == "" {
-			cp.APIVersion = "v1"
-		}
-		if cp.Kind == "" {
-			cp.Kind = "Pod"
-		}
-		if m := typedToUnstructuredMap(cp); m != nil {
-			out = append(out, m)
-		}
-	}
-	return out, nil
 }

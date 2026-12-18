@@ -396,7 +396,7 @@ featureGates:
 				sawPrevious = true
 			}
 			w.Header().Set("Content-Type", "text/plain")
-			_, _ = w.Write([]byte("E0101 failed to parse feature gates: unrecognized feature gate: FutureGateX\n"))
+			_, _ = w.Write([]byte("E0101 failed to parse feature gates: unrecognized feature gate: FutureGateX\nunrecognized feature gate: SchedulerLibraryIntegration\n"))
 		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/namespaces/chamber-fg/configmaps/kueue-manager-config":
 			bodyBytes, _ := io.ReadAll(r.Body)
 			patchedCMBody = string(bodyBytes)
@@ -427,8 +427,10 @@ featureGates:
 	defer mgr.Close()
 
 	fgState := map[string]bool{
-		"FutureGateX":             true,
-		"TopologyAwareScheduling": true,
+		"FutureGateX":                     true,
+		"SchedulerLibraryIntegration":     true,
+		"SchedulerLibraryDeepIntegration": true,
+		"TopologyAwareScheduling":         true,
 	}
 	if err := mgr.maybeRecoverKueueFeatureGates(ctx, tmpDir, fgState); err != nil {
 		t.Fatalf("maybeRecoverKueueFeatureGates: %v", err)
@@ -440,11 +442,20 @@ featureGates:
 	if _, stillHas := fgState["FutureGateX"]; stillHas {
 		t.Errorf("FutureGateX should be removed from fgState: %v", fgState)
 	}
+	if _, stillHas := fgState["SchedulerLibraryIntegration"]; stillHas {
+		t.Errorf("rejected parent SchedulerLibraryIntegration should be removed from fgState: %v", fgState)
+	}
+	if _, stillHas := fgState["SchedulerLibraryDeepIntegration"]; stillHas {
+		t.Errorf("dependent child SchedulerLibraryDeepIntegration should be transitively removed from fgState: %v", fgState)
+	}
 	if !fgState["TopologyAwareScheduling"] {
 		t.Errorf("TopologyAwareScheduling should remain in fgState: %v", fgState)
 	}
-	if strings.Contains(patchedCMBody, "FutureGateX") || !strings.Contains(patchedCMBody, "TopologyAwareScheduling") {
-		t.Errorf("patched ConfigMap body unexpected: %s", patchedCMBody)
+	if strings.Contains(patchedCMBody, "FutureGateX") ||
+		strings.Contains(patchedCMBody, "SchedulerLibraryIntegration") ||
+		strings.Contains(patchedCMBody, "SchedulerLibraryDeepIntegration") ||
+		!strings.Contains(patchedCMBody, "TopologyAwareScheduling") {
+		t.Errorf("patched ConfigMap body unexpected (parent gate must not be re-added by sanitizer): %s", patchedCMBody)
 	}
 	if !restartedDep {
 		t.Errorf("expected RestartDeployment on kueue-controller-manager")
@@ -728,6 +739,10 @@ func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "p-succ", Namespace: "ai-lab"},
 			Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
 		},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p-sys", Namespace: "kube-system"},
+			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		},
 	)
 	sch := runtime.NewScheme()
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(sch, map[k8sschema.GroupVersionResource]string{
@@ -790,5 +805,24 @@ func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
 	}
 	if snap.PodsRunning != 1 || snap.PodsSucceeded != 1 {
 		t.Errorf("unexpected Pod counts: run=%d succ=%d", snap.PodsRunning, snap.PodsSucceeded)
+	}
+
+	// Empty WorkloadNamespaces must scope Pods/JobSets to mgr.WorkloadNamespace ("ai-lab"),
+	// excluding kube-system pods just like the non-cache REST path.
+	scopedSnap := QueryClusterStatus(ctx, mgr, QueryClusterStatusOptions{})
+	if scopedSnap.PodsRunning != 1 || scopedSnap.PodsSucceeded != 1 {
+		t.Errorf("empty WorkloadNamespaces leaked non-workload pods: run=%d succ=%d, want 1/1", scopedSnap.PodsRunning, scopedSnap.PodsSucceeded)
+	}
+
+	// FastFail == true must bypass WatchCache so outages are never masked by stale informer state.
+	ffSnap := QueryClusterStatus(ctx, mgr, QueryClusterStatusOptions{FastFail: true})
+	if ffSnap.Reachable {
+		t.Errorf("FastFail=true with nil ChamberClient must report Reachable=false, not stale WatchCache")
+	}
+
+	// ChamberManager.Close() must stop and clear WatchCache so no orphaned informers survive outages.
+	mgr.Close()
+	if mgr.WatchCache() != nil || wc.HasSynced() || wc.IsHealthy() {
+		t.Errorf("ChamberManager.Close() did not stop/clear WatchCache: ptr=%v synced=%v healthy=%v", mgr.WatchCache(), wc.HasSynced(), wc.IsHealthy())
 	}
 }

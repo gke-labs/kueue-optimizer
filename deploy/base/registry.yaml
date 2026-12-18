@@ -135,4 +135,6 @@ spec:
       - name: storage
         emptyDir:
           medium: Memory
-          sizeLimit: 4Gi
+          # Reserve 512Mi below limits.memory (4Gi) for the registry binary so tmpfs fills
+          # return ENOSPC cleanly rather than OOMKilling the container.
+          sizeLimit: 3584Mi

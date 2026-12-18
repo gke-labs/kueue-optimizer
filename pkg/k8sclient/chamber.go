@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -130,8 +131,10 @@ type ChamberClient struct {
 	baseURL     string
 	reconnectFn func(context.Context) error
 
-	reconnectMu sync.Mutex
-	mu          sync.RWMutex
+	reconnectMu       sync.Mutex
+	mu                sync.RWMutex
+	wrappedTransports []*reconnectRoundTripper
+	closed            atomic.Bool
 
 	workloadNamespace     string
 	pollInterval          time.Duration
@@ -149,7 +152,7 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 	// Watch streams are managed by client-go's Reflector; only trigger reconnect on initial dial error.
 	if req.URL != nil && req.URL.Query().Get("watch") == "true" {
 		resp, err := rt.base.RoundTrip(req)
-		if err != nil && ctx.Err() == nil && rt.client != nil && rt.client.reconnectFn != nil {
+		if err != nil && ctx.Err() == nil && rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
 			rt.closeIdle()
 			rt.client.triggerReconnect(ctx)
 		}
@@ -210,7 +213,7 @@ func (rt *reconnectRoundTripper) RoundTrip(req *http.Request) (*http.Response, e
 		if attempt >= maxAttempts-1 || ctx.Err() != nil || (!canRetryAfterSend && !isConnRefusedError(err)) {
 			return nil, err
 		}
-		if rt.client != nil && rt.client.reconnectFn != nil {
+		if rt.client != nil && !rt.client.closed.Load() && rt.client.reconnectFn != nil {
 			rt.client.triggerReconnect(ctx)
 		}
 		delay := min(maxTransportBackoffDelay, rt.client.baseReconnectDelay()*time.Duration(attempt+1))
@@ -228,7 +231,7 @@ func (rt *reconnectRoundTripper) closeIdle() {
 }
 
 func (c *ChamberClient) triggerReconnect(ctx context.Context) error {
-	if c == nil || c.reconnectFn == nil {
+	if c == nil || c.closed.Load() || c.reconnectFn == nil {
 		return nil
 	}
 	c.reconnectMu.Lock()
@@ -293,7 +296,11 @@ func NewChamberClientFromConfig(cfg *rest.Config, reconnectFn func(context.Conte
 		if existingWrap != nil {
 			rt = existingWrap(rt)
 		}
-		return &reconnectRoundTripper{base: rt, client: cc}
+		wrapper := &reconnectRoundTripper{base: rt, client: cc}
+		cc.mu.Lock()
+		cc.wrappedTransports = append(cc.wrappedTransports, wrapper)
+		cc.mu.Unlock()
+		return wrapper
 	}
 
 	cs, err := kubernetes.NewForConfig(cfgCopy)
@@ -376,11 +383,34 @@ func (c *ChamberClient) SetWorkloadNamespace(ns string) {
 	c.workloadNamespace = trimmed
 }
 
-// Close releases idle keep-alive connections held by the chamber HTTP client.
-func (c *ChamberClient) Close() {
+// CloseIdleConnections flushes idle keep-alive sockets across both the raw HTTP client and
+// all client-go wrapped transports (clientset, dynamic, discovery, informers) without closing
+// the client permanently, for use across port-forward restarts.
+func (c *ChamberClient) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
 	if c.httpClient != nil {
 		c.httpClient.CloseIdleConnections()
 	}
+	c.mu.RLock()
+	wrappers := append([]*reconnectRoundTripper(nil), c.wrappedTransports...)
+	c.mu.RUnlock()
+	for _, w := range wrappers {
+		if w != nil {
+			w.closeIdle()
+		}
+	}
+}
+
+// Close marks the ChamberClient closed (suppressing further automatic reconnect attempts)
+// and releases all idle keep-alive connections across every underlying HTTP transport.
+func (c *ChamberClient) Close() {
+	if c == nil {
+		return
+	}
+	c.closed.Store(true)
+	c.CloseIdleConnections()
 }
 
 // ProbeReadyz returns true if GET /readyz responds with HTTP 200 within timeout.

@@ -312,48 +312,76 @@ func TranslateUnsupportedWorkflowToJobSet(
 // expandLeaderWorkerSetScheduledItems splits a translated multi-replica LeaderWorkerSet
 // (replicas > 1) into independent per-replica JobSets (each replicas=1, size=S) so Kueue
 // admits and preempts each LWS replica as an independent Workload, matching upstream Kueue LWS semantics.
-func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string]any) []ScheduledWorkflow {
-	if rawLWS == nil || sw.Manifest == nil {
+// Replica 0 retains sw.Seq; additional replicas allocate unique monotonic Seqs from nextSeq.
+func expandLeaderWorkerSetScheduledItems(sw ScheduledWorkflow, rawLWS map[string]any, nextSeq *int) []ScheduledWorkflow {
+	if sw.Manifest == nil {
 		return []ScheduledWorkflow{sw}
 	}
-	lwsSpec := asMap(rawLWS["spec"])
-	replicas := 1
-	if lwsSpec != nil && lwsSpec["replicas"] != nil {
-		replicas = max(0, asInt(lwsSpec["replicas"], 1))
+	// Derive replica count from the translated manifest first so it always matches sw.Manifest
+	// even if later Update events mutated inc.RawObj after sw was built.
+	replicas := 0
+	if mSpec := asMap(sw.Manifest["spec"]); mSpec != nil {
+		for _, rawRJ := range asSlice(mSpec["replicatedJobs"]) {
+			if rj := asMap(rawRJ); rj != nil {
+				if r := max(0, asInt(rj["replicas"], 0)); r > replicas {
+					replicas = r
+				}
+			}
+		}
+	}
+	if replicas <= 0 && rawLWS != nil {
+		lwsSpec := asMap(rawLWS["spec"])
+		if lwsSpec != nil && lwsSpec["replicas"] != nil {
+			replicas = max(0, asInt(lwsSpec["replicas"], 1))
+		}
 	}
 	if replicas <= 1 {
 		return []ScheduledWorkflow{sw}
 	}
 
-	perReplicaPods := max(1, sw.PodCount/replicas)
+	origOwner := sw.OwnerName()
 	out := make([]ScheduledWorkflow, 0, replicas)
 	for rIdx := 0; rIdx < replicas; rIdx++ {
 		cp := sw
-		cp.Seq = sw.Seq*1000 + rIdx
-		cp.PodCount = perReplicaPods
+		if rIdx == 0 {
+			cp.Seq = sw.Seq
+		} else if nextSeq != nil {
+			cp.Seq = *nextSeq
+			*nextSeq++
+		} else {
+			cp.Seq = sw.Seq + rIdx
+		}
 		repManifest := deepCopyMap(sw.Manifest)
-		repSpec := asMap(repManifest["spec"])
-		if repSpec != nil {
+		perReplicaPods := 0
+		if repSpec := asMap(repManifest["spec"]); repSpec != nil {
 			for _, rawRJ := range asSlice(repSpec["replicatedJobs"]) {
 				if rj := asMap(rawRJ); rj != nil {
 					rj["replicas"] = 1
+					rjJobSpec := asMap(asMap(rj["template"])["spec"])
+					par, _, _ := jobParallelismAndWaves(rjJobSpec)
+					perReplicaPods += max(1, par)
 				}
 			}
 		}
+		if perReplicaPods <= 0 {
+			perReplicaPods = max(1, sw.PodCount/replicas)
+		}
+		cp.PodCount = perReplicaPods
 		repMeta := ensureMap(repManifest, "metadata")
 		repLabels := ensureMap(repMeta, "labels")
 		repAnn := ensureMap(repMeta, "annotations")
 		baseName := asString(repMeta["name"])
 		if baseName == "" {
-			baseName = sw.Name
+			baseName = origOwner
 		}
 		repName := fmt.Sprintf("%s-r%d", baseName, rIdx)
 		repMeta["name"] = repName
-		repLabels["leaderworkerset.sigs.k8s.io/name"] = sw.Name
+		repLabels["leaderworkerset.sigs.k8s.io/name"] = origOwner
 		repLabels["leaderworkerset.sigs.k8s.io/group-index"] = fmt.Sprintf("%d", rIdx)
 		maxLen := maxWorkflowNameLen(repManifest, "JobSet")
 		normalizeWorkflowName(repMeta, repAnn, maxLen)
-		cp.Name = fmt.Sprintf("%s-r%d", sw.Name, rIdx)
+		cp.CanonicalOwnerName = origOwner
+		cp.Name = fmt.Sprintf("%s-r%d", origOwner, rIdx)
 		cp.Manifest = repManifest
 		out = append(out, cp)
 	}

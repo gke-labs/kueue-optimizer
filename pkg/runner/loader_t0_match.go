@@ -125,8 +125,8 @@ func partitionAdmittedCandidates(
 				(schema.HasKueueQueueOrDomain(cand.RawObj, cand.LocalQueueName, false) ||
 					cand.ExecInfo != nil ||
 					(opts.ManageJobsWithoutQueueName && !schema.SystemNamespaces[cand.OrigNamespace])) {
-				if cand.PreemptItem != nil {
-					supersededPreemptSeqs[cand.PreemptItem.Seq] = true
+				for _, pSeq := range cand.preemptSeqs() {
+					supersededPreemptSeqs[pSeq] = true
 				}
 				arrEp := cand.FirstSeenEpoch
 				if cand.CreationEpoch != nil && *cand.CreationEpoch >= opts.T0Epoch {
@@ -150,6 +150,8 @@ func partitionAdmittedCandidates(
 				if cand.CreationEpoch != nil {
 					creEp = *cand.CreationEpoch
 				}
+				baseSeq := nextPostT0Seq
+				nextPostT0Seq++
 				lateSW := buildScheduledWorkflowItem(buildScheduledWorkflowParams{
 					RawObj:                       cand.RawObj,
 					Kind:                         cand.Kind,
@@ -161,7 +163,7 @@ func partitionAdmittedCandidates(
 					EventTimestamp:               arrISO,
 					RawOffsetSec:                 rawOffLate,
 					RawOffsetFromT0Sec:           rawOffLate,
-					Seq:                          nextPostT0Seq,
+					Seq:                          baseSeq,
 					RawDurationSec:               rawDurLate,
 					IndexedFromExecutionTime:     foundLate,
 					CreationEpoch:                creEp,
@@ -175,26 +177,25 @@ func partitionAdmittedCandidates(
 					ScaleByWaves:                 foundLate || !hasExplicitAnn,
 				})
 				if cand.Kind == "LeaderWorkerSet" {
-					postT0Items = append(postT0Items, expandLeaderWorkerSetScheduledItems(lateSW, cand.RawObj)...)
+					postT0Items = append(postT0Items, expandLeaderWorkerSetScheduledItems(lateSW, cand.RawObj, &nextPostT0Seq)...)
 				} else {
 					postT0Items = append(postT0Items, lateSW)
 				}
-				nextPostT0Seq++
 			}
 			recordKnown(cand)
 			continue
 		}
 
 		if cand.DeletedEpoch != nil && *cand.DeletedEpoch <= opts.EffectiveStartEpoch+1e-6 {
-			if cand.PreemptItem != nil {
-				supersededPreemptSeqs[cand.PreemptItem.Seq] = true
+			for _, pSeq := range cand.preemptSeqs() {
+				supersededPreemptSeqs[pSeq] = true
 			}
 			recordKnown(cand)
 			continue
 		}
 		if cand.ExecInfo != nil && cand.ExecInfo.FullEndEpoch != nil && *cand.ExecInfo.FullEndEpoch <= opts.EffectiveStartEpoch+1e-6 {
-			if cand.PreemptItem != nil {
-				supersededPreemptSeqs[cand.PreemptItem.Seq] = true
+			for _, pSeq := range cand.preemptSeqs() {
+				supersededPreemptSeqs[pSeq] = true
 			}
 			recordKnown(cand)
 			continue
@@ -203,8 +204,8 @@ func partitionAdmittedCandidates(
 			cand.ExecInfo.TerminalEndEpoch != nil &&
 			*cand.ExecInfo.TerminalEndEpoch <= opts.EffectiveStartEpoch+1e-6 &&
 			!(len(cand.ExecInfo.AdmittedEpochs) > 0 && slices.Max(cand.ExecInfo.AdmittedEpochs) > *cand.ExecInfo.TerminalEndEpoch+1e-6) {
-			if cand.PreemptItem != nil {
-				supersededPreemptSeqs[cand.PreemptItem.Seq] = true
+			for _, pSeq := range cand.preemptSeqs() {
+				supersededPreemptSeqs[pSeq] = true
 			}
 			recordKnown(cand)
 			continue
@@ -221,8 +222,10 @@ func partitionAdmittedCandidates(
 		}
 		activeIntEp := resolveActivePreStartInterruptionEpoch(cand.ExecInfo, opts.EffectiveStartEpoch, extraIntEp)
 		if (cand.Kind != "Deployment" || (preemptAbsEp != nil && *preemptAbsEp <= opts.EffectiveStartEpoch+1e-6)) && activeIntEp != nil {
-			if preemptEpochOverridesOut != nil && cand.PreemptItem != nil && cand.PreemptItemFromExecIndex {
-				preemptEpochOverridesOut[cand.PreemptItem.Seq] = *activeIntEp
+			if preemptEpochOverridesOut != nil && cand.PreemptItemFromExecIndex {
+				for _, pSeq := range cand.preemptSeqs() {
+					preemptEpochOverridesOut[pSeq] = *activeIntEp
+				}
 			}
 			recordKnown(cand)
 			continue

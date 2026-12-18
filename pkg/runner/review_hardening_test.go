@@ -125,6 +125,56 @@ func TestLeaderWorkerSetMultiReplicaExpansionAndNeutralPrioritySynthesis(t *test
 				},
 			},
 		},
+		// Follow-up Jobs at seq #1 and #2: LWS expansion MUST NOT collide with their Seq values,
+		// and omitted Job parallelism with completions=10 must default to parallelism=1 (10 waves).
+		map[string]any{
+			"timestamp": "2026-01-01T00:00:06Z", "eventType": "New", "workloadState": "NotAdmitted",
+			"payload": map[string]any{
+				"name":       "seq-job-1",
+				"namespace":  "default",
+				"objectKind": "Job",
+				"object": map[string]any{
+					"apiVersion": "batch/v1",
+					"kind":       "Job",
+					"metadata": map[string]any{
+						"name": "seq-job-1", "namespace": "default",
+						"labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq"},
+					},
+					"spec": map[string]any{
+						"completions": 10,
+						"template": map[string]any{
+							"spec": map[string]any{
+								"priorityClassName": "undeclared-k8s-pc",
+								"containers":        []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}},
+							},
+						},
+					},
+				},
+			},
+		},
+		map[string]any{
+			"timestamp": "2026-01-01T00:00:07Z", "eventType": "New", "workloadState": "NotAdmitted",
+			"payload": map[string]any{
+				"name":       "seq-job-2",
+				"namespace":  "default",
+				"objectKind": "Job",
+				"object": map[string]any{
+					"apiVersion": "batch/v1",
+					"kind":       "Job",
+					"metadata": map[string]any{
+						"name": "seq-job-2", "namespace": "default",
+						"labels": map[string]any{"kueue.x-k8s.io/queue-name": "lq"},
+					},
+					"spec": map[string]any{
+						"parallelism": 1,
+						"completions": 1,
+						"template": map[string]any{
+							"spec": map[string]any{"containers": []any{map[string]any{"name": "c", "resources": map[string]any{"requests": map[string]any{"cpu": "1"}}}}},
+						},
+					},
+				},
+			},
+		},
 		map[string]any{
 			"timestamp": "2026-01-01T00:00:30Z", "eventType": "Deleted",
 			"payload": map[string]any{
@@ -141,40 +191,76 @@ func TestLeaderWorkerSetMultiReplicaExpansionAndNeutralPrioritySynthesis(t *test
 	})
 	writeJSONLFile(t, filepath.Join(dir, "execution-time.json"), nil)
 
-	bundle, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: dir, Speedup: 1.0})
+	bundle, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: dir, Speedup: 1.0, DefaultExecSec: 100.0})
 	if err != nil {
 		t.Fatalf("LoadScenarioBundle: %v", err)
 	}
-	// 3 independent per-replica JobSets (each replicas=1, 2 pods) and 3 matching deletions.
-	if len(bundle.ScheduledWorkflows) != 3 {
-		t.Fatalf("expected 3 per-replica JobSets for LWS replicas=3, got %d", len(bundle.ScheduledWorkflows))
+	// 3 independent per-replica JobSets for LWS + 2 follow-up Jobs = 5 total with unique Seqs.
+	if len(bundle.ScheduledWorkflows) != 5 {
+		t.Fatalf("expected 5 scheduled workflows (3 LWS replicas + 2 Jobs), got %d", len(bundle.ScheduledWorkflows))
 	}
-	for i, sw := range bundle.ScheduledWorkflows {
-		if sw.PodCount != 2 {
-			t.Errorf("replica %d PodCount = %d, want 2", i, sw.PodCount)
+	seenSeq := map[int]string{}
+	lwsCount := 0
+	foundWaveJob := false
+	for _, sw := range bundle.ScheduledWorkflows {
+		if prev, dup := seenSeq[sw.Seq]; dup {
+			t.Fatalf("Seq collision %d between %q and %q", sw.Seq, prev, sw.Name)
 		}
-		for _, rawRJ := range asSlice(asMap(sw.Manifest["spec"])["replicatedJobs"]) {
-			if rep := asInt(asMap(rawRJ)["replicas"], -1); rep != 1 {
-				t.Errorf("replica %d replicatedJob replicas = %d, want 1", i, rep)
+		seenSeq[sw.Seq] = sw.Name
+		if sw.ObjectKind == "LeaderWorkerSet" {
+			lwsCount++
+			if sw.OwnerName() != "serve-lws" {
+				t.Errorf("LWS replica %q OwnerName() = %q, want serve-lws", sw.Name, sw.OwnerName())
+			}
+			if sw.PodCount != 2 {
+				t.Errorf("replica %q PodCount = %d, want 2", sw.Name, sw.PodCount)
+			}
+			for _, rawRJ := range asSlice(asMap(sw.Manifest["spec"])["replicatedJobs"]) {
+				if rep := asInt(asMap(rawRJ)["replicas"], -1); rep != 1 {
+					t.Errorf("replica %q replicatedJob replicas = %d, want 1", sw.Name, rep)
+				}
 			}
 		}
+		if sw.Name == "seq-job-1" {
+			foundWaveJob = true
+			if sw.PodCount != 1 {
+				t.Errorf("omitted-parallelism Job PodCount = %d, want 1 (not completions=10)", sw.PodCount)
+			}
+			mAnn := asMap(asMap(sw.Manifest["metadata"])["annotations"])
+			if gotWaves := asString(mAnn["kueue-optimizer.gke.io/pod-waves"]); gotWaves != "10" {
+				t.Errorf("omitted-parallelism Job pod-waves = %q, want 10", gotWaves)
+			}
+			if gotExec := asString(mAnn["kueue-optimizer.gke.io/pod-execution-time-seconds"]); gotExec != "10" {
+				t.Errorf("omitted-parallelism Job per-wave pod-execution-time-seconds = %q, want 10 (100s / 10 waves)", gotExec)
+			}
+		}
+	}
+	if lwsCount != 3 || !foundWaveJob {
+		t.Fatalf("expected 3 LWS replicas and seq-job-1, got lws=%d foundWaveJob=%v", lwsCount, foundWaveJob)
 	}
 	if len(bundle.ScheduledWorkflowDeletions) != 3 {
 		t.Fatalf("expected 3 matching deletions for LWS replicas=3, got %d", len(bundle.ScheduledWorkflowDeletions))
 	}
 
-	// Undeclared WorkloadPriorityClass must be synthesized at neutral priority 0 (not 1000-idx).
-	foundPC := false
+	// Both undeclared WorkloadPriorityClass and K8s PriorityClass must be synthesized at neutral priority 0.
+	foundWPC := false
+	foundK8sPC := false
 	for _, doc := range bundle.PrereqAndQueueDocs {
 		if asString(doc["kind"]) == "WorkloadPriorityClass" && schema.MetaName(doc) == "undeclared-prio-a" {
-			foundPC = true
+			foundWPC = true
 			if val := asInt(doc["value"], -999); val != 0 {
 				t.Fatalf("synthesized WorkloadPriorityClass value = %d, want neutral 0", val)
 			}
 		}
+		if asString(doc["kind"]) == "PriorityClass" && schema.MetaName(doc) == "undeclared-k8s-pc" {
+			foundK8sPC = true
+			if val := asInt(doc["value"], -999); val != 0 {
+				t.Fatalf("synthesized PriorityClass value = %d, want neutral 0", val)
+			}
+		}
 	}
-	if !foundPC {
-		t.Fatalf("expected undeclared WorkloadPriorityClass to be synthesized")
+	if !foundWPC || !foundK8sPC {
+		t.Fatalf("expected synthesized WorkloadPriorityClass (%v) and PriorityClass (%v)", foundWPC, foundK8sPC)
 	}
 }
 
@@ -221,6 +307,10 @@ func TestServingWorkloadDisappearanceRecordedAsGarbageCollectedNotPreempted(t *t
 	fin := schema.GetCondition(retDoc, "Finished")
 	if fin == nil || asString(fin["status"]) != "True" || asString(fin["reason"]) != "GarbageCollected" {
 		t.Fatalf("expected Finished=True reason=GarbageCollected, got %+v", fin)
+	}
+	adm := schema.GetCondition(retDoc, "Admitted")
+	if adm == nil || asString(adm["reason"]) == "Unsuspended" {
+		t.Fatalf("GarbageCollected must not rewrite Admitted condition to bogus Unsuspended reason: %+v", adm)
 	}
 }
 

@@ -488,3 +488,63 @@ managedJobsNamespaceSelector: {}
 		})
 	}
 }
+
+func TestStartupManagedJobsNSSelectorHashesProtectedNamesAtT0(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "org-ml-research",
+			Labels: map[string]string{"tenant-scope": "org-ml-research"},
+		},
+	}
+	cm := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "kueue-manager-config",
+			Namespace: "kueue-system",
+		},
+		Data: map[string]string{
+			"controller_manager_config.yaml": `apiVersion: config.kueue.x-k8s.io/v1beta2
+kind: Configuration
+managedJobsNamespaceSelector:
+  matchLabels:
+    tenant-scope: org-ml-research
+`,
+		},
+	}
+	kube := kubefake.NewSimpleClientset(ns, cm)
+	s := newTestScraper(t, Config{
+		HashNames:         true,
+		FullAnonymization: true,
+		HashSalt:          []byte("test-salt-t0-selector"),
+	}, kube, nil, nil)
+
+	snap := s.collectInitialStartupPhaseA(ctx)
+	if !snap.hasConfig || snap.configPayload == nil {
+		t.Fatalf("expected configPayload captured during startup Phase A")
+	}
+	rawJSON, err := json.Marshal(snap.configPayload)
+	if err != nil {
+		t.Fatalf("marshal configPayload: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "org-ml-research") {
+		t.Fatalf("plaintext protected namespace leaked into managedJobsNamespaceSelector at t0: %s", string(rawJSON))
+	}
+	wantHash := s.hasher.HashName("org-ml-research")
+	if !strings.Contains(string(rawJSON), wantHash) {
+		t.Fatalf("expected managedJobsNamespaceSelector to contain hashed protected name %q, got: %s", wantHash, string(rawJSON))
+	}
+
+	// Verify UnhealthyNodes uses Node hashing policy (stays plaintext under --hash-names --hash-all-labels
+	// without --full-anonymization, matching Node.metadata.name).
+	sNodes := newTestScraper(t, Config{
+		HashNames:     true,
+		HashAllLabels: true,
+		HashSalt:      []byte("test-salt-nodes"),
+	}, nil, nil, nil)
+	if got := hashKindName(sNodes.hasher, "Node", "gke-pool-node-01"); got != "gke-pool-node-01" {
+		t.Fatalf("expected Node name to stay plaintext under --hash-names --hash-all-labels, got %q", got)
+	}
+	if got := hashKindName(s.hasher, "Node", "gke-pool-node-01"); got == "gke-pool-node-01" {
+		t.Fatalf("expected Node name to be hashed under --full-anonymization")
+	}
+}

@@ -45,6 +45,7 @@ type startupInfraSlice[T any] struct {
 
 type initialStartupSnapshot struct {
 	configPayload   map[string]any
+	configRawNSLS   *metav1.LabelSelector
 	hasConfig       bool
 	nodes           startupInfraSlice[corev1.Node]
 	namespaces      startupInfraSlice[corev1.Namespace]
@@ -207,8 +208,11 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	var snap initialStartupSnapshot
 
 	// 1. Fetch Kueue Configuration once (populates manageJobsWithoutQueueName & managedJobsNamespaceSelector).
-	if payload, hasCfg := s.fetchKueueConfiguration(ctx); hasCfg {
+	// Sanitization of managedJobsNamespaceSelector is deferred until after protected Namespace/Queue/Cohort
+	// names are registered below so --full-anonymization never emits plaintext protected values at t0.
+	if payload, rawNSLS, hasCfg := s.fetchKueueConfiguration(ctx); hasCfg {
 		snap.configPayload = payload
+		snap.configRawNSLS = rawNSLS
 		snap.hasConfig = true
 	}
 	s.logNamespaceScopeSelector(true)
@@ -330,6 +334,9 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 	snap.workloads = filterSliceByNamespaceScope(s, snap.workloads, func(wl *kueuev1beta2.Workload) string { return wl.Namespace })
 
 	s.registerProtectedNamesFromStartup(&snap)
+	if snap.hasConfig && snap.configPayload != nil && snap.configRawNSLS != nil {
+		attachSanitizedManagedJobsNSSelector(snap.configPayload, snap.configRawNSLS, s.hasher)
+	}
 
 	// 5. Index all raw cross-reference metadata in memory before emitting any t0 events.
 	s.mu.Lock()

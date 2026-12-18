@@ -205,7 +205,11 @@ func finalizeWorkflowIncarnations(
 			var expandedLWS []ScheduledWorkflow
 			if inc.ScheduledItem != nil {
 				if inc.Kind == "LeaderWorkerSet" {
-					expandedLWS = expandLeaderWorkerSetScheduledItems(*inc.ScheduledItem, inc.RawObj)
+					lwsSrc := inc.RawObj
+					if inc.PendingNotAdmitted != nil && inc.PendingNotAdmitted.RawObj != nil {
+						lwsSrc = inc.PendingNotAdmitted.RawObj
+					}
+					expandedLWS = expandLeaderWorkerSetScheduledItems(*inc.ScheduledItem, lwsSrc, &seq)
 					allScheduledItems = append(allScheduledItems, expandedLWS...)
 				} else {
 					allScheduledItems = append(allScheduledItems, *inc.ScheduledItem)
@@ -217,6 +221,12 @@ func finalizeWorkflowIncarnations(
 			if inc.FirstSeenState != "NotAdmitted" {
 				cand := newAdmittedCandidateFromInc(inc, info, orderedMembers)
 				cand.PreemptItem = inc.ScheduledItem
+				if len(expandedLWS) > 0 {
+					cand.PreemptSeqs = make([]int, len(expandedLWS))
+					for i, rep := range expandedLWS {
+						cand.PreemptSeqs[i] = rep.Seq
+					}
+				}
 				cand.PreemptItemFromExecIndex = preemptFromExecIndex
 				cand.NotAdmittedEpoch = inc.NotAdmittedEpoch
 				admittedCandidates = append(admittedCandidates, cand)

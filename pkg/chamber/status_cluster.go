@@ -150,7 +150,9 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	if wc == nil && mgr != nil {
 		wc = mgr.WatchCache()
 	}
-	useWatchCache := wc != nil && wc.HasSynced()
+	// Never mask live outage/unreachability probes (FastFail == true) with cached watch data,
+	// and automatically bypass the cache whenever any informer watch stream reports an error.
+	useWatchCache := !spec.FastFail && wc != nil && wc.IsHealthy()
 	if cc == nil && !useWatchCache && spec.PreloadedWorkloads == nil {
 		snap.Reachable = false
 		return snap
@@ -173,6 +175,12 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 		for ns := range nsFilter {
 			singleNS = ns
 		}
+	}
+	// When no WorkloadNamespaces filter is specified, JobSets and Pods are scoped to
+	// mgr.WorkloadNamespace to match the non-cache REST path (avoiding kube-system/infra-pods).
+	defaultScopedNS := singleNS
+	if nsFilter == nil && defaultScopedNS == "" && mgr != nil && strings.TrimSpace(mgr.WorkloadNamespace) != "" {
+		defaultScopedNS = strings.TrimSpace(mgr.WorkloadNamespace)
 	}
 
 	reqOpts := k8sclient.DefaultRequestOptions()
@@ -244,7 +252,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 			err   error
 		)
 		if useWatchCache {
-			items, err = wc.ListJobSets(singleNS)
+			items, err = wc.ListJobSets(defaultScopedNS)
 			ok = err == nil
 		} else {
 			jsPath := fmt.Sprintf("/apis/jobset.x-k8s.io/v1alpha2/namespaces/%s/jobsets", url.PathEscape(mgr.WorkloadNamespace))
@@ -323,7 +331,7 @@ func queryClusterStatusCore(ctx context.Context, mgr *ChamberManager, spec clust
 	// 4. Pods
 	if spec.IncludePods && (useWatchCache || cc != nil) {
 		if useWatchCache {
-			pods, err := wc.ListPods(singleNS)
+			pods, err := wc.ListPods(defaultScopedNS)
 			if err == nil {
 				anyOK = true
 				for _, pod := range pods {

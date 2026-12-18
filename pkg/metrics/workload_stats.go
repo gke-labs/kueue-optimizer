@@ -39,10 +39,13 @@ type WaitTimeDistribution struct {
 	MaxSec        float64 `json:"maxSec"`
 }
 
-// ExactWorkloadWaitSummary holds exact admission wait times computed from typed Workloads in ClusterSnapshot.
+// ExactWorkloadWaitSummary holds first-admission wait times computed from typed unpreempted
+// Workloads in ClusterSnapshot (1-second RFC3339 granularity).
 type ExactWorkloadWaitSummary struct {
-	ByPriority []WaitTimeDistribution `json:"byPriority"`
-	Overall    *WaitTimeDistribution  `json:"overall,omitempty"`
+	ByPriority               []WaitTimeDistribution `json:"byPriority"`
+	Overall                  *WaitTimeDistribution  `json:"overall,omitempty"`
+	ExcludedPreemptedCount   int                    `json:"excludedPreemptedCount"`
+	ExcludedNotAdmittedCount int                    `json:"excludedNotAdmittedCount"`
 }
 
 // StarvationSummary captures end-of-window workload starvation metrics from ClusterSnapshot.
@@ -124,9 +127,31 @@ func ExtractPriorityClassValues(snap *k8sclient.TypedClusterSnapshot, legacyName
 	return out
 }
 
-// ComputeExactWorkloadWaitTimes computes exact admission wait time distributions
+func workloadWasPreemptedOrRequeued(wl *kueuev1beta2.Workload) bool {
+	if wl == nil {
+		return false
+	}
+	if wl.Status.AccumulatedPastExecutionTimeSeconds != nil && *wl.Status.AccumulatedPastExecutionTimeSeconds > 0 {
+		return true
+	}
+	if wl.Status.RequeueState != nil && wl.Status.RequeueState.Count != nil && *wl.Status.RequeueState.Count > 0 {
+		return true
+	}
+	if wl.Status.SchedulingStats != nil && len(wl.Status.SchedulingStats.Evictions) > 0 {
+		return true
+	}
+	if getTypedCondition(wl.Status.Conditions, "Evicted") != nil || getTypedCondition(wl.Status.Conditions, "Preempted") != nil {
+		return true
+	}
+	return false
+}
+
+// ComputeExactWorkloadWaitTimes computes first-admission wait time distributions
 // (P50 / P90 / P99 / AVG / MAX, overall and per priority class) directly from typed
-// kueuev1beta2.Workload objects (CreationTimestamp -> Admitted LastTransitionTime).
+// unpreempted kueuev1beta2.Workload objects (CreationTimestamp -> Admitted LastTransitionTime).
+// Preempted/re-admitted workloads are excluded (and counted in ExcludedPreemptedCount) because
+// Kueue overwrites Admitted.LastTransitionTime on re-admission, which would contaminate wait
+// time with prior execution time.
 func ComputeExactWorkloadWaitTimes(
 	snap *k8sclient.TypedClusterSnapshot,
 	startEpoch, endEpoch float64,
@@ -140,13 +165,20 @@ func ComputeExactWorkloadWaitTimes(
 
 	waitsByPrio := make(map[string][]float64)
 	var allWaits []float64
+	excludedPreempted := 0
+	excludedNotAdmitted := 0
 
 	for _, wl := range iterDeduplicatedTypedWorkloads(snap.Workloads) {
+		tCreated, okCreated := timeToEpoch(wl.CreationTimestamp.Time)
 		cAdmitted := getTypedCondition(wl.Status.Conditions, "Admitted")
 		if cAdmitted == nil || cAdmitted.Status != metav1.ConditionTrue {
+			if !hasWindow || !okCreated || tCreated <= endEpoch+1e-6 {
+				if cFin := getTypedCondition(wl.Status.Conditions, "Finished"); cFin == nil || cFin.Status != metav1.ConditionTrue {
+					excludedNotAdmitted++
+				}
+			}
 			continue
 		}
-		tCreated, okCreated := timeToEpoch(wl.CreationTimestamp.Time)
 		tAdmit, okAdmit := timeToEpoch(cAdmitted.LastTransitionTime.Time)
 		if !okCreated || !okAdmit {
 			continue
@@ -161,6 +193,10 @@ func ComputeExactWorkloadWaitTimes(
 				continue
 			}
 		}
+		if workloadWasPreemptedOrRequeued(wl) {
+			excludedPreempted++
+			continue
+		}
 		waitSec := math.Max(0.0, tAdmit-tCreated)
 		pc := workloadPriorityClassName(wl, legacyNames)
 		waitsByPrio[pc] = append(waitsByPrio[pc], waitSec)
@@ -168,7 +204,14 @@ func ComputeExactWorkloadWaitTimes(
 	}
 
 	if len(allWaits) == 0 {
-		return nil
+		if excludedPreempted == 0 && excludedNotAdmitted == 0 {
+			return nil
+		}
+		return &ExactWorkloadWaitSummary{
+			ByPriority:               []WaitTimeDistribution{},
+			ExcludedPreemptedCount:   excludedPreempted,
+			ExcludedNotAdmittedCount: excludedNotAdmitted,
+		}
 	}
 
 	buildDist := func(prio string, samples []float64) WaitTimeDistribution {
@@ -193,8 +236,10 @@ func ComputeExactWorkloadWaitTimes(
 	}
 	overall := buildDist("ALL (Across All Priorities)", allWaits)
 	return &ExactWorkloadWaitSummary{
-		ByPriority: byPrio,
-		Overall:    &overall,
+		ByPriority:               byPrio,
+		Overall:                  &overall,
+		ExcludedPreemptedCount:   excludedPreempted,
+		ExcludedNotAdmittedCount: excludedNotAdmitted,
 	}
 }
 

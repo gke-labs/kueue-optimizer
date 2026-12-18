@@ -166,12 +166,10 @@ func (s *Scraper) handleWorkloadWatchEventWithInitialSyncAt(eventType watch.Even
 			if un.Name == "" {
 				continue
 			}
-			nName := un.Name
-			// Also matched under --full-anonymization (via fullAnonymizationHashedLabelKeys).
-			if s.hasher.ShouldHashLabel("kubernetes.io/hostname") {
-				nName = s.hasher.HashName(nName)
-			}
-			unhealthyNodes = append(unhealthyNodes, nName)
+			// Match Node.metadata.name hashing policy so UnhealthyNodes preserves referential
+			// integrity under --hash-names --hash-all-labels (where Nodes stay plaintext) as
+			// well as --full-anonymization (where Nodes are hashed).
+			unhealthyNodes = append(unhealthyNodes, hashKindName(s.hasher, "Node", un.Name))
 		}
 	}
 	trueDurSec := parsePositiveFloatAnnotation(wl.Annotations, "kueue-optimizer.gke.io/true-execution-time-seconds")

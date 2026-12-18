@@ -27,6 +27,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 )
 
@@ -144,11 +145,17 @@ func mergeInfraRVs(dst, src map[string]string) map[string]string {
 
 func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods []corev1.Pod) map[string]string {
 	out := make(map[string]string)
-	// Scrape Configuration, Namespaces, and Kueue infrastructure BEFORE Nodes so
-	// --full-anonymization registers all protected Namespace/Queue/Cohort/Flavor/Topology
-	// names prior to sanitizing Node labels/taints/annotations.
+	// 1. Fetch Kueue Configuration first so s.managedJobsNamespaceSelector is updated BEFORE
+	// scraping Namespaces and Kueue infra (preventing out-of-scope namespaces/LocalQueues from
+	// leaking), but defer sanitizing & emitting managedJobsNamespaceSelector until AFTER
+	// Namespaces and Kueue infra register all protected names in the hasher.
+	var (
+		cfgPayload         map[string]any
+		cfgShouldReconcile bool
+	)
+	cfgRawNSLS := (*metav1.LabelSelector)(nil)
 	if s.shouldPeriodicScrapeKind("Configuration") {
-		s.scrapeKueueConfiguration(ctx, now)
+		cfgPayload, cfgRawNSLS, cfgShouldReconcile = s.fetchKueueConfiguration(ctx)
 	}
 	if s.shouldPeriodicScrapeKind("Namespace") {
 		out["Namespace"], _ = s.scrapeNamespaces(ctx, now)
@@ -159,6 +166,9 @@ func (s *Scraper) scrapeOnceAt(ctx context.Context, now time.Time, prelistedPods
 				out[b.kind], _ = b.scrape(ctx, now)
 			}
 		}
+	}
+	if cfgShouldReconcile {
+		s.reconcileFetchedKueueConfiguration(cfgPayload, cfgRawNSLS, now)
 	}
 	if s.shouldPeriodicScrapeKind("Node") {
 		out["Node"], _ = s.scrapeNodes(ctx, now)

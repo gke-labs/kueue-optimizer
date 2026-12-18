@@ -553,6 +553,8 @@ func (m *ChamberManager) Close() {
 	}
 
 	m.mu.Lock()
+	wc := m.watchCache
+	m.watchCache = nil
 	cc := m.chamberClient
 	m.chamberClient = nil
 	tr := m.httpTransport
@@ -564,6 +566,9 @@ func (m *ChamberManager) Close() {
 	m.pkiSource = ""
 	m.mu.Unlock()
 
+	if wc != nil {
+		wc.Stop()
+	}
 	if cc != nil {
 		cc.Close()
 	}

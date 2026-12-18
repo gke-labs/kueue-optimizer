@@ -318,7 +318,7 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 			// existing instance (clearing stale idle connections) so in-flight callers and
 			// SharedInformers holding references to it are not orphaned.
 			if cc != nil {
-				cc.Close()
+				cc.CloseIdleConnections()
 				ready, pErr := probeUntilReady(ctx, deadline, 10, 300*time.Millisecond, func(probeCtx context.Context, rem time.Duration) bool {
 					return cc.ProbeReadyz(probeCtx, min(2*time.Second, rem))
 				})

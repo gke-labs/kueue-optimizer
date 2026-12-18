@@ -184,49 +184,6 @@ func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 						}
 						mappingSet(reqNode, resKey, scalarStrNode(effVal))
 					}
-
-					// Cap GOMEMLIMIT at 80% of container memory limit (falling back to memory request
-					// only when no memory limit is set) so --resource-profile small does not throttle
-					// Go GC down to 205MiB while cgroup limits remain multi-GiB.
-					envNode, envIdx := mappingGet(ctr, "env")
-					var budgetMemVal string
-					if limNode != nil && limNode.Kind == yaml.MappingNode {
-						if lm, lmIdx := mappingGet(limNode, "memory"); lmIdx >= 0 && lm.Value != "" {
-							budgetMemVal = lm.Value
-						}
-					}
-					if budgetMemVal == "" {
-						if rm, rmIdx := mappingGet(reqNode, "memory"); rmIdx >= 0 && rm.Value != "" {
-							budgetMemVal = rm.Value
-						}
-					}
-					if envIdx >= 0 && envNode.Kind == yaml.SequenceNode && budgetMemVal != "" {
-						budgetGiB := schema.ParseK8sQuantity(budgetMemVal, "memory")
-						if budgetGiB > 0 {
-							targetMiB := max(64, int(math.Round(budgetGiB*1024.0*0.8)))
-							for _, envItem := range envNode.Content {
-								if envItem.Kind != yaml.MappingNode {
-									continue
-								}
-								en, enIdx := mappingGet(envItem, "name")
-								if enIdx < 0 || en.Value != "GOMEMLIMIT" {
-									continue
-								}
-								curVal := ""
-								if ev, evIdx := mappingGet(envItem, "value"); evIdx >= 0 {
-									curVal = strings.TrimSpace(ev.Value)
-								}
-								curK8s := strings.TrimSuffix(curVal, "B")
-								curGiB := 0.0
-								if curK8s != "" {
-									curGiB = schema.ParseK8sQuantity(curK8s, "memory")
-								}
-								if curGiB <= 0 || (curGiB*1024.0) > float64(targetMiB) {
-									mappingSet(envItem, "value", scalarStrNode(fmt.Sprintf("%dMiB", targetMiB)))
-								}
-							}
-						}
-					}
 					changed = true
 				}
 			}
@@ -237,6 +194,23 @@ func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 		}
 	}
 	return nil
+}
+
+// registryTmpfsSizeLimit computes an emptyDir(medium: Memory) sizeLimit strictly below the
+// container memory limit so the registry binary retains headroom (512Mi, or 25% for small limits)
+// and hits ENOSPC cleanly rather than OOMKill.
+func registryTmpfsSizeLimit(memLim string) string {
+	limGiB := schema.ParseK8sQuantity(memLim, "memory")
+	if limGiB <= 0 {
+		return memLim
+	}
+	limMiB := int(math.Floor(limGiB * 1024.0))
+	if limMiB <= 1 {
+		return memLim
+	}
+	headroom := min(512, max(1, limMiB/4))
+	tmpfsMiB := max(1, limMiB-headroom)
+	return fmt.Sprintf("%dMi", tmpfsMiB)
 }
 
 // PatchRegistryManifest patches Service/kwok-registry nodePort and Deployment/kwok-registry memory limit/request.
@@ -299,13 +273,14 @@ func PatchRegistryManifest(baseDst string, nodePort int, memoryLimit string) err
 			if podSpec == nil {
 				continue
 			}
+			tmpfsLim := registryTmpfsSizeLimit(memLim)
 			if vols, vIdx := mappingGet(podSpec, "volumes"); vIdx >= 0 && vols.Kind == yaml.SequenceNode {
 				for _, vol := range vols.Content {
 					if vol.Kind != yaml.MappingNode {
 						continue
 					}
 					if ed, edIdx := mappingGet(vol, "emptyDir"); edIdx >= 0 && ed.Kind == yaml.MappingNode {
-						mappingSet(ed, "sizeLimit", scalarStrNode(memLim))
+						mappingSet(ed, "sizeLimit", scalarStrNode(tmpfsLim))
 					}
 				}
 			}

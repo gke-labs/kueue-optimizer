@@ -348,7 +348,7 @@ func executeSingleLiveDemo(
 				break
 			}
 			nowT := time.Now()
-			if doneCount != lastDone || snap.PodsRunning > 0 || adm > 0 {
+			if snap.Reachable && (doneCount != lastDone || snap.PodsRunning > 0 || adm > 0) {
 				lastDone = doneCount
 				lastProgress = nowT
 			}

@@ -58,24 +58,37 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 	}
 	defer wc.Stop()
 
-	if !wc.HasSynced() {
-		t.Fatalf("expected HasSynced() == true")
-	}
-	if nodes, err := wc.ListNodes(); err != nil || len(nodes) != 1 || nodes[0].Name != "kwok-node-0" {
-		t.Fatalf("ListNodes = (%+v, %v)", nodes, err)
+	if !wc.HasSynced() || !wc.IsHealthy() {
+		t.Fatalf("expected HasSynced() && IsHealthy() == true")
 	}
 	if pods, err := wc.ListPods("workloads"); err != nil || len(pods) != 1 || pods[0].Name != "pod-0" {
 		t.Fatalf("ListPods = (%+v, %v)", pods, err)
 	}
-	if cqs, err := wc.ListClusterQueues(); err != nil || len(cqs) != 1 {
+	cqs, err := wc.ListClusterQueues()
+	if err != nil || len(cqs) != 1 {
 		t.Fatalf("ListClusterQueues = (%+v, %v)", cqs, err)
+	}
+	// Verify DeepCopy isolation: mutating returned map must not corrupt informer store.
+	cqs[0]["mutated"] = "bad"
+	cqs2, err := wc.ListClusterQueues()
+	if err != nil || len(cqs2) != 1 {
+		t.Fatalf("second ListClusterQueues = (%+v, %v)", cqs2, err)
+	}
+	if _, leaked := cqs2[0]["mutated"]; leaked {
+		t.Fatalf("informer store corrupted by caller mutation")
 	}
 	if wls, err := wc.ListWorkloads("workloads"); err != nil || len(wls) != 1 {
 		t.Fatalf("ListWorkloads = (%+v, %v)", wls, err)
 	}
 
+	// Verify MarkUnhealthy flips IsHealthy to false and live event restores health.
+	wc.MarkUnhealthy()
+	if wc.IsHealthy() {
+		t.Fatalf("expected IsHealthy() == false after MarkUnhealthy()")
+	}
+
 	// Mutate live state via client-go and confirm informer receives event without extra LIST calls.
-	_, err := cs.CoreV1().Pods("workloads").Create(ctx, &corev1.Pod{
+	_, err = cs.CoreV1().Pods("workloads").Create(ctx, &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "pod-1", Namespace: "workloads"},
 		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
 	}, metav1.CreateOptions{})
@@ -94,12 +107,12 @@ func TestClusterWatchCacheInformersReceiveLiveEvents(t *testing.T) {
 	for time.Now().Before(deadline) {
 		pods, _ := wc.ListPods("workloads")
 		wls, _ := wc.ListWorkloads("workloads")
-		if len(pods) == 2 && len(wls) == 2 {
+		if len(pods) == 2 && len(wls) == 2 && wc.IsHealthy() {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	pods, _ := wc.ListPods("workloads")
 	wls, _ := wc.ListWorkloads("workloads")
-	t.Fatalf("informer cache did not observe created pod/workload: pods=%d wls=%d", len(pods), len(wls))
+	t.Fatalf("informer cache did not observe created pod/workload or restore health: pods=%d wls=%d healthy=%v", len(pods), len(wls), wc.IsHealthy())
 }

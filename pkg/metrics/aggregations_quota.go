@@ -172,6 +172,7 @@ func buildQuotaScopeRows(
 	entityPrefix string,
 	aggregateTotalsFn func(res string, ts float64, qByEntity, uByEntity map[string]float64) (float64, float64),
 	zeroQuotaFallbackFn func(res string, ts float64, entity string) float64,
+	cqsWithPendingDemand map[string]bool,
 	fairnessOut *[]ResourceFairness,
 ) [][]string {
 	resources := slices.Sorted(maps.Keys(quotaMap))
@@ -257,20 +258,27 @@ func buildQuotaScopeRows(
 		}
 
 		// Compute time-averaged utilization per active entity first, then summarize
-		// (P50 / P90 / P99 / AVG / MAX) and Jain's fairness across entities so entities
-		// with different sample counts receive equal weight.
+		// (P50 / P90 / P99 / AVG / MAX) across nominal-quota entities so entities with
+		// different sample counts receive equal weight. For Jain's fairness index, include
+		// only entities that had actual demand during the window (usage > 0 or pending > 0)
+		// and require at least 2 competing entities (suppressing vacuous n=1 and idle-CQ noise).
 		activeEntitiesSorted := slices.Sorted(maps.Keys(activeEntitiesForRatio))
 		entityTimeAvgs := make([]float64, 0, len(activeEntitiesSorted))
+		demandTimeAvgs := make([]float64, 0, len(activeEntitiesSorted))
 		for _, entity := range activeEntitiesSorted {
 			if samples := perEntityUtilByName[entity]; len(samples) > 0 {
-				entityTimeAvgs = append(entityTimeAvgs, meanSlice(samples))
+				avgUtil := meanSlice(samples)
+				entityTimeAvgs = append(entityTimeAvgs, avgUtil)
+				if avgUtil > 0 || cqsWithPendingDemand[entity] {
+					demandTimeAvgs = append(demandTimeAvgs, avgUtil)
+				}
 			}
 		}
-		if fairnessOut != nil && len(entityTimeAvgs) > 0 {
+		if fairnessOut != nil && len(demandTimeAvgs) >= 2 {
 			*fairnessOut = append(*fairnessOut, ResourceFairness{
 				Resource:          res,
-				ActiveCQCount:     len(entityTimeAvgs),
-				JainFairnessIndex: JainFairnessIndex(entityTimeAvgs),
+				ActiveCQCount:     len(demandTimeAvgs),
+				JainFairnessIndex: JainFairnessIndex(demandTimeAvgs),
 			})
 		}
 		if len(entityTimeAvgs) > 1 {
@@ -356,6 +364,7 @@ func buildCQQuotaRows(
 	cqCohortByName map[string]string,
 	allCohortsByRes map[string]map[string]struct{},
 	cohortParentMap map[string]string,
+	cqsWithPendingDemand map[string]bool,
 	fairnessOut *[]ResourceFairness,
 ) [][]string {
 	cohortQByResTS := make(map[string]map[float64]map[string]float64, len(cohortQuotaMap))
@@ -434,6 +443,7 @@ func buildCQQuotaRows(
 		"ClusterQueue",
 		cqTotals,
 		cqZeroQuotaFallback,
+		cqsWithPendingDemand,
 		fairnessOut,
 	)
 }
@@ -489,6 +499,7 @@ func buildCohortQuotaRows(
 		"per-cohort time-avg resv",
 		"Cohort",
 		cohortTotals,
+		nil,
 		nil,
 		nil,
 	)
@@ -682,8 +693,31 @@ func ReportAggregatedQuotaUtilizationWithFairness(
 		}
 	}
 
+	cqsWithPendingDemand := make(map[string]bool)
+	for _, metricName := range []string{"kueue_pending_workloads", "kueue_cluster_queue_resource_pending"} {
+		for _, s := range rangeByName[metricName] {
+			cqName := strings.TrimSpace(s.Metric["cluster_queue"])
+			if cqName == "" {
+				continue
+			}
+			for _, pt := range s.Values {
+				if pt.Timestamp < start-1e-9 {
+					continue
+				}
+				if end != nil && pt.Timestamp > *end+1e-9 {
+					continue
+				}
+				val, err := strconv.ParseFloat(pt.Value, 64)
+				if err == nil && isFiniteFloat(val) && val > 0 {
+					cqsWithPendingDemand[cqName] = true
+					break
+				}
+			}
+		}
+	}
+
 	fairnessByRes := make([]ResourceFairness, 0)
-	rows := buildCQQuotaRows(cqQuotaMap, cqUsageMap, cohortQuotaMap, cqCohortByName, allCohortsByRes, cohortParentMap, &fairnessByRes)
+	rows := buildCQQuotaRows(cqQuotaMap, cqUsageMap, cohortQuotaMap, cqCohortByName, allCohortsByRes, cohortParentMap, cqsWithPendingDemand, &fairnessByRes)
 	rows = append(rows, buildCohortQuotaRows(cohortQuotaMap, cohortUsageMap, allCohortsByRes, cohortParentMap)...)
 	if rows == nil {
 		rows = [][]string{}

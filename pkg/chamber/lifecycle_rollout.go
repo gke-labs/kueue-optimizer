@@ -107,6 +107,19 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	if len(rejected) == 0 {
 		return lastLogErr
 	}
+	// Transitively drop any enabled child gate whose ancestor was rejected; otherwise
+	// SanitizeKueueFeatureGates would silently re-add the rejected parent gate on re-render.
+	for gate, enabled := range fgState {
+		if !enabled || rejected[gate] {
+			continue
+		}
+		for _, anc := range allFeatureGateAncestors(gate) {
+			if rejected[anc] {
+				rejected[gate] = true
+				break
+			}
+		}
+	}
 	dropped := schema.SortedKeys(rejected)
 	nextFG := maps.Clone(fgState)
 	for _, g := range dropped {

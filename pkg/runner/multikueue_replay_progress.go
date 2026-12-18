@@ -190,7 +190,7 @@ func pollWorkloadsDetailed(ctx context.Context, mgr *chamber.ChamberManager, nam
 		workloads []map[string]any
 		err       error
 	)
-	if wc := mgr.WatchCache(); wc != nil && wc.HasSynced() {
+	if wc := mgr.WatchCache(); !fastFail && wc != nil && wc.IsHealthy() {
 		singleNS := ""
 		if len(namespaces) == 1 {
 			singleNS = namespaces[0]

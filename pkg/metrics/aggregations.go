@@ -301,7 +301,15 @@ func ReportCounterWithQueryEnd(
 		curIdx := -1
 		prevIdx := -1
 		for idxT, t := range evalTimes {
-			for curIdx+1 < nPts && boundedPts[curIdx+1].Timestamp <= t+1e-9 {
+			// On the terminal evaluation slot (t == end), include counter increments flushed
+			// by the post-end Prometheus scrape up to counterEnd so short runs whose final
+			// completions land in (end, counterEnd] do not report 0.00 rolling stats next to
+			// a non-zero TOTAL_INC.
+			curCutoff := t
+			if idxT == len(evalTimes)-1 && counterEnd > curCutoff {
+				curCutoff = counterEnd
+			}
+			for curIdx+1 < nPts && boundedPts[curIdx+1].Timestamp <= curCutoff+1e-9 {
 				curIdx++
 			}
 			curVal := baselineAtStart

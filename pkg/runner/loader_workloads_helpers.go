@@ -33,6 +33,7 @@ type admittedInitialCandidate struct {
 	RawObj                   map[string]any
 	ExecInfo                 *schema.WorkloadExecutionInfo
 	PreemptItem              *ScheduledWorkflow
+	PreemptSeqs              []int
 	FromWorkflowsJSON        bool
 	MemberObjs               []map[string]any
 	FirstSeenEpoch           float64
@@ -48,6 +49,19 @@ type admittedInitialCandidate struct {
 	ScrapedWorkloadName      string
 	PreemptItemFromExecIndex bool
 	NotAdmittedEpoch         *float64
+}
+
+func (c *admittedInitialCandidate) preemptSeqs() []int {
+	if c == nil {
+		return nil
+	}
+	if len(c.PreemptSeqs) > 0 {
+		return c.PreemptSeqs
+	}
+	if c.PreemptItem != nil {
+		return []int{c.PreemptItem.Seq}
+	}
+	return nil
 }
 
 type pendingNotAdmitted struct {

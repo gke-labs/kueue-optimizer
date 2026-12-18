@@ -24,6 +24,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 )
@@ -643,6 +647,11 @@ func TestTypedSnapshotLimitDefaultingAndStarvationAndSingleChamberJSONOut(t *tes
 				Metric: map[string]string{"__name__": "kueue_cluster_queue_resource_usage", "cluster_queue": "cq-2", "flavor": "f", "resource": "cpu"},
 				Values: []SamplePair{{100, "0"}, {150, "0"}, {200, "0"}},
 			},
+			// cq-2 had pending demand during the window -> legitimately starved competitor in Jain's index.
+			{
+				Metric: map[string]string{"__name__": "kueue_pending_workloads", "cluster_queue": "cq-2", "status": "active"},
+				Values: []SamplePair{{100, "1"}, {150, "1"}, {200, "1"}},
+			},
 			{
 				Metric: map[string]string{"__name__": "kueue_evicted_workloads_total", "reason": "Deactivated"},
 				// Only occurs at t=210 (after QueryEndEpoch=203 cleanup!) -> MUST NOT leak into Section 5.3!
@@ -684,8 +693,8 @@ func TestTypedSnapshotLimitDefaultingAndStarvationAndSingleChamberJSONOut(t *tes
 	}
 	textOut := buf.String()
 	for _, want := range []string{
-		"Jain's Fairness Index (active CQs' time-avg utilization): cpu=0.5000 (n=2)",
-		"-- 5.2b. Exact Admission Wait Time from ClusterSnapshot Workloads",
+		"Jain's Fairness Index (equal-weight utilization ratio across nominal-quota CQs with demand): cpu=0.5000 (n=2)",
+		"-- 5.2b. First-Admission Wait Time from ClusterSnapshot Workloads",
 		"Starvation: UnadmittedCount=2, MaxUnadmittedWaitSec=90.0s",
 		"Wrote single-chamber metrics JSON to " + jsonPath,
 	} {
@@ -740,6 +749,63 @@ func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing
 	rows := ReportCounterWithQueryEnd(series, 100.0, 200.0, 203.0, 1.0, 30.0)
 	if len(rows) != 1 || rows[0].TotalInc != "8.00" {
 		t.Fatalf("ReportCounterWithQueryEnd TOTAL_INC = %+v, want 8.00 (including t=202 flush, excluding t=210)", rows)
+	}
+	// Short run where completions only appear on the post-end flush scrape must NOT print 0.00 across all rolling cols.
+	flushOnly := []Series{
+		{
+			Metric: map[string]string{"cluster_queue": "cq-a"},
+			Values: []SamplePair{{Timestamp: 121.0, Value: "8"}, {Timestamp: 130.0, Value: "99"}},
+		},
+	}
+	shortRows := ReportCounterWithQueryEnd(flushOnly, 100.0, 119.5, 122.0, 1.0, 30.0)
+	if len(shortRows) != 1 || shortRows[0].TotalInc != "8.00" || shortRows[0].P99 == "0.00" || shortRows[0].Avg == "0.00" {
+		t.Fatalf("ReportCounterWithQueryEnd flush-only short run must reflect terminal completions in P99/AVG: %+v", shortRows)
+	}
+
+	// Idle 0-demand CQ must NOT be counted as starved in Jain's Fairness Index, and n=1 is suppressed.
+	endIdle := 200.0
+	_, idleFairness := ReportAggregatedQuotaUtilizationWithFairness(map[string][]Series{
+		"kueue_cluster_queue_nominal_quota": {
+			{Metric: map[string]string{"cluster_queue": "cq-busy", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-idle", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+		},
+		"kueue_cluster_queue_resource_usage": {
+			{Metric: map[string]string{"cluster_queue": "cq-busy", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "10"}, {200, "10"}}},
+			{Metric: map[string]string{"cluster_queue": "cq-idle", "flavor": "f", "resource": "cpu"}, Values: []SamplePair{{100, "0"}, {200, "0"}}},
+		},
+	}, 100.0, &endIdle)
+	if len(idleFairness.ByResource) != 0 {
+		t.Fatalf("idle 0-demand CQ must not trigger bogus Jain fairness entry (and n=1 must be suppressed): %+v", idleFairness)
+	}
+
+	// Preempted/re-admitted workloads must be excluded from Section 5.2b first-admission wait times
+	// so prior execution time does not contaminate admission wait time.
+	pastExec := int32(10)
+	waitSnap := &k8sclient.TypedClusterSnapshot{
+		Workloads: []kueuev1beta2.Workload{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-clean", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(100, 0).UTC())},
+				Status: kueuev1beta2.WorkloadStatus{
+					Conditions: []metav1.Condition{
+						{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(102, 0).UTC())},
+					},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "wl-preempted-readmitted", Namespace: "ns", CreationTimestamp: metav1.NewTime(time.Unix(100, 0).UTC())},
+				Status: kueuev1beta2.WorkloadStatus{
+					AccumulatedPastExecutionTimeSeconds: &pastExec,
+					Conditions: []metav1.Condition{
+						{Type: "Evicted", Status: metav1.ConditionFalse, Reason: "Preempted", LastTransitionTime: metav1.NewTime(time.Unix(110, 0).UTC())},
+						{Type: "Admitted", Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Unix(120, 0).UTC())},
+					},
+				},
+			},
+		},
+	}
+	wSum := ComputeExactWorkloadWaitTimes(waitSnap, 100, 200, nil)
+	if wSum == nil || wSum.Overall == nil || wSum.Overall.Count != 1 || wSum.Overall.MaxSec != 2.0 || wSum.ExcludedPreemptedCount != 1 {
+		t.Fatalf("preempted/re-admitted workload contaminated Section 5.2b wait times: %+v", wSum)
 	}
 
 	// Same for MultiKueue dispatch summary when QueryEndEpoch > EndEpoch.

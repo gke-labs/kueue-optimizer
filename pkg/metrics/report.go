@@ -391,7 +391,7 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 			for i, rf := range fairness.ByResource {
 				parts[i] = fmt.Sprintf("%s=%.4f (n=%d)", rf.Resource, rf.JainFairnessIndex, rf.ActiveCQCount)
 			}
-			_, _ = fmt.Fprintf(out, "    Jain's Fairness Index (active CQs' time-avg utilization): %s\n", strings.Join(parts, ", "))
+			_, _ = fmt.Fprintf(out, "    Jain's Fairness Index (equal-weight utilization ratio across nominal-quota CQs with demand): %s\n", strings.Join(parts, ", "))
 		}
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No ClusterQueue or Cohort quota series recorded)")
@@ -409,10 +409,24 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	} else {
 		_, _ = fmt.Fprintln(out, "  (No admission wait time observations recorded)")
 	}
-	if len(exactWaitRows) > 0 {
+	if len(exactWaitRows) > 0 || (exactWait != nil && (exactWait.ExcludedPreemptedCount > 0 || exactWait.ExcludedNotAdmittedCount > 0)) {
 		_, _ = fmt.Fprintln(out, "")
-		_, _ = fmt.Fprintln(out, "  -- 5.2b. Exact Admission Wait Time from ClusterSnapshot Workloads (CreationTimestamp -> Admitted) --")
-		PrintTable(out, exactWaitTimeHeaders, exactWaitRows, MaxTerminalWidth)
+		_, _ = fmt.Fprintln(out, "  -- 5.2b. First-Admission Wait Time from ClusterSnapshot Workloads (CreationTimestamp -> Admitted, 1s granularity) --")
+		if exactWait != nil && (exactWait.ExcludedPreemptedCount > 0 || exactWait.ExcludedNotAdmittedCount > 0) {
+			_, _ = fmt.Fprintf(
+				out,
+				"    Note: Unpreempted first-admission workloads only (excluded: %d preempted/re-admitted whose Admitted timestamp was overwritten, %d not currently admitted).\n",
+				exactWait.ExcludedPreemptedCount,
+				exactWait.ExcludedNotAdmittedCount,
+			)
+		} else {
+			_, _ = fmt.Fprintln(out, "    Note: Unpreempted first-admission workloads only (1s RFC3339 timestamp granularity).")
+		}
+		if len(exactWaitRows) > 0 {
+			PrintTable(out, exactWaitTimeHeaders, exactWaitRows, MaxTerminalWidth)
+		} else {
+			_, _ = fmt.Fprintln(out, "  (No unpreempted first-admission workloads in window)")
+		}
 	}
 
 	_, _ = fmt.Fprintln(out, "")

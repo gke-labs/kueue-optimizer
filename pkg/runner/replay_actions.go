@@ -146,7 +146,7 @@ func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, 
 				nsWLItems = append(nsWLItems, w)
 			}
 		}
-	} else if wc := s.mgr.WatchCache(); wc != nil && wc.HasSynced() {
+	} else if wc := s.mgr.WatchCache(); wc != nil && wc.IsHealthy() {
 		if items, wErr := wc.ListWorkloads(delEv.Namespace); wErr == nil {
 			nsWLItems = items
 		}

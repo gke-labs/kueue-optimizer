@@ -103,6 +103,11 @@ func buildInitialWorkloadsAndPods(
 			k := schema.NamespaceNameKey{Namespace: sw.Namespace, Name: sw.Name}
 			notAdmittedWFNames = append(notAdmittedWFNames, k)
 			scheduledNotAdmittedOwners[k] = true
+			if orig := sw.OwnerName(); orig != sw.Name {
+				okKey := schema.NamespaceNameKey{Namespace: sw.Namespace, Name: orig}
+				notAdmittedWFNames = append(notAdmittedWFNames, okKey)
+				scheduledNotAdmittedOwners[okKey] = true
+			}
 			if sw.ObjectKind == "Pod" {
 				if pgN := getPodMetaAnnotationOrLabel(asMap(sw.Manifest["metadata"]), "kueue.x-k8s.io/pod-group-name"); pgN != "" {
 					scheduledNotAdmittedOwners[schema.NamespaceNameKey{Namespace: sw.Namespace, Name: pgN}] = true
@@ -277,8 +282,8 @@ func buildInitialWorkloadsAndPods(
 				return nil, nil, nil, nil, 0, err
 			}
 			initialDeployments = append(initialDeployments, idep)
-			if cand.PreemptItem != nil {
-				supersededPreemptSeqs[cand.PreemptItem.Seq] = true
+			for _, pSeq := range cand.preemptSeqs() {
+				supersededPreemptSeqs[pSeq] = true
 			}
 			continue
 		}
@@ -323,8 +328,8 @@ func buildInitialWorkloadsAndPods(
 			}
 		}
 		initialWorkloads = append(initialWorkloads, chunkWLs...)
-		if cand.PreemptItem != nil {
-			supersededPreemptSeqs[cand.PreemptItem.Seq] = true
+		for _, pSeq := range cand.preemptSeqs() {
+			supersededPreemptSeqs[pSeq] = true
 		}
 	}
 

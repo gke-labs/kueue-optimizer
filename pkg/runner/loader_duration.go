@@ -239,16 +239,7 @@ func applyMissingDurationPolicy(
 			}
 
 			stampJobWaves := func(jobSpec map[string]any) (int, string, float64) {
-				par := asInt(jobSpec["parallelism"], 0)
-				if par <= 0 {
-					par = asInt(jobSpec["completions"], 1)
-				}
-				par = max(1, par)
-				comp := asInt(jobSpec["completions"], par)
-				if comp < par {
-					comp = par
-				}
-				waves := (comp + par - 1) / par
+				_, _, waves := jobParallelismAndWaves(jobSpec)
 				perWaveComp := sw.CompressedDurationSec
 				jobComp := sw.CompressedDurationSec
 				perWaveStr := newExecStr
