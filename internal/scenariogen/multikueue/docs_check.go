@@ -72,26 +72,20 @@ func renderScenarioAgentsMD(spec *MultiKueueScenarioSpec, twin *MultiKueueScenar
 	basePort := recommendedBasePort(spec)
 
 	lines := []string{
-		fmt.Sprintf("# Agent Execution & Verification Guide — `%s`", spec.DirName()),
+		fmt.Sprintf("# `%s` — %s", spec.DirName(), spec.Title),
 		"",
-		fmt.Sprintf("> **%s**", spec.Title),
+		"> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).",
 		"",
-		"## Isolation & Run Instructions",
-		"",
-		fmt.Sprintf("- **Worker Count:** `%d` workers (`%s`) + `1` management cluster (`%d` isolated `kueue-optimizer` chambers total).", len(wNames), strings.Join(wNames, ", "), 1+len(wNames)),
-		"- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).",
-		"- **Recommended Command:**",
+		fmt.Sprintf("- **Topology:** `1` management + `%d` workers (`%s`; `%d` chambers total)", len(wNames), strings.Join(wNames, ", "), 1+len(wNames)),
+	}
+	if twin != nil {
+		lines = append(lines, fmt.Sprintf("- **Paired Counterpart:** [`%s`](../%s/AGENTS.md)", twin.DirName(), twin.DirName()))
+	}
+	lines = append(lines,
+		"- **Run:**",
 		"  ```bash",
 		fmt.Sprintf("  %s --namespace-prefix %s --base-port %d", spec.RecommendedCmd(testrunnerCmd), spec.ScenarioID, basePort),
 		"  ```",
-	}
-	if twin != nil {
-		lines = append(lines,
-			"",
-			fmt.Sprintf("- **Paired Cross-Examination Counterpart:** [`%s`](../%s/AGENTS.md)", twin.DirName(), twin.DirName()),
-		)
-	}
-	lines = append(lines,
 		"",
 		"## Expected Metrics & Invariants",
 		"",
@@ -121,32 +115,19 @@ func renderScenarioReadmeMD(spec *MultiKueueScenarioSpec, testrunnerCmd string) 
 	lines := []string{
 		fmt.Sprintf("# %s: %s", strings.ToUpper(spec.ScenarioID), spec.Title),
 		"",
+		"> Auto-generated via `make self-tests-multikueue`. See [`AGENTS.md`](AGENTS.md) for verification criteria, [`../AGENTS.md`](../AGENTS.md) for chamber isolation & concurrency rules, and [`../README.md`](../README.md) for the suite catalog.",
+		"",
 		fmt.Sprintf("- **Category:** %s", spec.Category),
-		fmt.Sprintf("- **Cluster Topology:** `1` Management (`management/`) + `%d` Workers (%s)", len(wNames), strings.Join(workerLinks, ", ")),
+		fmt.Sprintf("- **Cluster Topology:** `1` Management ([`management`](management/README.md)) + `%d` Workers (%s)", len(wNames), strings.Join(workerLinks, ", ")),
 		fmt.Sprintf("- **Feature Focus:** %s", spec.FeatureFocus),
-		"",
-		"## Scenario Setup",
-		"",
-		spec.SetupSummary,
-		"",
-		"## Expected Behavior",
-		"",
-		spec.ExpectedBehavior,
-		"",
-		"## Quick Run",
+		fmt.Sprintf("- **Setup:** %s", spec.SetupSummary),
+		fmt.Sprintf("- **Expected Behavior:** %s", spec.ExpectedBehavior),
 		"",
 		"```bash",
 		spec.RecommendedCmd(testrunnerCmd),
 		"```",
 		"",
-		"## Cluster Summaries",
-		"",
-		"- [`management/README.md`](management/README.md)",
 	}
-	for _, w := range wNames {
-		lines = append(lines, fmt.Sprintf("- [`%s/README.md`](%s/README.md)", w, w))
-	}
-	lines = append(lines, "")
 	return strings.Join(lines, "\n")
 }
 
@@ -154,7 +135,7 @@ func renderSuiteReadmeMD(scenarios []*MultiKueueScenarioSpec) string {
 	lines := []string{
 		"# MultiKueue Self-Test Suite (`mk01`–`mk30`)",
 		"",
-		"Deterministic **30-scenario** multi-cluster benchmark & regression suite (`2–4` worker clusters + `1` management cluster each) generated from `internal/scenariogen/multikueue/`.",
+		"Deterministic **30-scenario** multi-cluster benchmark & regression suite (`2–4` worker clusters + `1` management cluster each) generated from `internal/scenariogen/multikueue/`. See [`AGENTS.md`](AGENTS.md) for chamber isolation, port-stride, concurrency rules, and paired A/B controls.",
 		"",
 		"## Regeneration & Drift Check",
 		"",
@@ -170,8 +151,8 @@ func renderSuiteReadmeMD(scenarios []*MultiKueueScenarioSpec) string {
 	}
 	for _, s := range scenarios {
 		lines = append(lines, fmt.Sprintf(
-			"| `%s` | `%d` | %s | %s | [`%s`](%s/README.md) |",
-			s.ScenarioID, len(s.Workers), s.Category, s.Title, s.DirName(), s.DirName(),
+			"| `%s` | `%d` | %s | %s | [`%s`](%s/README.md) ([`AGENTS`](%s/AGENTS.md)) |",
+			s.ScenarioID, len(s.Workers), s.Category, s.Title, s.DirName(), s.DirName(), s.DirName(),
 		))
 	}
 	lines = append(lines, "")
@@ -188,11 +169,14 @@ func renderSuiteAgentsMD(scenarios []*MultiKueueScenarioSpec) string {
 	lines := []string{
 		"# MultiKueue Self-Test Suite Agent Instructions",
 		"",
+		"> Auto-generated via `make self-tests-multikueue` from `internal/scenariogen/multikueue/`. See [`README.md`](README.md) for the 30-scenario catalog.",
+		"",
 		"## Rules",
 		"",
 		"1. Always refer to isolated environments as **`kueue-optimizer` chambers** (never `KWOK chambers`).",
-		"2. Run each MultiKueue scenario with its own disjoint `--namespace-prefix` and `--base-port` stride (`>= 1 + worker_count`, e.g. `10`). Keep at most **8 concurrent active chambers** running simultaneously within host cluster capacity (see `DETAILS.md#prerequisites`).",
-		"3. After any change to `internal/scenariogen/multikueue/`, regenerate and verify:",
+		"2. **Chamber Isolation, Naming & Concurrency:** Always pass a unique `--namespace-prefix` (e.g. `mkXX`) and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`, starting at `16450 + (XX-1)*10`) when running concurrently. Never reuse chambers across paired scenarios, and keep at most **8 concurrent active chambers** running simultaneously within host cluster capacity (see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)).",
+		"3. **Paired Cross-Examination:** Always run paired A/B control scenarios side-by-side in separate isolated federations and verify directional shifts across management and worker metrics.",
+		"4. **Zero-Drift Regeneration:** After any change to `internal/scenariogen/multikueue/`, regenerate and verify:",
 		"   ```bash",
 		"   make self-tests-multikueue",
 		"   make self-tests-multikueue-check",

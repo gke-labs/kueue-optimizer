@@ -1,12 +1,9 @@
-# Agent Execution & Verification Guide — `mk03-greenfield-4w-dual-pool-isolation`
+# `mk03-greenfield-4w-dual-pool-isolation` — 4-Worker Dual-Pool Isolation via Distinct `MultiKueueConfig`s & `AdmissionCheck`s
 
-> **4-Worker Dual-Pool Isolation via Distinct `MultiKueueConfig`s & `AdmissionCheck`s**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `4` workers (`worker-01, worker-02, worker-03, worker-04`) + `1` management cluster (`5` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `4` workers (`worker-01, worker-02, worker-03, worker-04`; `5` chambers total)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk03-greenfield-4w-dual-pool-isolation --namespace-prefix mk03 --base-port 16470
   ```

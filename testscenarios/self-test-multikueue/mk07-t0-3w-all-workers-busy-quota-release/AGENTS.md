@@ -1,12 +1,9 @@
-# Agent Execution & Verification Guide — `mk07-t0-3w-all-workers-busy-quota-release`
+# `mk07-t0-3w-all-workers-busy-quota-release` — Full 3-Worker `t0` Saturation Blocking Arrivals Until `t0` Quota Releases
 
-> **Full 3-Worker `t0` Saturation Blocking Arrivals Until `t0` Quota Releases**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `3` workers (`worker-01, worker-02, worker-03`) + `1` management cluster (`4` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `3` workers (`worker-01, worker-02, worker-03`; `4` chambers total)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk07-t0-3w-all-workers-busy-quota-release --namespace-prefix mk07 --base-port 16510
   ```

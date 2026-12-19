@@ -4,18 +4,9 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `100s`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `90%–99%` | `87.4%` | `93.9%` |
->
-> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --speedup 0.5 --namespace kueue-optimizer-chamber-st22 --port 16422`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~55s` vs. `~100s`, cause: admission-wave latency — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.4`: `87.4%` (`~55s`) -> `93.9%` (`~100s`; target: `90%–99%`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st22-equal-fair-sharing-50-50-split --speedup 0.5 --namespace kueue-optimizer-chamber-st22 --port 16422`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

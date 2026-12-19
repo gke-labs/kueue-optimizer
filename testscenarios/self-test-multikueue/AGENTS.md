@@ -1,10 +1,13 @@
 # MultiKueue Self-Test Suite Agent Instructions
 
+> Auto-generated via `make self-tests-multikueue` from `internal/scenariogen/multikueue/`. See [`README.md`](README.md) for the 30-scenario catalog.
+
 ## Rules
 
 1. Always refer to isolated environments as **`kueue-optimizer` chambers** (never `KWOK chambers`).
-2. Run each MultiKueue scenario with its own disjoint `--namespace-prefix` and `--base-port` stride (`>= 1 + worker_count`, e.g. `10`). Keep at most **8 concurrent active chambers** running simultaneously within host cluster capacity (see `DETAILS.md#prerequisites`).
-3. After any change to `internal/scenariogen/multikueue/`, regenerate and verify:
+2. **Chamber Isolation, Naming & Concurrency:** Always pass a unique `--namespace-prefix` (e.g. `mkXX`) and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`, starting at `16450 + (XX-1)*10`) when running concurrently. Never reuse chambers across paired scenarios, and keep at most **8 concurrent active chambers** running simultaneously within host cluster capacity (see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)).
+3. **Paired Cross-Examination:** Always run paired A/B control scenarios side-by-side in separate isolated federations and verify directional shifts across management and worker metrics.
+4. **Zero-Drift Regeneration:** After any change to `internal/scenariogen/multikueue/`, regenerate and verify:
    ```bash
    make self-tests-multikueue
    make self-tests-multikueue-check

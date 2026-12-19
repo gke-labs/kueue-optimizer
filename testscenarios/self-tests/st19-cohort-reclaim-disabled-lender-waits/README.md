@@ -4,18 +4,9 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~77%–82% (Excluded: 0)` | `74.1%` | `77.0%` |
->
-> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --speedup 0.5 --namespace kueue-optimizer-chamber-st19 --port 16419`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~55s` vs. `~105s`, cause: admission-wave latency — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.4`: `74.1%` (`~55s`) -> `77.0%` (`~105s`; target: `~77%–82% (Excluded: 0)`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st19-cohort-reclaim-disabled-lender-waits --speedup 0.5 --namespace kueue-optimizer-chamber-st19 --port 16419`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

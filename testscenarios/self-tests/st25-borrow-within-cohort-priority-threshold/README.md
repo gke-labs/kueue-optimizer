@@ -4,20 +4,9 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `60s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `115s`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.2` | `p-vip < 3.0s vs p-high ~16s` | `AVG p-vip 1.4s, p-high 19.3s` | `AVG p-vip 0.7s, p-high 17.7s` |
->
-> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --speedup 0.5 --namespace kueue-optimizer-chamber-st25 --port 16425`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~60s` vs. `~115s`, cause: admission-wave latency — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.2` (scenario seconds): `AVG p-vip 1.4s, p-high 19.3s` (`~60s`) -> `AVG p-vip 0.7s, p-high 17.7s` (`~115s`; target: `p-vip < 3.0s vs p-high ~16s`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st25-borrow-within-cohort-priority-threshold --no-fair-sharing --speedup 0.5 --namespace kueue-optimizer-chamber-st25 --port 16425`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

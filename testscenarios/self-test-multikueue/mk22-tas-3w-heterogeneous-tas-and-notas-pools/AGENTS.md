@@ -1,12 +1,9 @@
-# Agent Execution & Verification Guide — `mk22-tas-3w-heterogeneous-tas-and-notas-pools`
+# `mk22-tas-3w-heterogeneous-tas-and-notas-pools` — Heterogeneous Federation: 2 TAS Worker Clusters + 1 No-TAS Worker Cluster
 
-> **Heterogeneous Federation: 2 TAS Worker Clusters + 1 No-TAS Worker Cluster**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `3` workers (`worker-01, worker-02, worker-03`) + `1` management cluster (`4` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `3` workers (`worker-01, worker-02, worker-03`; `4` chambers total)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk22-tas-3w-heterogeneous-tas-and-notas-pools --namespace-prefix mk22 --base-port 16660
   ```

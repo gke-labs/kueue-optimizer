@@ -4,18 +4,9 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `20s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `12 min`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~39%–42% (41.7% theoretical: 240 / 576 TPU-s; 3 completed)` | `34.1%` | `41.4%` |
->
-> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st70-wfpr-block-admission-startup-gate --wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission --speedup 0.025 --namespace kueue-optimizer-chamber-st70 --port 16470`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~20s` vs. `~12 min`, cause: admission-wave latency — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.4`: `34.1%` (`~20s`) -> `41.4%` (`~12 min`; target: `~39%–42% (41.7% theoretical: 240 / 576 TPU-s; 3 completed)`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st70-wfpr-block-admission-startup-gate --wait-for-pods-ready-timeout 25s --wait-for-pods-ready-block-admission --speedup 0.025 --namespace kueue-optimizer-chamber-st70 --port 16470`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

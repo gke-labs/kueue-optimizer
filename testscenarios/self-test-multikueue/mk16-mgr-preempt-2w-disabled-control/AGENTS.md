@@ -1,17 +1,13 @@
-# Agent Execution & Verification Guide — `mk16-mgr-preempt-2w-disabled-control`
+# `mk16-mgr-preempt-2w-disabled-control` — Management Preemption Disabled Control (`withinClusterQueue: Never` — Twin of mk17)
 
-> **Management Preemption Disabled Control (`withinClusterQueue: Never` — Twin of mk17)**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `2` workers (`worker-01, worker-02`) + `1` management cluster (`3` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `2` workers (`worker-01, worker-02`; `3` chambers total)
+- **Paired Counterpart:** [`mk17-mgr-preempt-2w-intra-cq-priority`](../mk17-mgr-preempt-2w-intra-cq-priority/AGENTS.md)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk16-mgr-preempt-2w-disabled-control --namespace-prefix mk16 --base-port 16600
   ```
-
-- **Paired Cross-Examination Counterpart:** [`mk17-mgr-preempt-2w-intra-cq-priority`](../mk17-mgr-preempt-2w-intra-cq-priority/AGENTS.md)
 
 ## Expected Metrics & Invariants
 

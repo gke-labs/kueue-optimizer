@@ -1,17 +1,13 @@
-# Agent Execution & Verification Guide — `mk11-worker-preempt-2w-disabled-control`
+# `mk11-worker-preempt-2w-disabled-control` — Worker Preemption Disabled Control (`worker-01` `withinClusterQueue: Never` — Twin of mk12)
 
-> **Worker Preemption Disabled Control (`worker-01` `withinClusterQueue: Never` — Twin of mk12)**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `2` workers (`worker-01, worker-02`) + `1` management cluster (`3` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `2` workers (`worker-01, worker-02`; `3` chambers total)
+- **Paired Counterpart:** [`mk12-worker-preempt-2w-local-evicts-multikueue`](../mk12-worker-preempt-2w-local-evicts-multikueue/AGENTS.md)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk11-worker-preempt-2w-disabled-control --namespace-prefix mk11 --base-port 16550
   ```
-
-- **Paired Cross-Examination Counterpart:** [`mk12-worker-preempt-2w-local-evicts-multikueue`](../mk12-worker-preempt-2w-local-evicts-multikueue/AGENTS.md)
 
 ## Expected Metrics & Invariants
 
