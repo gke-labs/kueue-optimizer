@@ -8,20 +8,29 @@ Every scenario (`st01`–`st101`) is paired with one or more controlled A/B coun
 
 1. **Never reuse a chamber across paired scenarios (`--skip-chamber-deploy` forbidden across pairs)**: Live `kueue-controller-manager` counters (`kueue_admitted_workloads_total`, `kueue_evicted_workloads_total`), cumulative histogram buckets (`kueue_admission_wait_time_seconds_bucket`, `kueue_pods_ready_to_evicted_time_seconds_bucket`), and Prometheus TSDB series persist inside a chamber and contaminate subsequent runs. Always fire each scenario in its own fresh isolated `kueue-optimizer` chamber so `etcd`, Kueue, and Prometheus start at zero baseline.
 2. **Deterministic namespace & port allocation (`st01`–`st101`)**: Scenario `stXX` uses `--namespace kueue-optimizer-chamber-stXX` and `--port $((16400 + XX))` (`16401`..`16501`), which binds Prometheus to `19047 + XX` (`19048`..`19148`) and `kwok-registry` NodePort to `30457 + XX`. Keep at most **`8` concurrent active chambers** within host cluster capacity (see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)).
-3. **Cross-examine paired outputs side-by-side**: Compare `Execution Summary` (including `Initial Kueue Workloads` and `Initial Infra Pods`) and Sections `5.1`–`5.4` across the paired chambers — never judge a scenario from a single metric in isolation.
+3. **Cross-examine paired outputs programmatically via `verify self-test` / `verify self-test-pair`**: Always pass `--metrics-json-out /tmp/results/stXX-metrics.json` to `testrunner` and validate single runs, controlled A/B pairs, or an entire results directory automatically using `./bin/kueue-optimizer verify self-test` (covering all `101` single-cluster scenarios, `30` MultiKueue scenarios, and `25` A/B pairs in `internal/selftestverify/`) rather than eyeballing text tables.
 
-### Execution Templates (Parallel, Sequential & Dry-Run)
+### Execution & Automated Verification Templates
 
 ```bash
+# List all 131 automated scenario checks and 25 registered A/B pairs:
+./bin/kueue-optimizer verify self-test --list
+
 # Parallel side-by-side execution in separate isolated chambers (replace stAA/stBB & extra flags from the scenario AGENTS.md):
-./bin/kueue-optimizer testrunner testscenarios/self-tests/<stAA-dir> [EXTRA_FLAGS] --namespace kueue-optimizer-chamber-stAA --port 164AA > /tmp/stAA.log 2>&1 &
+mkdir -p /tmp/selftest-results
+./bin/kueue-optimizer testrunner testscenarios/self-tests/<stAA-dir> [EXTRA_FLAGS] --namespace kueue-optimizer-chamber-stAA --port 164AA --metrics-json-out /tmp/selftest-results/stAA-metrics.json > /tmp/selftest-results/stAA.log 2>&1 &
 PID_A=$!
-./bin/kueue-optimizer testrunner testscenarios/self-tests/<stBB-dir> [EXTRA_FLAGS] --namespace kueue-optimizer-chamber-stBB --port 164BB > /tmp/stBB.log 2>&1 &
+./bin/kueue-optimizer testrunner testscenarios/self-tests/<stBB-dir> [EXTRA_FLAGS] --namespace kueue-optimizer-chamber-stBB --port 164BB --metrics-json-out /tmp/selftest-results/stBB-metrics.json > /tmp/selftest-results/stBB.log 2>&1 &
 PID_B=$!
 wait "$PID_A" "$PID_B"
 
+# Automated single-scenario, A/B pair, or batch-directory verification:
+./bin/kueue-optimizer verify self-test --scenario stAA --metrics-json /tmp/selftest-results/stAA-metrics.json --log /tmp/selftest-results/stAA.log
+./bin/kueue-optimizer verify self-test-pair --pair stAA:stBB --a-metrics /tmp/selftest-results/stAA-metrics.json --b-metrics /tmp/selftest-results/stBB-metrics.json
+./bin/kueue-optimizer verify self-test --results-dir /tmp/selftest-results
+
 # Sequential execution (each chamber auto-deploys and auto-cleans on exit):
-./bin/kueue-optimizer testrunner testscenarios/self-tests/<stXX-dir> [EXTRA_FLAGS] --namespace kueue-optimizer-chamber-stXX --port 164XX | tee /tmp/stXX.log
+./bin/kueue-optimizer testrunner testscenarios/self-tests/<stXX-dir> [EXTRA_FLAGS] --namespace kueue-optimizer-chamber-stXX --port 164XX --metrics-json-out /tmp/selftest-results/stXX-metrics.json | tee /tmp/selftest-results/stXX.log
 
 # Fast offline manifest & timeline check (<1s, no cluster required):
 ./bin/kueue-optimizer testrunner testscenarios/self-tests/<stXX-dir> --dry-run

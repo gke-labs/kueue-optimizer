@@ -224,11 +224,8 @@ func TestArtifactSentinelWriterStripsSentinelAcrossChunks(t *testing.T) {
 	}
 }
 
-func TestValidateExecutionModeAndSinglePodFlag(t *testing.T) {
+func TestValidateSinglePodFlag(t *testing.T) {
 	opts := DefaultTestrunnerOptionsWithEnv(nil)
-	if opts.ExecutionMode != ExecutionModeInCluster {
-		t.Fatalf("default ExecutionMode = %q, want %q", opts.ExecutionMode, ExecutionModeInCluster)
-	}
 	if opts.SinglePod {
 		t.Fatalf("SinglePod must default to false (opt-in)")
 	}
@@ -241,14 +238,5 @@ func TestValidateExecutionModeAndSinglePodFlag(t *testing.T) {
 	}
 	if err := ValidateTestrunnerFlags(opts, true); err == nil {
 		t.Fatalf("expected error for --single-pod on MultiKueue scenario")
-	}
-	opts.SinglePod = false
-	opts.ExecutionMode = ExecutionModeLocal
-	if err := ValidateTestrunnerFlags(opts, false); err != nil {
-		t.Fatalf("local mode should validate cleanly: %v", err)
-	}
-	opts.ExecutionMode = "bogus"
-	if err := ValidateTestrunnerFlags(opts, false); err == nil {
-		t.Fatalf("expected error for bogus ExecutionMode")
 	}
 }

@@ -254,9 +254,6 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 	if !opts.Cleanup && (math.IsNaN(opts.Speedup) || math.IsInf(opts.Speedup, 0) || opts.Speedup <= 0) {
 		return errors.New("--speedup / --time-compression must be a finite number > 0")
 	}
-	if mode := strings.ToLower(strings.TrimSpace(opts.ExecutionMode)); mode != "" && mode != ExecutionModeInCluster && mode != ExecutionModeLocal {
-		return fmt.Errorf("--execution-mode must be %q or %q (got %q)", ExecutionModeInCluster, ExecutionModeLocal, opts.ExecutionMode)
-	}
 	if opts.Cleanup && opts.CleanupWorkloads {
 		return errors.New("--cleanup and --cleanup-workloads cannot be combined.")
 	}

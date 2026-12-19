@@ -3,7 +3,7 @@
 - **Experiment ID**: `20261203-sample-scrape-optimization`
 - **Date Evaluated**: `2026-12-03` (`12:36Z`–`13:36Z`, `~60` minutes wall clock)
 - **Status / Verdict**: `Effective with trade-offs`
-- **Repository Commit**: `a2816c1ac1ff63c0632538cfd675f3e0c04f4db3` *(harness / merge-base commit; `deploy/` and `scraper/` unchanged — combine with `testscenarios/sample-scrape/` added in this PR)*
+- **Repository Commit**: Harness `a2816c1ac1ff63c0632538cfd675f3e0c04f4db3`; trace snapshot **`0a082a7`** *(commit `b3152f2` subsequently regenerated `testscenarios/sample-scrape/` with Go `math/rand/v2` to `10,964` pods and `55.04% / 34.25% / 10.70%` cohort shares — see [`SETUP.md`](./SETUP.md) for exact `0a082a7` checkout)*
 - **Kueue Image**: `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue@sha256:df95036d15451ca77eb0f69a7a60ae32f21d6facda8c3324a797409cd90cbd85`
 - **JobSet Image**: `us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset@sha256:a758b7079c71f4a3946955e872017421be7035165c267491259242dca2dff3fe`
 - **Total Chamber Runs**: `20` in-campaign isolated **`kueue-optimizer` chambers** (each evaluating the **`6h` trace**; `4` waves × `5` parallel runs, ~`10m` wall clock per chamber at `--speedup 36 --duration 600s --scrape-interval 10s`) + `1` pre-campaign baseline calibration reference (`cal-base`).
@@ -13,7 +13,7 @@
 
 ## 1. Problem Statement, Queueing Behavior, & Falsifiable Hypotheses
 
-`testscenarios/sample-scrape` is a synthetic, deterministically generated (`SEED = 20261203`) 320-node TPU v7x (`20` × `16`-node `4x4x4` cubes, `1,280` TPUs, `71,680` CPU cores, `300.0 TiB` RAM) trace with `4,000` `JobSet` arrivals (`10,485` pods) over `T = 21,600s` (`6h`). Offered TPU-second demand equals exactly `200.0000%` of cluster capacity (`55,296,000` TPU-s = `2 × 1,280 × 21,600s`). All `36` `herojob` (`2000`) workloads require multi-cube superslicing (`24 × 32n`, `10 × 64n`, `2 × 128n`, `podset-slice-size: "16"`, block-level `podset-required-topology`, `4x4x4`-level `podset-slice-required-topology`).
+`testscenarios/sample-scrape` (evaluated here at `2026-12-03` commit **`0a082a7`**) is a synthetic, deterministically generated (`SEED = 20261203`) 320-node TPU v7x (`20` × `16`-node `4x4x4` cubes, `1,280` TPUs, `71,680` CPU cores, `300.0 TiB` RAM) trace with `4,000` `JobSet` arrivals (`10,485` pods in `0a082a7`; `10,964` pods on current `HEAD` after commit `b3152f2` switched the generator PRNG to Go `math/rand/v2`) over `T = 21,600s` (`6h`). Offered TPU-second demand equals exactly `200.0000%` of cluster capacity (`55,296,000` TPU-s = `2 × 1,280 × 21,600s`) in both revisions. All `36` `herojob` (`2000`) workloads require multi-cube superslicing (`24 × 32n`, `10 × 64n`, `2 × 128n`, `podset-slice-size: "16"`, block-level `podset-required-topology`, `4x4x4`-level `podset-slice-required-topology`).
 
 The objective was to test declarative Kueue configuration changes against three goals simultaneously:
 1. Increase physical effective uninterrupted TPU saturation (`Section 5.4`, baseline `n=2` mean `50.06%`) and raw quota utilization (`Section 5.1`, baseline `76.72%`).
@@ -44,21 +44,21 @@ The objective was to test declarative Kueue configuration changes against three 
   - `google.com/tpu`: `55,296,000 / (1,280 × 21,600) = 200.00%`
   - `cpu`: `196.43%`
   - `memory`: `187.50%`
-- Execution duration distribution (original trace time): `min = 5.0m` (`300s`), `P50 = 10.9m` (`652s`), `AVG = 14.5m` (`871s`), `P90 = 27.5m` (`1,648s`), `P99 = 1.03h` (`3,697s`), `max = 2.00h` (`7,200s`). *(At `--speedup 36`, the `6h` window compresses to `600s` wall clock and pod lifetimes compress to `8.33s`–`200.00s`, mean `24.19s`.)*
+- Execution duration distribution in the evaluated `0a082a7` snapshot (original trace time): `min = 5.0m` (`300s`), `P50 = 10.9m` (`652s`), `AVG = 14.5m` (`871s`), `P90 = 27.5m` (`1,648s`), `P99 = 1.03h` (`3,697s`), `max = 2.00h` (`7,200s`). *(Current `HEAD` after `b3152f2`: `P50 = 10.5m` [`631s`], `AVG = 14.3m` [`858s`], `P90 = 27.4m` [`1,646s`], `P99 = 1.04h` [`3,738s`]. At `--speedup 36`, the `6h` window compresses to `600s` wall clock and pod lifetimes compress to `8.33s`–`200.00s`, mean `24.19s` in `0a082a7`.)*
 - Nominal quota conservation invariant (checked on every variant):
 
 $$\sum_{i=1}^{20} \text{nominalQuota}_{\text{tpu}}(cq_i) = 1{,}280 \text{ TPUs} \quad (320 \text{ nodes}), \qquad \text{nominalQuota}(\text{cohort}_k) = 0$$
 
-### Offered Demand Breakdown & Rebalanced Nominal Quotas
+### Offered Demand Breakdown & Rebalanced Nominal Quotas (`0a082a7` Snapshot vs. Current `HEAD`)
 
-| Cohort | Baseline Nominal (`n` / `%`) | Offered TPU-s Share | Rebalanced Nominal (`n` / `%`) | Workloads (`herojob`s) |
-| :--- | ---: | ---: | ---: | ---: |
-| `cohort-alpha` (`7` CQs) | `128n` (`40.0%`) | `63.75%` | `200n` (`62.5%`) | `2,161` (`27`) |
-| `cohort-beta` (`7` CQs) | `112n` (`35.0%`) | `25.36%` | `82n` (`25.6%`) | `1,271` (`8`) |
-| `cohort-gamma` (`6` CQs) | `80n` (`25.0%`) | `10.89%` | `38n` (`11.9%`) | `568` (`1`) |
-| **Total (`20` CQs)** | **`320n` (`100.0%`)** | **`100.00%`** | **`320n` (`100.0%`)** | **`4,000` (`36`)** |
+| Cohort | Baseline Nominal (`n` / `%`) | `0a082a7` Offered TPU-s Share | Rebalanced Nominal (`n` / `%`) | `0a082a7` WLs (`herojob`s) | Current `HEAD` (`b3152f2`) Share & WLs (`herojob`s) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `cohort-alpha` (`7` CQs) | `128n` (`40.0%`) | `63.75%` | `200n` (`62.5%`) | `2,161` (`27`) | `55.04%` · `2,160` (`19`) |
+| `cohort-beta` (`7` CQs) | `112n` (`35.0%`) | `25.36%` | `82n` (`25.6%`) | `1,271` (`8`) | `34.25%` · `1,264` (`15`) |
+| `cohort-gamma` (`6` CQs) | `80n` (`25.0%`) | `10.89%` | `38n` (`11.9%`) | `568` (`1`) | `10.70%` · `576` (`2`) |
+| **Total (`20` CQs)** | **`320n` (`100.0%`)** | **`100.00%`** | **`320n` (`100.0%`)** | **`4,000` (`36`)** | **`100.00%` · `4,000` (`36`)** |
 
-The top three hero queues alone (`cq-alpha-01`: `17.95%` / `12` heroes, `cq-alpha-02`: `18.71%` / `8` heroes, `cq-alpha-03`: `12.71%` / `7` heroes) represent `49.37%` of cluster TPU-second demand (`27/36` `herojob`s) but only `22.5%` (`72n`) of baseline nominal quota. Rebalancing assigns them `56n`, `56n`, and `40n` (`152n` = `47.5%`), crossing the `32n` (`4x4x8`) single-superslice threshold on all three queues. Exact per-queue allocations for all `20` CQs are recorded in [`artifacts/option-2-rebalanced-classical-befifo/config-diff-vs-default.md`](./artifacts/option-2-rebalanced-classical-befifo/config-diff-vs-default.md).
+In the evaluated `0a082a7` snapshot, the top three hero queues alone (`cq-alpha-01`: `17.95%` / `12` heroes, `cq-alpha-02`: `18.71%` / `8` heroes, `cq-alpha-03`: `12.71%` / `7` heroes) represent `49.37%` of cluster TPU-second demand (`27/36` `herojob`s) but only `22.5%` (`72n`) of baseline nominal quota. Rebalancing assigns them `56n`, `56n`, and `40n` (`152n` = `47.5%`), crossing the `32n` (`4x4x8`) single-superslice threshold on all three queues. Exact per-queue allocations for all `20` CQs (evaluated against `0a082a7`) are recorded in [`artifacts/option-2-rebalanced-classical-befifo/config-diff-vs-default.md`](./artifacts/option-2-rebalanced-classical-befifo/config-diff-vs-default.md).
 
 ### Accounting Decomposition of the `5.1` vs. `5.4` Gap
 

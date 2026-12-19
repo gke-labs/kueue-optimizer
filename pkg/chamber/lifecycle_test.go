@@ -833,7 +833,7 @@ func TestQueryClusterStatusUsesWatchCache(t *testing.T) {
 	}
 }
 
-func TestPass9NewChamberManagerPortValidationAndPromCancel(t *testing.T) {
+func TestNewChamberManagerPortValidationAndPromCancel(t *testing.T) {
 	t.Setenv("LOCAL_PROMETHEUS_PORT", "")
 	t.Setenv("LOCAL_REGISTRY_PORT", "")
 

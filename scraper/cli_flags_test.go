@@ -253,7 +253,7 @@ func TestParseFlagsClusterNameAndBackwardCompat(t *testing.T) {
 	}
 }
 
-func TestPR28CLIFlagsEnvConfigAndEnvelopeOnlyClusterName(t *testing.T) {
+func TestCLIFlagsEnvConfigAndEnvelopeOnlyClusterName(t *testing.T) {
 	// 1. parseIntervalArg rejects NaN, +Inf, -Inf, sub-1ns floats, 0, and negative values.
 	for _, bad := range []string{"NaN", "+Inf", "-Inf", "Inf", "1e-10", "0", "-5", "-5s", "abc"} {
 		if d, err := parseIntervalArg(bad); err == nil {

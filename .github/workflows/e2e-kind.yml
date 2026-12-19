@@ -15,12 +15,20 @@
 # Tier 2 E2E CI for kueue-optimizer using ephemeral kind clusters:
 #   - e2e-single-cluster: deploys isolated chambers with --resource-profile small,
 #     replays st02 (saturation + live plain cluster-scraper + README generation),
-#     st96 (explicit Kueue Configuration + Cohort borrowing/reclaim + live
-#     --scrape-full-anonymization + mode-0600 dictionary verification), and
-#     mock-admission-check extension st96, and confirms clean chamber teardown.
-#   - e2e-multikueue: deploys a 1-manager + 2-worker MultiKueue federation with
-#     --resource-profile small, replays mk01, validates structured fleet JSON metrics,
-#     and confirms clean multi-namespace teardown.
+#     st83 (Deployment ScaleDown 8->4->0 unblocking batch Jobs), st96 (explicit
+#     Kueue Configuration + Cohort borrowing/reclaim + live --scrape-full-anonymization
+#     + mode-0600 dictionary verification), and mock-admission-check extension st96,
+#     verifying structured metrics via `verify self-test` and clean chamber teardown.
+#   - e2e-single-cluster-pairs: deploys isolated chambers for controlled A/B twins
+#     st06:st07 (StrictFIFO HoL vs. BestEffortFIFO backfill), st11:st12 (intra-CQ
+#     preemption Never vs. LowerPriority), and st76:st77 (declarative Fair Sharing
+#     Configuration enabled vs. disabled), cross-verified via `verify self-test-pair`
+#     and batch `verify self-test --results-dir`.
+#   - e2e-multikueue: deploys 1-manager + 2-worker MultiKueue federations with
+#     --resource-profile small, replays mk01 (symmetric baseline), mk04:mk05
+#     (StrictFIFO vs. BestEffortFIFO mixed JobSet+Job pair), and mk17 (management
+#     intra-CQ preemption), validating structured fleet JSON metrics via
+#     `verify self-test` / `verify self-test-pair` and clean multi-namespace teardown.
 #
 # All third-party actions are pinned by full commit SHA with least-privilege
 # permissions and persist-credentials: false to satisfy org zizmor audits.
@@ -43,8 +51,18 @@ on:
       - "go.work"
       - "go.work.sum"
       - "testscenarios/self-tests/st02-100pct-full-cluster-saturation/**"
+      - "testscenarios/self-tests/st06-strict-fifo-hol-blocking/**"
+      - "testscenarios/self-tests/st07-best-effort-fifo-backfill/**"
+      - "testscenarios/self-tests/st11-preempt-within-cq-never/**"
+      - "testscenarios/self-tests/st12-preempt-within-cq-lower-priority/**"
+      - "testscenarios/self-tests/st76-config-fair-sharing-enabled-default/**"
+      - "testscenarios/self-tests/st77-config-fair-sharing-disabled-globally/**"
+      - "testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero/**"
       - "testscenarios/self-tests/st96-full-anonymization-cohort-reclaim/**"
       - "testscenarios/self-test-multikueue/mk01-greenfield-2w-symmetric-baseline/**"
+      - "testscenarios/self-test-multikueue/mk04-greenfield-2w-strict-fifo-hol/**"
+      - "testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis/**"
+      - "testscenarios/self-test-multikueue/mk17-mgr-preempt-2w-intra-cq-priority/**"
   schedule:
     # Daily run catches regressions in floating upstream kueue:main / jobset:main images.
     - cron: "0 4 * * *"
@@ -58,9 +76,9 @@ permissions: {}
 
 jobs:
   e2e-single-cluster:
-    name: "E2E: Single-cluster chamber & scraper"
+    name: "E2E: Single-cluster chamber, Deployment & scraper"
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
@@ -102,6 +120,7 @@ jobs:
             --speedup 2 \
             --namespace kueue-optimizer-e2e-st02 \
             --port 16402 \
+            --metrics-json-out "${DIAG_DIR}/st02-metrics.json" \
             --scrape-output-dir /tmp/e2e-st02-scrape \
             --scraper-bin ./scraper/cluster-scraper \
             2>&1 | tee "${DIAG_DIR}/st02.log"
@@ -110,6 +129,33 @@ jobs:
           ./bin/kueue-optimizer verify e2e-st02 \
             --log "${DIAG_DIR}/st02.log" \
             --scrape-dir /tmp/e2e-st02-scrape
+          ./bin/kueue-optimizer verify self-test \
+            --scenario st02 \
+            --metrics-json "${DIAG_DIR}/st02-metrics.json" \
+            --log "${DIAG_DIR}/st02.log" \
+            --scrape-dir /tmp/e2e-st02-scrape \
+            --speedup 2 \
+            --check-namespaces
+
+      - name: Run st83 Deployment ScaleDown unblocking batch Jobs
+        run: |
+          set -euo pipefail
+          mkdir -p "${DIAG_DIR}"
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st83-deployment-scale-down-unblocks-batch-and-zero \
+            --resource-profile small \
+            --duration 34s \
+            --namespace kueue-optimizer-e2e-st83 \
+            --port 16483 \
+            --metrics-json-out "${DIAG_DIR}/st83-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st83.log"
+
+          ./bin/kueue-optimizer verify self-test \
+            --scenario st83 \
+            --metrics-json "${DIAG_DIR}/st83-metrics.json" \
+            --log "${DIAG_DIR}/st83.log" \
+            --check-namespaces
 
       - name: Run st96 Cohort reclaim & full-anonymization scraper round-trip
         run: |
@@ -121,6 +167,7 @@ jobs:
             --resource-profile small \
             --namespace kueue-optimizer-e2e-st96 \
             --port 16496 \
+            --metrics-json-out "${DIAG_DIR}/st96-metrics.json" \
             --scrape-output-dir /tmp/e2e-st96-scrape \
             --scrape-full-anonymization \
             --scrape-dictionary-file /tmp/e2e-st96-dict.txt \
@@ -133,6 +180,13 @@ jobs:
             --log "${DIAG_DIR}/st96.log" \
             --scrape-dir /tmp/e2e-st96-scrape \
             --dict-file /tmp/e2e-st96-dict.txt
+          ./bin/kueue-optimizer verify self-test \
+            --scenario st96 \
+            --metrics-json "${DIAG_DIR}/st96-metrics.json" \
+            --log "${DIAG_DIR}/st96.log" \
+            --scrape-dir /tmp/e2e-st96-scrape \
+            --dict-file /tmp/e2e-st96-dict.txt \
+            --check-namespaces
 
       - name: Run mock AdmissionCheck extension E2E (st96 preemption and re-admission)
         run: |
@@ -178,10 +232,153 @@ jobs:
         if: always()
         run: kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
 
-  e2e-multikueue:
-    name: "E2E: MultiKueue 1+2 federation"
+  e2e-single-cluster-pairs:
+    name: "E2E: Single-cluster A/B pairs (FIFO, preemption, Fair Sharing)"
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      KIND_CLUSTER_NAME: kueue-opt-e2e-pairs
+      DIAG_DIR: /tmp/e2e-diagnostics-pairs
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Build kueue-optimizer CLI binary
+        run: |
+          kubectl version --client
+          make build-cli
+
+      - name: Create kind cluster
+        uses: ./.github/actions/setup-kind
+        with:
+          cluster-name: kueue-opt-e2e-pairs
+
+      - name: Run st06:st07 StrictFIFO HoL vs BestEffortFIFO backfill pair
+        run: |
+          set -euo pipefail
+          mkdir -p "${DIAG_DIR}"
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st06-strict-fifo-hol-blocking \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st06 \
+            --port 16406 \
+            --metrics-json-out "${DIAG_DIR}/st06-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st06.log"
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st07-best-effort-fifo-backfill \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st07 \
+            --port 16407 \
+            --metrics-json-out "${DIAG_DIR}/st07-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st07.log"
+
+          ./bin/kueue-optimizer verify self-test-pair \
+            --pair st06:st07 \
+            --a-metrics "${DIAG_DIR}/st06-metrics.json" --a-log "${DIAG_DIR}/st06.log" \
+            --b-metrics "${DIAG_DIR}/st07-metrics.json" --b-log "${DIAG_DIR}/st07.log" \
+            --check-namespaces
+
+      - name: Run st11:st12 intra-CQ preemption Never vs LowerPriority pair
+        run: |
+          set -euo pipefail
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st11-preempt-within-cq-never \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st11 \
+            --port 16411 \
+            --metrics-json-out "${DIAG_DIR}/st11-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st11.log"
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st12-preempt-within-cq-lower-priority \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st12 \
+            --port 16412 \
+            --metrics-json-out "${DIAG_DIR}/st12-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st12.log"
+
+          ./bin/kueue-optimizer verify self-test-pair \
+            --pair st11:st12 \
+            --a-metrics "${DIAG_DIR}/st11-metrics.json" --a-log "${DIAG_DIR}/st11.log" \
+            --b-metrics "${DIAG_DIR}/st12-metrics.json" --b-log "${DIAG_DIR}/st12.log" \
+            --check-namespaces
+
+      - name: Run st76:st77 declarative Fair Sharing Configuration enabled vs disabled pair
+        run: |
+          set -euo pipefail
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st76-config-fair-sharing-enabled-default \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st76 \
+            --port 16476 \
+            --metrics-json-out "${DIAG_DIR}/st76-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st76.log"
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st77-config-fair-sharing-disabled-globally \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st77 \
+            --port 16477 \
+            --metrics-json-out "${DIAG_DIR}/st77-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st77.log"
+
+          ./bin/kueue-optimizer verify self-test-pair \
+            --pair st76:st77 \
+            --a-metrics "${DIAG_DIR}/st76-metrics.json" --a-log "${DIAG_DIR}/st76.log" \
+            --b-metrics "${DIAG_DIR}/st77-metrics.json" --b-log "${DIAG_DIR}/st77.log" \
+            --check-namespaces
+
+          ./bin/kueue-optimizer verify self-test \
+            --results-dir "${DIAG_DIR}" \
+            --check-namespaces
+
+      - name: Collect cluster diagnostics on failure
+        if: failure()
+        run: |
+          set +e
+          mkdir -p "${DIAG_DIR}"
+          kubectl get nodes -o wide > "${DIAG_DIR}/nodes.txt" 2>&1
+          kubectl get ns -o wide > "${DIAG_DIR}/namespaces.txt" 2>&1
+          kubectl get pods -A -o wide > "${DIAG_DIR}/pods.txt" 2>&1
+          kubectl get events -A --sort-by=.lastTimestamp > "${DIAG_DIR}/events.txt" 2>&1
+          for ns in $(kubectl get ns -l kueue-optimizer.gke.io/chamber=true -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+            kubectl -n "${ns}" describe pods > "${DIAG_DIR}/describe-${ns}.txt" 2>&1
+            for pod in $(kubectl -n "${ns}" get pods -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+              kubectl -n "${ns}" logs "${pod}" --all-containers --tail=200 > "${DIAG_DIR}/logs-${ns}-${pod}.txt" 2>&1
+            done
+          done
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-single-cluster-pairs-diagnostics
+          path: /tmp/e2e-diagnostics-pairs
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Delete kind cluster
+        if: always()
+        run: kind delete cluster --name "${KIND_CLUSTER_NAME}" || true
+
+  e2e-multikueue:
+    name: "E2E: MultiKueue 1+2 federation, FIFO pair & management preemption"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     permissions:
       contents: read
     env:
@@ -224,6 +421,59 @@ jobs:
 
           ./bin/kueue-optimizer verify e2e-mk01 \
             --metrics-json "${DIAG_DIR}/mk01-metrics.json"
+          ./bin/kueue-optimizer verify self-test \
+            --scenario mk01 \
+            --metrics-json "${DIAG_DIR}/mk01-metrics.json" \
+            --log "${DIAG_DIR}/mk01.log" \
+            --check-namespaces
+
+      - name: Run mk04:mk05 StrictFIFO vs BestEffortFIFO mixed-API pair
+        run: |
+          set -euo pipefail
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-test-multikueue/mk04-greenfield-2w-strict-fifo-hol \
+            --resource-profile small \
+            --namespace-prefix ci-mk04 \
+            --base-port 16480 \
+            --metrics-json-out "${DIAG_DIR}/mk04-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/mk04.log"
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-test-multikueue/mk05-greenfield-2w-best-effort-fifo-mixed-apis \
+            --resource-profile small \
+            --namespace-prefix ci-mk05 \
+            --base-port 16490 \
+            --metrics-json-out "${DIAG_DIR}/mk05-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/mk05.log"
+
+          ./bin/kueue-optimizer verify self-test-pair \
+            --pair mk04:mk05 \
+            --a-metrics "${DIAG_DIR}/mk04-metrics.json" --a-log "${DIAG_DIR}/mk04.log" \
+            --b-metrics "${DIAG_DIR}/mk05-metrics.json" --b-log "${DIAG_DIR}/mk05.log" \
+            --check-namespaces
+
+      - name: Run mk17 MultiKueue management intra-CQ preemption
+        run: |
+          set -euo pipefail
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-test-multikueue/mk17-mgr-preempt-2w-intra-cq-priority \
+            --resource-profile small \
+            --namespace-prefix ci-mk17 \
+            --base-port 16610 \
+            --metrics-json-out "${DIAG_DIR}/mk17-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/mk17.log"
+
+          ./bin/kueue-optimizer verify self-test \
+            --scenario mk17 \
+            --metrics-json "${DIAG_DIR}/mk17-metrics.json" \
+            --log "${DIAG_DIR}/mk17.log" \
+            --check-namespaces
+
+          ./bin/kueue-optimizer verify self-test \
+            --results-dir "${DIAG_DIR}" \
+            --check-namespaces
 
       - name: Collect cluster diagnostics on failure
         if: failure()

@@ -520,7 +520,7 @@ func (c *deadlineRecordingConn) Close() error {
 	return c.Conn.Close()
 }
 
-func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
+func TestPortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 	readUpgradeHeader := func(c net.Conn) string {
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		req, err := http.ReadRequest(bufio.NewReader(c))
@@ -930,7 +930,7 @@ func newTestSPDYDialer(t *testing.T, cfg *rest.Config, reqURL *url.URL, stopCh <
 	return transport, spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
 }
 
-func TestPass9PortForwardProxyAndExecAndClose(t *testing.T) {
+func TestPortForwardProxyAndExecAndClose(t *testing.T) {
 	const spdy101 = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n"
 
 	serveConnectThenSPDY := func(conn net.Conn, done <-chan struct{}) (target, proxyAuth string, err error) {

@@ -1065,7 +1065,7 @@ func TestQueryEndEpochIncludesFinalFlushScrapeAndExcludesLaterSamples(t *testing
 	}
 }
 
-func TestPass3MetricsFixes(t *testing.T) {
+func TestGarbageCollectedServingAndPerResourceFairnessExclusions(t *testing.T) {
 	// 1. GarbageCollected serving workload (Admitted=True, Finished=True, reason=GarbageCollected, 0 pods)
 	// must NOT receive completed saturation credit.
 	gcWL := makeWorkload("wl-gc", "ns",
@@ -1150,7 +1150,7 @@ func TestPass3MetricsFixes(t *testing.T) {
 	}
 }
 
-func TestPass4MetricsFixes(t *testing.T) {
+func TestCounterQueryEndFallbackFairnessAndDeactivatedWaitStats(t *testing.T) {
 	// 1. ReportCounterWithQueryEnd on 30s run (span == windowSec) with QueryEnd > End:
 	// early completion at t=102 must NOT be dropped by shifting t=130 to 135!
 	rows30s := ReportCounterWithQueryEnd([]Series{
@@ -1245,7 +1245,7 @@ func TestPass4MetricsFixes(t *testing.T) {
 	}
 }
 
-func TestPass5MetricsFixes(t *testing.T) {
+func TestResourcePendingFallbackAndCrossSectionWindowBoundaries(t *testing.T) {
 	// 1. (Item 8) Jain's Fairness Index: when CQ has in-window kueue_cluster_queue_resource_pending
 	// with cpu=0 (no gpu series at all) and kueue_pending_workloads > 0, it MUST NOT fall back to
 	// kueue_pending_workloads for unrelated resources like nvidia.com/gpu!
@@ -1338,7 +1338,7 @@ func TestPass5MetricsFixes(t *testing.T) {
 	}
 }
 
-func TestPass6MetricsFixes(t *testing.T) {
+func TestWindowBoundaryParityAndOutOfWindowQuotaSeriesFiltering(t *testing.T) {
 	// 1. (Item #6) Window boundary and interruption parity across Saturation, WaitStats, and Starvation:
 	//   (a) Workload created AFTER endEpoch -> Saturation returns out_of_window (not pending).
 	//   (b) Unadmitted workload with Evicted=False (Reason=Preempted) -> Saturation returns excluded_interrupted.
@@ -1422,7 +1422,7 @@ func TestPass6MetricsFixes(t *testing.T) {
 	}
 }
 
-func TestPass7MetricsFixes(t *testing.T) {
+func TestPostEndParityMultiKueueConcurrentErrOutAndCohortCycles(t *testing.T) {
 	// 1. (#12) Cross-section parity at endEpoch and for workloads admitted-and-finished after endEpoch.
 	mkWL := func(name string, created, admit, finish float64, conds ...metav1.Condition) *kueuev1beta2.Workload {
 		var allConds []metav1.Condition

@@ -2,7 +2,7 @@
 
 - **Experiment ID**: `20261203-sample-scrape-optimization`
 - **Status / Verdict**: `Effective with trade-offs`
-- **Scenario Type**: **Synthetic** (`testscenarios/sample-scrape`, `320` simulated KWOK TPU v7x nodes / `1,280` TPUs, `4,000` workloads over a **`6h` evaluation window** at `200.00%` offered load; replayed at `--speedup 36`, ~`10m` wall clock per chamber)
+- **Scenario Type**: **Synthetic** (`testscenarios/sample-scrape` at `2026-12-03` commit `0a082a7`: `320` simulated KWOK TPU v7x nodes / `1,280` TPUs, `4,000` workloads / `10,485` pods over a **`6h` evaluation window** at `200.00%` offered load; replayed at `--speedup 36`, ~`10m` wall clock per chamber. Note: commit `b3152f2` subsequently migrated the trace generator PRNG to Go `math/rand/v2`, changing current `HEAD` `testscenarios/sample-scrape` to `10,964` pods and `55.0% / 34.3% / 10.7%` cohort demand — see [`SETUP.md`](./SETUP.md) for exact `0a082a7` trace checkout.)
 - **Evaluation Effort**: `20` isolated **`kueue-optimizer` chambers** across `4` parallel waves (`5` chambers per wave, `~1` hour total wall clock, `0` failed KWOK pods)
 - **Code Changes Required**: **None** — pure declarative Kueue configuration changes (zero custom controller builds or patches)
 - **Time Scale**: All reported times, evaluation windows, throughput intervals, and admission wait times are expressed in **original (uncompressed) trace time** (`raw_chamber_time × 36`; sub-`2m` wait values primarily reflect uncompressed controller reconciliation lag amplified by `36x`). Compressed wall-clock values are shown only where explicitly labeled (CLI flags and simulation-fidelity caveats).
@@ -43,7 +43,7 @@ All four staged options under [`artifacts/`](./artifacts/README.md) are standard
 
 - **Remove lending and borrowing caps** so idle capacity in any queue can be borrowed by waiting queues. Single-factor testing showed this alone produced the largest gain (`+23.5 pp` effective saturation, `-62.5%` evictions, and `-76%` admitted average wait).
 - **Tighten preemption rules** so lower-priority jobs cannot evict higher-priority borrowing jobs (`reclaimWithinCohort: LowerPriority`) and remove the aggressive `LessThanInitialShare` strategy. *(Under Option 2's Classical Preemption mode, `borrowWithinCohort.maxPriorityThreshold: 500` additionally prevents `high` and `herojob` workloads from borrow-preempting one another; under Fair Sharing in Options 1, 3, and 4, Kueue ignores `borrowWithinCohort`.)*
-- **Correct inverted Fair Sharing weights** so `cohort-alpha` (carrying `63.8%` of demand) is no longer subordinated to `cohort-gamma` (`10.9%` of demand).
+- **Correct inverted Fair Sharing weights** so `cohort-alpha` (carrying `63.8%` of demand in the `0a082a7` trace snapshot; `55.0%` on current `HEAD`) is no longer subordinated to `cohort-gamma` (`10.9%` in `0a082a7`; `10.7%` on current `HEAD`).
 - **Optionally rebalance nominal quotas and switch to `BestEffortFIFO`** (Options 2 and 3) so the three heavy hero queues hold enough dedicated quota (`>= 32` nodes) to run `32`-node multi-cube `herojob`s without blocking smaller jobs in the same queue.
 
 **Default recommendation:** **Option 1 (`option-1-policy-only-strict-fifo`)** delivers most of the saturation gain (`74.65%` vs. `77.99%` ceiling), cuts evictions by `91.0%` (`633.5 -> 57.0`), cuts `high`-priority average wait by `45%` (`14.1m -> 7.7m`), keeps Fair Sharing enabled, exhibits very tight repeatability (`1.52 pp` spread across runs), and requires **no tenant nominal quota renegotiation**.

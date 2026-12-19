@@ -580,7 +580,7 @@ managedJobsNamespaceSelector:
 	}
 }
 
-func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
+func TestScraperOrderingAndLabelKeyLeaks(t *testing.T) {
 	ctx := context.Background()
 	salt := []byte("pass3-scraper-test-salt-123456")
 
@@ -694,7 +694,7 @@ func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
 	}
 }
 
-func TestPass4ScraperNodeExtraHashLabelsBannerAndWatchGap(t *testing.T) {
+func TestScraperNodeExtraHashLabelsBannerAndWatchGap(t *testing.T) {
 	salt := []byte("pass4-scraper-test-salt-123456")
 
 	// 1. --extra-hash-labels kubernetes.io/hostname and kubernetes.io/* MUST hash Node names consistently.
@@ -790,7 +790,7 @@ func TestPass4ScraperNodeExtraHashLabelsBannerAndWatchGap(t *testing.T) {
 	}
 }
 
-func TestPass5ScraperFixes(t *testing.T) {
+func TestLegacyExclusiveTopologyKeysWatchGapDurationAndBanner(t *testing.T) {
 	// 1. (Item 7a) Legacy .x-k8s.io JobSet/LWS exclusive-topology annotations MUST rewrite label-key
 	// values under --hash-label-keys just like the .sigs.k8s.io variants.
 	hasher := NewSensitiveDataHasherWithOptions(HasherOptions{
@@ -955,7 +955,7 @@ func TestPass5ScraperFixes(t *testing.T) {
 	}
 }
 
-func TestPass6GracefulEvictionRevocationNoPhantomAttempt(t *testing.T) {
+func TestGracefulEvictionRevocationNoPhantomAttempt(t *testing.T) {
 	s := newTestScraper(t, Config{HashNames: false}, nil, nil, nil)
 	t0 := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
 
@@ -1155,7 +1155,7 @@ func TestPass6GracefulEvictionRevocationNoPhantomAttempt(t *testing.T) {
 	}
 }
 
-func TestPass7EvictionReasonChangeAndWatchGapInterrupt(t *testing.T) {
+func TestEvictionReasonChangeAndWatchGapInterrupt(t *testing.T) {
 	t0 := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
 
 	t.Run("queued Evicted=True Reason change with same LTT does not emit phantom 0s PartialExecution", func(t *testing.T) {
@@ -1395,7 +1395,7 @@ func TestPass7EvictionReasonChangeAndWatchGapInterrupt(t *testing.T) {
 	})
 }
 
-func TestPass7NonStalePodRelistWithTerminatedReplacement(t *testing.T) {
+func TestNonStalePodRelistWithTerminatedReplacement(t *testing.T) {
 	t0 := time.Date(2026, 3, 2, 12, 0, 0, 0, time.UTC)
 
 	t.Run("emits EventDeleted for replaced active Pod without using replacement end time", func(t *testing.T) {

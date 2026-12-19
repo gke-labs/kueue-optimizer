@@ -435,7 +435,7 @@ func TestParseKueueConfigurationPreservesEmptyAFS(t *testing.T) {
 	}
 }
 
-func TestPass9ManagedJobsNamespaceSelectorAndAFSNullSampling(t *testing.T) {
+func TestManagedJobsNamespaceSelectorAndAFSNullSampling(t *testing.T) {
 	// 1. ParseKueueConfigurationPayload preserves explicit empty {} while keeping null/omitted nil.
 	parsedEmpty, err := ParseKueueConfigurationPayload(map[string]any{
 		"apiVersion":                   "config.kueue.x-k8s.io/v1beta2",
@@ -546,7 +546,7 @@ internalCertManagement:
 	}
 }
 
-func TestPass9FeatureGateTablesSyncedWithKueueV021(t *testing.T) {
+func TestFeatureGateTablesSyncedWithKueueV021(t *testing.T) {
 	cleaned, _ := SanitizeKueueFeatureGates(map[string]bool{
 		"AssignQueueLabelsForPods":                   false,
 		"RemoveFinalizersWithStrictPatch":            false,

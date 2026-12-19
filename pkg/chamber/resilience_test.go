@@ -1117,7 +1117,7 @@ func TestStartOrRestartAPIServerPFLockedDoesNotReuseClientWithUnknownDigestWhenD
 	}
 }
 
-func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *testing.T) {
+func TestCloseGenAbortsQueuedEnsureAndDeadWorkerUnreachable(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. EnsureKWOKConnection queued on pfMu while Close() holds pfMu MUST abort post-Close()
@@ -1212,7 +1212,7 @@ func TestPass5CloseGenAbortsQueuedEnsureAndPreloadedDeadWorkerReachableFalse(t *
 	}
 }
 
-func TestPass6RegistryListTagsErrorAndWFPRDisableGateReconciliation(t *testing.T) {
+func TestRegistryListTagsErrorAndWFPRDisableGateReconciliation(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. listRegistryImagesWithClient returns an error on /v2/<repo>/tags/list HTTP 500 or malformed JSON
@@ -1285,7 +1285,7 @@ func TestPass6RegistryListTagsErrorAndWFPRDisableGateReconciliation(t *testing.T
 	}
 }
 
-func TestPass7CloseCancelsInFlightConnectPortForwardLocked(t *testing.T) {
+func TestCloseCancelsInFlightConnectPortForwardLocked(t *testing.T) {
 	inGet := make(chan struct{})
 	var sawGet atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1361,7 +1361,7 @@ func TestPass7CloseCancelsInFlightConnectPortForwardLocked(t *testing.T) {
 	}
 }
 
-func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T) {
+func TestRegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Pagination via Link: rel="next", repo sorting, trimming, deduplication, escaping,
@@ -1594,7 +1594,7 @@ func TestPass7RegistryListHeadErrorsPaginationEscapingAndAdoptPort(t *testing.T)
 	checkFlags(t, mNoHost, false, false)
 }
 
-func TestPass9CleanupChamberResetsRegistryPortState(t *testing.T) {
+func TestCleanupChamberResetsRegistryPortState(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("LOCAL_REGISTRY_PORT", "")
 
@@ -1727,7 +1727,7 @@ func TestPass9CleanupChamberResetsRegistryPortState(t *testing.T) {
 	assertState(t, mForeign, 30779, true, true)
 }
 
-func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
+func TestConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. ParseKueueConfigurationPayload strict bool + null preemptionStrategies + non-negative backoffLimitCount.
@@ -1982,7 +1982,7 @@ func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 	}
 }
 
-func TestPass8RestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
+func TestRestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -2082,7 +2082,7 @@ func TestPass8RestartAPIServerPFMarksUnhealthyAfterClose(t *testing.T) {
 	t.Fatalf("expected post-close MarkUnhealthy to force relist [pod-fresh-new-pf], got (%+v, %v, listCalls=%d)", pods, pErr, listCalls.Load())
 }
 
-func TestPass11ChamberStatusReconnectFastFailAndDirectGVRDelete(t *testing.T) {
+func TestChamberStatusReconnectFastFailAndDirectGVRDelete(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. QueryClusterStatus with FastFail=false and RequestTimeout triggers reconnect on hung attempt and recovers.
@@ -2273,7 +2273,7 @@ func TestPass11ChamberStatusReconnectFastFailAndDirectGVRDelete(t *testing.T) {
 	})
 }
 
-func TestPass12BoundedStatusAndConnectivityOnHungChamber(t *testing.T) {
+func TestBoundedStatusAndConnectivityOnHungChamber(t *testing.T) {
 	if att, rpc, query := statusQueryTimeouts(0); att != 10*time.Second || rpc != 30*time.Second || query != 45*time.Second {
 		t.Fatalf("statusQueryTimeouts(0) = (%v, %v, %v), want (10s, 30s, 45s)", att, rpc, query)
 	}

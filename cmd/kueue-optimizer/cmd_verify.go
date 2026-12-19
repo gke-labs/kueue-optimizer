@@ -35,6 +35,8 @@ Usage:
 Checks:
   kustomize          Render chamber build & build-base offline and validate >= 20 K8s YAML docs
   scraper-manifests  Render scraper Kustomize overlays & copy-pod.yaml offline and assert required resources
+  self-test          Verify any of the 131 self-test scenarios (st01-st101, mk01-mk30) from --metrics-json-out
+  self-test-pair     Verify a controlled A/B self-test pair (e.g. st06:st07, st11:st12, mk16:mk17)
   e2e-st02           Verify st02 saturation & plain scraper E2E run artifacts
   e2e-st96           Verify st96 Cohort reclaim & full-anonymization E2E run artifacts
   e2e-ext-st96       Verify mock AdmissionCheck extension E2E run artifacts
@@ -43,6 +45,8 @@ Checks:
 var verifySubcommands = map[string]subcommandHandler{
 	"kustomize":         runVerifyKustomize,
 	"scraper-manifests": runVerifyScraperManifests,
+	"self-test":         runVerifySelfTest,
+	"self-test-pair":    runVerifySelfTestPair,
 	"e2e-st02":          runVerifyE2EST02,
 	"e2e-st96":          runVerifyE2EST96,
 	"e2e-ext-st96":      runVerifyE2EExtST96,

@@ -45,11 +45,6 @@ import (
 )
 
 const (
-	// ExecutionModeInCluster runs testrunner inside a Pod in the chamber namespace (default).
-	ExecutionModeInCluster = "in-cluster"
-	// ExecutionModeLocal runs testrunner on the local workstation over ServicePortForward tunnels.
-	ExecutionModeLocal = "local"
-
 	// DefaultInClusterRunnerImage is the pinned utility image already cached on chamber nodes.
 	DefaultInClusterRunnerImage = "mirror.gcr.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028"
 
@@ -65,14 +60,6 @@ const (
 	inClusterWorkerExitedPrefix = "__KUEUE_OPTIMIZER_WORKER_EXITED__:"
 	inClusterDownloadWaitLimit  = 5 * time.Minute
 )
-
-func (o TestrunnerOptions) effectiveExecutionMode() string {
-	mode := strings.ToLower(strings.TrimSpace(o.ExecutionMode))
-	if mode == "" {
-		return ExecutionModeInCluster
-	}
-	return mode
-}
 
 func (o TestrunnerOptions) effectiveRunnerImage() string {
 	img := strings.TrimSpace(o.RunnerImage)
@@ -1195,7 +1182,6 @@ func runSingleChamberInClusterHost(
 	workerOpts := opts
 	workerOpts.InClusterWorker = true
 	workerOpts.InClusterConfigPath = inClusterWorkerConfigPath
-	workerOpts.ExecutionMode = ExecutionModeInCluster
 	workerOpts.RootDir = inClusterWorkspaceDir
 	workerOpts.DeployDir = inClusterWorkspaceDir + "/deploy"
 	workerOpts.HostKubeconfigPath = ""
@@ -1393,7 +1379,6 @@ func runMultiKueueInClusterHost(
 	workerOpts := opts
 	workerOpts.InClusterWorker = true
 	workerOpts.InClusterConfigPath = inClusterWorkerConfigPath
-	workerOpts.ExecutionMode = ExecutionModeInCluster
 	workerOpts.RootDir = inClusterWorkspaceDir
 	workerOpts.DeployDir = inClusterWorkspaceDir + "/deploy"
 	workerOpts.HostKubeconfigPath = ""

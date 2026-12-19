@@ -285,7 +285,7 @@ func TestMultiKueueManagementToWorkerWorkloadLinkage(t *testing.T) {
 	}
 }
 
-func TestPR28ComposableJobMultiKueueAndChildPropagation(t *testing.T) {
+func TestComposableJobMultiKueueAndChildPropagation(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	s := newTestScraper(t, Config{ClusterName: "management"}, nil, nil, nil)
 

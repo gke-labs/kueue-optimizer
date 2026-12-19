@@ -244,7 +244,7 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 		}
 	}
 
-	delegateInCluster := workerCfg == nil && opts.effectiveExecutionMode() == ExecutionModeInCluster
+	delegateInCluster := workerCfg == nil
 
 	if !delegateInCluster {
 		if skippedUpds := plan.MKBundle.TotalScheduledWorkflowUpdates(); skippedUpds > 0 && errOut != nil {

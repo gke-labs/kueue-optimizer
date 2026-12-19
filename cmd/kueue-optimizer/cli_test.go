@@ -24,7 +24,6 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/runner"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -281,36 +280,19 @@ func TestPairedBoolFlagsAndAliases(t *testing.T) {
 		}
 	})
 
-	t.Run("execution_mode_flags", func(t *testing.T) {
-		opts, _, _, err := parseTestrunnerArgsWithEnv(nil, false)
+	t.Run("incluster_runner_flags", func(t *testing.T) {
+		opts, _, _, err := parseTestrunnerArgsWithEnv([]string{"--runner-image=busybox:test"}, false)
 		if err != nil {
-			t.Fatalf("default parse failed: %v", err)
+			t.Fatalf("--runner-image parse failed: %v", err)
 		}
-		if opts.ExecutionMode != runner.ExecutionModeInCluster {
-			t.Fatalf("expected default execution-mode=%q, got %q", runner.ExecutionModeInCluster, opts.ExecutionMode)
+		if opts.RunnerImage != "busybox:test" {
+			t.Fatalf("unexpected runner image: %q", opts.RunnerImage)
 		}
-
-		opts, _, _, err = parseTestrunnerArgsWithEnv([]string{"--local"}, false)
-		if err != nil {
-			t.Fatalf("--local parse failed: %v", err)
+		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--local"}, false); err == nil {
+			t.Fatalf("expected error for removed --local flag")
 		}
-		if opts.ExecutionMode != runner.ExecutionModeLocal {
-			t.Fatalf("expected --local to set execution-mode=%q, got %q", runner.ExecutionModeLocal, opts.ExecutionMode)
-		}
-
-		opts, _, _, err = parseTestrunnerArgsWithEnv([]string{"--execution-mode=local", "--runner-image=busybox:test"}, false)
-		if err != nil {
-			t.Fatalf("--execution-mode=local parse failed: %v", err)
-		}
-		if opts.ExecutionMode != runner.ExecutionModeLocal || opts.RunnerImage != "busybox:test" {
-			t.Fatalf("unexpected opts: mode=%q image=%q", opts.ExecutionMode, opts.RunnerImage)
-		}
-
-		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--local", "--execution-mode=in-cluster"}, false); err == nil {
-			t.Fatalf("expected conflict error for --local + --execution-mode=in-cluster")
-		}
-		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--execution-mode=bogus"}, false); err == nil {
-			t.Fatalf("expected error for invalid --execution-mode")
+		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--execution-mode=local"}, false); err == nil {
+			t.Fatalf("expected error for removed --execution-mode flag")
 		}
 	})
 }
@@ -729,4 +711,70 @@ func TestNewScaleDiagnosticsAndStrictFlags(t *testing.T) {
 	if code == 0 || !strings.Contains(errOut, "strict feature gate") {
 		t.Fatalf("expected chamber render --strict-feature-gates to fail on unknown gate, got code=%d stderr=%q", code, errOut)
 	}
+}
+
+func TestVerifySelfTestCLI(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		code, out, errOut := runCLI(t, "verify", "self-test", "--list")
+		if code != 0 {
+			t.Fatalf("verify self-test --list failed: code=%d stderr=%q", code, errOut)
+		}
+		for _, want := range []string{
+			"Single-cluster self-tests (101):",
+			"MultiKueue self-tests (30):",
+			"Registered A/B pairs (25):",
+			"131/131 scenarios",
+			"st01",
+			"st101",
+			"mk01",
+			"mk30",
+			"st06:st07",
+			"mk16:mk17",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("verify self-test --list output missing %q", want)
+			}
+		}
+	})
+
+	t.Run("single-pair-and-results-dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		st06Path := filepath.Join(tmp, "st06-metrics.json")
+		st07Path := filepath.Join(tmp, "st07-metrics.json")
+		mustWriteFile(t, st06Path, `{
+			"quotaRows": [["ClusterQueue Quotas (All)", "google.com/tpu", "52.00%", "100.00%", "100.00%", "53.00%", "100.00%", "17 / 32"]],
+			"waitTimeByPriority": [["ALL", "35.0s", "44.0s", "45.0s", "35.5s", "8"]],
+			"evictionsSummary": [["Total Evictions", "kueue_evicted_workloads_total", "0", ""]],
+			"saturationSubtitle": "Qualifying Workloads: 8 (completed=8) | Excluded: 0 | Unadmitted: 0",
+			"saturationRows": [["google.com/tpu", "32", "52.00%", "52.00%", "0.00%", "52.00%", "52 / 100"]]
+		}`, 0o644)
+		mustWriteFile(t, st07Path, `{
+			"quotaRows": [["ClusterQueue Quotas (All)", "google.com/tpu", "70.00%", "100.00%", "100.00%", "71.00%", "100.00%", "23 / 32"]],
+			"waitTimeByPriority": [["ALL", "1.1s", "28.0s", "29.0s", "4.8s", "8"]],
+			"evictionsSummary": [["Total Evictions", "kueue_evicted_workloads_total", "0", ""]],
+			"saturationSubtitle": "Qualifying Workloads: 8 (completed=8) | Excluded: 0 | Unadmitted: 0",
+			"saturationRows": [["google.com/tpu", "32", "70.00%", "70.00%", "0.00%", "70.00%", "70 / 100"]]
+		}`, 0o644)
+
+		code, out, errOut := runCLI(t, "verify", "self-test", "--scenario", "st06", "--metrics-json", st06Path)
+		if code != 0 || !strings.Contains(out, "OK: st06 verified") {
+			t.Fatalf("verify self-test st06 failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		code, out, errOut = runCLI(t, "verify", "self-test-pair", "--pair", "st06:st07", "--a-metrics", st06Path, "--b-metrics", st07Path)
+		if code != 0 || !strings.Contains(out, "OK: st06:st07 verified") {
+			t.Fatalf("verify self-test-pair st06:st07 failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		code, out, errOut = runCLI(t, "verify", "self-test", "--results-dir", tmp)
+		if code != 0 || !strings.Contains(out, "OK: all 3 self-test target(s) passed verification.") {
+			t.Fatalf("verify self-test --results-dir failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		// Unknown pair returns exit 2.
+		code, _, errOut = runCLI(t, "verify", "self-test-pair", "--pair", "st01:st99", "--a-metrics", st06Path, "--b-metrics", st07Path)
+		if code != 2 || !strings.Contains(errOut, "unknown self-test pair") {
+			t.Fatalf("expected exit 2 on unknown pair, got code=%d stderr=%q", code, errOut)
+		}
+	})
 }

@@ -163,8 +163,7 @@ type TestrunnerOptions struct {
 	DeployDir          string
 	HostKubeconfigPath string
 
-	// Execution mode options (default: in-cluster Pod inside the chamber namespace)
-	ExecutionMode        string
+	// In-cluster runner options (replay always executes inside a Pod in the chamber namespace)
 	RunnerImage          string
 	InClusterWorker      bool
 	InClusterConfigPath  string
@@ -263,7 +262,6 @@ func DefaultTestrunnerOptionsWithEnv(lookupEnv func(string) (string, bool)) Test
 		ScrapeIntervalSec:             envStr("CLUSTER_SCRAPER_INTERVAL", "30s"),
 		ScraperBin:                    envStr("CLUSTER_SCRAPER_BIN", defaultScraperBin),
 		RootDir:                       rootDir,
-		ExecutionMode:                 envStr("TESTRUNNER_EXECUTION_MODE", ExecutionModeInCluster),
 		RunnerImage:                   envStr("TESTRUNNER_RUNNER_IMAGE", DefaultInClusterRunnerImage),
 	}
 }

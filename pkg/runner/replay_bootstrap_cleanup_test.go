@@ -41,7 +41,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func TestPass7RunParallelAndObserveProgressCancel(t *testing.T) {
+func TestRunParallelAndObserveProgressCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
@@ -86,7 +86,7 @@ func TestPass7RunParallelAndObserveProgressCancel(t *testing.T) {
 	}
 }
 
-func TestPass7PodGroupCandidateTemplatesAndPriority(t *testing.T) {
+func TestPodGroupCandidateTemplatesAndPriority(t *testing.T) {
 	pi := &parsedInfra{
 		PriorityClassesByName: map[string]*kueuev1beta2.WorkloadPriorityClass{
 			"wpc-member": {Value: 300},
@@ -163,7 +163,7 @@ func TestPass7PodGroupCandidateTemplatesAndPriority(t *testing.T) {
 	}
 }
 
-func TestPass7ManagerSnapshotKeyMapping(t *testing.T) {
+func TestManagerSnapshotKeyMapping(t *testing.T) {
 	mgrSnap := &k8sclient.ClusterSnapshot{CapturedAtEpoch: 10.0}
 	w1Snap := &k8sclient.ClusterSnapshot{CapturedAtEpoch: 10.0}
 	endSnaps := map[string]*k8sclient.ClusterSnapshot{
@@ -191,7 +191,7 @@ func TestPass7ManagerSnapshotKeyMapping(t *testing.T) {
 	}
 }
 
-func TestPass7InitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
+func TestInitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
 	t0 := 1767225600.0
 	execIdx := &schema.ExecutionTimeIndex{
 		ByWorkloadName: map[schema.NamespaceNameKey]*schema.WorkloadExecutionInfo{
@@ -324,7 +324,7 @@ func TestPass7InitialPodDefaultNSAndExcludedResurrection(t *testing.T) {
 	}
 }
 
-func TestPass7ManagementLocalT0ResubmitAndSyncWriter(t *testing.T) {
+func TestManagementLocalT0ResubmitAndSyncWriter(t *testing.T) {
 	var applied atomic.Int32
 	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPatch || r.Method == http.MethodPost {
@@ -396,7 +396,7 @@ func TestPass7ManagementLocalT0ResubmitAndSyncWriter(t *testing.T) {
 	wg.Wait()
 }
 
-func TestPass7SlopAndCleanupFixes(t *testing.T) {
+func TestReplayCloningQuiescenceAndCohortCleanupHelpers(t *testing.T) {
 	// #8: RawArgvParsedByCLI skips lastBoolFlagInArgv; empty RawArgv rejects CleanupAfter && !WaitForCompletion.
 	oCLI := DefaultTestrunnerOptions()
 	oCLI.CleanupAfter = true
@@ -513,7 +513,7 @@ func TestPass7SlopAndCleanupFixes(t *testing.T) {
 	}
 }
 
-func TestPass8ExecuteInfraEventIgnoresResubmittedInit(t *testing.T) {
+func TestExecuteInfraEventIgnoresResubmittedInit(t *testing.T) {
 	var deletesMu sync.Mutex
 	deletedPaths := map[string]bool{}
 	workerMgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -698,7 +698,7 @@ func makeTestWorkerT0JobLink(ns, jobName, wlName string, isInfinite bool) *t0Lin
 	}
 }
 
-func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
+func TestBootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
 	wb := &MultiKueueWorkerBundle{ClusterName: "worker-1", Bundle: &ScenarioBundle{}}
 
 	// Nil client is handled cleanly without panicking.
@@ -862,7 +862,7 @@ func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
 	}
 }
 
-func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
+func TestExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 	t0 := 1767225600.0
 	finEp := t0 - 5.0
 	delEp := t0 - 5.0
@@ -1029,7 +1029,7 @@ func TestPass8ExcludedCandidateKeysNoFalsePositives(t *testing.T) {
 	}
 }
 
-func TestPass8BuildLocalResubmitMapNilResubmitItem(t *testing.T) {
+func TestBuildLocalResubmitMapNilResubmitItem(t *testing.T) {
 	var writes atomic.Int32
 	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost || r.Method == http.MethodPatch {
@@ -1185,7 +1185,7 @@ func TestPass8BuildLocalResubmitMapNilResubmitItem(t *testing.T) {
 	}
 }
 
-func TestPass9EnvAndFlagContractsAndPorts(t *testing.T) {
+func TestRunnerEnvAndFlagContractsAndPorts(t *testing.T) {
 	t.Setenv("NAMESPACE", "ambient-ns")
 	t.Setenv("SCENARIO_DIR", "ambient-dir")
 	t.Setenv("CLUSTER_SCRAPER_BIN", "ambient-bin")

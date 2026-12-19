@@ -40,7 +40,7 @@ import (
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func TestPass11NodeUpdatePreservesExplicitUnschedulableFalse(t *testing.T) {
+func TestNodeUpdatePreservesExplicitUnschedulableFalse(t *testing.T) {
 	dir := t.TempDir()
 	infraPath := filepath.Join(dir, "infra.json")
 	wfPath := filepath.Join(dir, "workflows.json")
@@ -177,7 +177,7 @@ func TestPass11NodeUpdatePreservesExplicitUnschedulableFalse(t *testing.T) {
 	}
 }
 
-func TestPass11NodeSystemInfoMergePatchOmitsEmptyFields(t *testing.T) {
+func TestNodeSystemInfoMergePatchOmitsEmptyFields(t *testing.T) {
 	var mu sync.Mutex
 	var statusBodies []map[string]any
 	mgr := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -276,7 +276,7 @@ func TestPass11NodeSystemInfoMergePatchOmitsEmptyFields(t *testing.T) {
 	}
 }
 
-func TestPass11MultiKueuePodFallbacksPreserveExistingFields(t *testing.T) {
+func TestMultiKueuePodFallbacksPreserveExistingFields(t *testing.T) {
 	// 1. pinTemplateToHosts (1 host) with malformed sibling spec.priority preserves existing nodeSelector keys.
 	tpl1 := &unstructured.Unstructured{
 		Object: map[string]any{
@@ -464,7 +464,7 @@ func TestPass11MultiKueuePodFallbacksPreserveExistingFields(t *testing.T) {
 	}
 }
 
-func TestPass11PrepareKueueOrNSDocMalformedAdmissionCheck(t *testing.T) {
+func TestPrepareKueueOrNSDocMalformedAdmissionCheck(t *testing.T) {
 	cqRaw := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "kueue.x-k8s.io/v1beta2",
@@ -512,7 +512,7 @@ func TestPass11PrepareKueueOrNSDocMalformedAdmissionCheck(t *testing.T) {
 	}
 }
 
-func TestPass11QueueTopologyUnstructuredFallback(t *testing.T) {
+func TestQueueTopologyUnstructuredFallback(t *testing.T) {
 	malformedCQ := &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "kueue.x-k8s.io/v1beta2",
@@ -589,7 +589,7 @@ func TestPass11QueueTopologyUnstructuredFallback(t *testing.T) {
 	}
 }
 
-func TestPass11SSAOmitEmptyExplicitFields(t *testing.T) {
+func TestSSAOmitEmptyExplicitFields(t *testing.T) {
 	// Part A: ssaApplyWorkloadStatus emits explicit "admissionChecks": [] and omits "spec".
 	var wlMu sync.Mutex
 	var wlStatusPatch map[string]any
@@ -732,7 +732,7 @@ func TestPass11SSAOmitEmptyExplicitFields(t *testing.T) {
 	}
 }
 
-func TestPass11NilClientGuards(t *testing.T) {
+func TestNilClientGuards(t *testing.T) {
 	ctx := context.Background()
 	if err := waitForFederationActive(ctx, nil, map[string]bool{"w1": true}, nil, nil, nil, time.Second); err == nil {
 		t.Errorf("waitForFederationActive(nil mgr) expected error")

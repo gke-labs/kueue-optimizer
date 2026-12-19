@@ -148,7 +148,7 @@ func fetchPprofEndpoint(ctx context.Context, client *http.Client, url string) ([
 	return body, nil
 }
 
-func resolveTargetPprofBaseURL(ctx context.Context, target PprofCaptureTarget) (baseURL string, cleanup func(), err error) {
+func resolveTargetPprofBaseURL(_ context.Context, target PprofCaptureTarget) (baseURL string, cleanup func(), err error) {
 	if u := strings.TrimRight(strings.TrimSpace(target.BaseURLOverride), "/"); u != "" {
 		return u, func() {}, nil
 	}
@@ -156,23 +156,13 @@ func resolveTargetPprofBaseURL(ctx context.Context, target PprofCaptureTarget) (
 	if mgr == nil {
 		return "", func() {}, fmt.Errorf("pprof target manager is nil")
 	}
-	if mgr.InCluster {
-		if strings.HasPrefix(mgr.EffectivePrometheusURL(), "http://127.0.0.1:") {
-			return fmt.Sprintf("http://127.0.0.1:%d", schema.DefaultKueuePprofPort), func() {}, nil
-		}
-		return fmt.Sprintf("http://kwok-kueue.%s.svc:%d", mgr.ChamberNamespace, schema.DefaultKueuePprofPort), func() {}, nil
+	if !mgr.InCluster {
+		return "", func() {}, fmt.Errorf("pprof capture requires in-cluster testrunner execution for chamber %q", mgr.ChamberNamespace)
 	}
-	host, err := mgr.EnsureHostClient()
-	if err != nil {
-		return "", func() {}, err
+	if strings.HasPrefix(mgr.EffectivePrometheusURL(), "http://127.0.0.1:") {
+		return fmt.Sprintf("http://127.0.0.1:%d", schema.DefaultKueuePprofPort), func() {}, nil
 	}
-	pfCtx, pfCancel := context.WithTimeout(ctx, 15*time.Second)
-	pf, err := host.PortForwardService(pfCtx, mgr.ChamberNamespace, "kwok-kueue", 0, schema.DefaultKueuePprofPort)
-	pfCancel()
-	if err != nil {
-		return "", func() {}, fmt.Errorf("port-forward kwok-kueue:%d in %q: %w", schema.DefaultKueuePprofPort, mgr.ChamberNamespace, err)
-	}
-	return fmt.Sprintf("http://127.0.0.1:%d", pf.LocalPort()), pf.Close, nil
+	return fmt.Sprintf("http://kwok-kueue.%s.svc:%d", mgr.ChamberNamespace, schema.DefaultKueuePprofPort), func() {}, nil
 }
 
 // StartPprofCapture begins asynchronous steady-state pprof collection (CPU, heap, allocs, goroutine)

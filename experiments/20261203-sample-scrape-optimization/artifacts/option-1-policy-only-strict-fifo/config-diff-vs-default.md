@@ -15,9 +15,9 @@ Compares `artifacts/option-1-policy-only-strict-fifo/` against the unmodified ba
 | :--- | :--- | :--- | :--- | :--- |
 | `Configuration` | `fairSharing.preemptionStrategies` | `[LessThanOrEqualToFinalShare, LessThanInitialShare]` | `[LessThanOrEqualToFinalShare]` | Removes aggressive `LessThanInitialShare` fair-share preemption strategy that drives cross-cohort ping-pong evictions. |
 | `Cohort/cohort-root` | `spec.fairSharing.weight` | `1` | `1` | Unchanged. |
-| `Cohort/cohort-alpha` | `spec.fairSharing.weight` | `"0.5"` | `"6"` | Aligns Fair Sharing weight with offered TPU-second demand (`63.8%` vs. `cohort-gamma` `10.9%`). |
-| `Cohort/cohort-beta` | `spec.fairSharing.weight` | `"1"` | `"2.5"` | Aligns Fair Sharing weight with offered TPU-second demand (`25.4%`). |
-| `Cohort/cohort-gamma` | `spec.fairSharing.weight` | `"4"` | `"1"` | Removes inverted weight that allowed the lightest cohort (`10.9%` demand) to preempt heavier cohorts. |
+| `Cohort/cohort-alpha` | `spec.fairSharing.weight` | `"0.5"` | `"6"` | Aligns Fair Sharing weight with offered TPU-second demand in the `0a082a7` snapshot (`63.8%` vs. `cohort-gamma` `10.9%`; current `HEAD` is `55.0%` vs. `10.7%`). |
+| `Cohort/cohort-beta` | `spec.fairSharing.weight` | `"1"` | `"2.5"` | Aligns Fair Sharing weight with offered TPU-second demand in the `0a082a7` snapshot (`25.4%`; current `HEAD` is `34.3%`). |
+| `Cohort/cohort-gamma` | `spec.fairSharing.weight` | `"4"` | `"1"` | Removes inverted weight that allowed the lightest cohort (`10.9%` demand in `0a082a7`; `10.7%` on `HEAD`) to preempt heavier cohorts. |
 | All `20` `ClusterQueue`s | `spec.queueingStrategy` | `StrictFIFO` | `StrictFIFO` | Unchanged; preserves FIFO ordering behind queued `herojob` superslices. |
 | All `20` `ClusterQueue`s | `spec.fairSharing.weight` | `"0.5"` (hero CQs) / `"2"` (non-hero CQs) | `"1"` | Removes anti-hero queue weighting inside each cohort. |
 | All `20` `ClusterQueue`s | `spec.preemption.withinClusterQueue` | `LowerPriority` | `LowerPriority` | Unchanged. |

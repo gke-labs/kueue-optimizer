@@ -166,7 +166,7 @@ func TestRunWatchLoopHandles410BookmarksAndClosedChannels(t *testing.T) {
 	}
 }
 
-func TestPR28WatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
+func TestWatchReliabilityRelistAndNegativeRSCache(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	// 1. reconcileInfraKindAt RV & listStartedAt freshness guards.
@@ -421,7 +421,7 @@ func TestRunWatchLoopBackoffAndNon410WatchError(t *testing.T) {
 	})
 }
 
-func TestPR32NominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
+func TestNominationWithdrawalAndPeriodicScrapeBackoff(t *testing.T) {
 	t0 := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 
 	t.Run("mergeWorkflowLinkMeta keeps withdrawn nominations cleared", func(t *testing.T) {

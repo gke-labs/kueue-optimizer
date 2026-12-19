@@ -40,7 +40,7 @@ import (
 	kueuefake "sigs.k8s.io/kueue/client-go/clientset/versioned/fake"
 )
 
-func TestPR19ReviewCompletenessGaps(t *testing.T) {
+func TestPodFailurePolicyAndRaySanitizationCompleteness(t *testing.T) {
 	hasher := NewSensitiveDataHasher([]string{"corp.example.com/pool"}, nil)
 	noop := NewNoopHasher()
 
@@ -340,7 +340,7 @@ func TestReconcileInfraKindAtPreservesPrevRVOnZeroListRVTombstone(t *testing.T) 
 	}
 }
 
-func TestPR28R2DeletedInfraTombstoneAndPeriodicSkipping(t *testing.T) {
+func TestDeletedInfraTombstoneAndPeriodicSkipping(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	// 1. Watch-deleted MultiKueueCluster must NOT be resurrected by a stale concurrent List(),

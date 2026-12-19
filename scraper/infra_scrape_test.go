@@ -663,7 +663,7 @@ func TestNodeWatchRealTimeFailureRecoveryDeletionAndHeartbeatSuppression(t *test
 	}
 }
 
-func TestPR28NodeDigestSuppressesVolatileFailureNoiseReview2Item6(t *testing.T) {
+func TestNodeDigestSuppressesVolatileFailureNoise(t *testing.T) {
 	t1 := metav1.NewTime(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
 	t2 := metav1.NewTime(time.Date(2026, 7, 1, 12, 1, 0, 0, time.UTC))
 

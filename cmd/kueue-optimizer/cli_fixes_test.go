@@ -260,7 +260,7 @@ func TestGenScenariosMultiKueueUsageTypoFixed(t *testing.T) {
 	}
 }
 
-func TestPass5CLIFixes(t *testing.T) {
+func TestRegistryStatusErrorClassification(t *testing.T) {
 	// 1. (Item 12b) registry status distinguishes 404 vs host API 403/500 and surfaces image-list errors.
 	t.Run("registry_status_404_vs_403_vs_list_error", func(t *testing.T) {
 		var mode atomic.Int32 // 0=404, 1=403, 2=Ready deployment (but registry HTTP catalog unreachable)
@@ -325,7 +325,7 @@ func TestPass5CLIFixes(t *testing.T) {
 	})
 }
 
-func TestPass6CLIFixes(t *testing.T) {
+func TestRegistryStatusJSONAndTestrunnerCleanupFlags(t *testing.T) {
 	// 1. (Item #18) registry status --json:
 	//   (a) Never calls ListAllServices or prints plain-text WARN before JSON.
 	//   (b) With readyReplicas == 0, skips pod-exec memory check and adopts chamber svc NodePort.
@@ -453,7 +453,7 @@ func writeTestKubeconfig(t *testing.T, serverURL string) string {
 	return kcPath
 }
 
-func TestPass7CLIFixes(t *testing.T) {
+func TestRegistryStatusJSONAndCLIEnvValidation(t *testing.T) {
 	// 1. (#19) registry status refreshes EffectiveRegistryPort after ListChamberRegistryImages
 	//    and keeps JSON stdout clean when constructed via runRegistryStatus.
 	t.Run("registry_status_refreshes_port_after_listing", func(t *testing.T) {
@@ -694,7 +694,7 @@ func TestPass7CLIFixes(t *testing.T) {
 	})
 }
 
-func TestPass8CLIFixes(t *testing.T) {
+func TestMetricsCLIValidationAndNormalizedPorts(t *testing.T) {
 	// 1. (#12) metrics and multikueue-metrics reject invalid epochs/query-end-epoch/step with exit 2
 	//    while preserving valid query-end-epoch defaults, equality, greater-than, and contract clamping.
 	t.Run("metrics_and_multikueue_metrics_exit_2_validation", func(t *testing.T) {
@@ -977,7 +977,7 @@ func TestPass8CLIFixes(t *testing.T) {
 	})
 }
 
-func TestPass9CLIFixes(t *testing.T) {
+func TestCLITCPPortValidationAndLiveRegistryNodePortAdoption(t *testing.T) {
 	// 1. (#14) chamber local-kubeconfig, chamber render, and registry subcommands reject
 	//    out-of-range TCP ports (and invalid LOCAL_PROMETHEUS_PORT) upfront with exit 2.
 	t.Run("invalid_tcp_ports_exit_2", func(t *testing.T) {

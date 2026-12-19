@@ -180,7 +180,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	mgr := plan.Mgr
 	defer mgr.Close()
 
-	delegateInCluster := workerCfg == nil && opts.effectiveExecutionMode() == ExecutionModeInCluster
+	delegateInCluster := workerCfg == nil
 
 	var scraperBin string
 	scrapeOutRaw := strings.TrimSpace(opts.ScrapeOutputDir)
@@ -325,10 +325,10 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		return exitCode, nil
 	}
 
-	if mgr.InCluster {
-		fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' via in-cluster service...\n", mgr.ChamberNamespace)
+	if strings.HasPrefix(mgr.EffectivePrometheusURL(), "http://127.0.0.1:") {
+		fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' via loopback (127.0.0.1:6443)...\n", mgr.ChamberNamespace)
 	} else {
-		fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' on localhost:%d...\n", mgr.ChamberNamespace, mgr.APIServerPort)
+		fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' via in-cluster service...\n", mgr.ChamberNamespace)
 	}
 	client, err := mgr.EnsureKWOKConnection(ctx, false)
 	if err != nil {

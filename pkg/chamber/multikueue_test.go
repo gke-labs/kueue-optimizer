@@ -429,7 +429,7 @@ func TestCleanupChamberWaitsForTopologiesAndCohortsFinalizers(t *testing.T) {
 	}
 }
 
-func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
+func TestWaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 	var getCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

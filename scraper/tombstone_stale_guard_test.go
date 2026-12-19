@@ -289,7 +289,7 @@ func TestStaleTerminalPodSnapshotDoesNotDeleteNewerSameNamePod(t *testing.T) {
 	}
 }
 
-func TestPR28R2DelayedPodOldUIDGuards(t *testing.T) {
+func TestDelayedPodOldUIDGuards(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	// Scenario A: podV1 -> Succeeded -> recreated podV2 -> delayed watch.Deleted(podV1) must NOT wipe podV2.

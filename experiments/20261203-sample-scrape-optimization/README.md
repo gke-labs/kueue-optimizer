@@ -2,7 +2,7 @@
 
 **Status / Verdict:** `Effective with trade-offs`  
 **Category:** Pure Declarative Kueue Configuration (`ClusterQueue`, `Cohort`, Preemption, Fair Sharing, Quota Rebalancing)  
-**Target Scenario:** `testscenarios/sample-scrape` (`hybrid` baseline — synthetic `320`-node / `1,280`-TPU v7x trace, `4,000` workloads over `6h`, `200.00%` offered load)  
+**Target Scenario:** `testscenarios/sample-scrape` (`hybrid` baseline — synthetic `320`-node / `1,280`-TPU v7x trace, `4,000` workloads over `6h`, `200.00%` offered load; evaluated on the `2026-12-03` trace snapshot at commit `0a082a7`)  
 **Evaluation Scope:** `20` isolated **`kueue-optimizer` chambers**, each evaluating the full **`6h` trace** (`4` waves × `5` parallel runs; ~`10m` wall clock per chamber at `--speedup 36 --duration 600s --scrape-interval 10s`), plus `1` pre-campaign baseline calibration run  
 **Time Scale:** All reported times, evaluation windows, throughput intervals, admission wait times, and effective controller timers below are expressed in **original (uncompressed) trace time** (`raw_chamber_time × 36`). Wall-clock chamber durations are cited only where explicitly labeled (CLI flags, host runtime budget, and `36x` compression caveats).
 
@@ -19,11 +19,14 @@
 
 *(Multi-option pure-config experiment: per `my-experiments/AGENTS.md`, metadata-only `kueue.patch` files live inside each `artifacts/option-<N>-<slug>/` directory rather than at the experiment root, and `kueue-optimizer.patch` is omitted because zero lines of `deploy/` were modified.)*
 
+> [!NOTE]
+> **Historical trace snapshot (`0a082a7` vs. current `HEAD`):** The `20+1` chambers reported here were evaluated on `2026-12-03` against `testscenarios/sample-scrape/` at commit `0a082a7` (`10,485` pods; cohort offered TPU-s demand `63.75%` alpha / `25.36%` beta / `10.89%` gamma; `27 / 8 / 1` `herojob`s). Commit `b3152f2` subsequently migrated `internal/scenariogen/samplescrape/` to Go `math/rand/v2` (`SEED = 20261203`), regenerating the current `HEAD` trace to **`10,964` pods** and **`55.04%` alpha / `34.25%` beta / `10.70%` gamma** (`19 / 15 / 2` `herojob`s) while preserving `4,000` workloads, `36` `herojob`s, and exact `200.00%` offered TPU load. To reproduce the exact `2026-12-03` numbers bit-for-bit, check out `testscenarios/sample-scrape/` from `0a082a7` as shown in [`SETUP.md`](./SETUP.md).
+
 ## Pinned Component Versions
 
 | Component | Pinned Reference |
 | :--- | :--- |
-| `kueue-optimizer` commit | `a2816c1ac1ff63c0632538cfd675f3e0c04f4db3` *(harness / merge-base commit; `deploy/` and `scraper/` unchanged — combine with `testscenarios/sample-scrape/` added in this PR)* |
+| `kueue-optimizer` harness / trace commits | Harness `a2816c1ac1ff63c0632538cfd675f3e0c04f4db3`; trace snapshot **`0a082a7`** (`10,485` pods, cohort TPU-s skew `63.75% / 25.36% / 10.89%`) |
 | Upstream `kueue` image | `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue@sha256:df95036d15451ca77eb0f69a7a60ae32f21d6facda8c3324a797409cd90cbd85` |
 | Upstream `jobset` image | `us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset@sha256:a758b7079c71f4a3946955e872017421be7035165c267491259242dca2dff3fe` |
 | `kube-apiserver` / `controller-manager` / `scheduler` | `v1.36.4` (digests pinned in [`config/versions.env`](./config/versions.env)) |

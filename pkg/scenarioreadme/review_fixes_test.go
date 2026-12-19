@@ -579,7 +579,7 @@ func TestKubernetesPriorityClassValueResolvedInReadme(t *testing.T) {
 	}
 }
 
-func TestPass4SeparateWPCAndK8sPriorityClassCollisionAndGlobalDefault(t *testing.T) {
+func TestSeparateWPCAndK8sPriorityClassCollisionAndGlobalDefault(t *testing.T) {
 	t0 := "2026-08-01T00:00:00Z"
 	scDir := filepath.Join(t.TempDir(), "prio-sep")
 	if err := os.MkdirAll(scDir, 0o755); err != nil {
@@ -717,7 +717,7 @@ func TestPass4SeparateWPCAndK8sPriorityClassCollisionAndGlobalDefault(t *testing
 	}
 }
 
-func TestPass5ScenarioReadmeFixes(t *testing.T) {
+func TestK8sGlobalDefaultPriorityAndPodGroupPriorityResolution(t *testing.T) {
 	scDir := t.TempDir()
 	t0 := "2026-08-01T00:00:00Z"
 
@@ -797,7 +797,7 @@ func TestPass5ScenarioReadmeFixes(t *testing.T) {
 	}
 }
 
-func TestPass6ScenarioReadmeFixes(t *testing.T) {
+func TestEmptyCQResourceGroupsT0ConfigRetentionAndPodGroupMerge(t *testing.T) {
 	t0 := "2026-08-01T00:00:00Z"
 	tLater := "2026-08-01T00:00:30Z"
 	scDir := filepath.Join(t.TempDir(), "pass6-readme")
@@ -897,7 +897,7 @@ func TestPass6ScenarioReadmeFixes(t *testing.T) {
 	}
 }
 
-func TestPass7ScenarioReadmeFixes(t *testing.T) {
+func TestPodGroupTotalCountValidationAndMissingLocalQueueEscaping(t *testing.T) {
 	// 1. (#21) parsePodGroupTotalCount rejects zero, negative, and non-integer values.
 	for _, raw := range []string{"", "0", "-1", "-42", "abc"} {
 		if got := parsePodGroupTotalCount(map[string]string{"kueue.x-k8s.io/pod-group-total-count": raw}, nil); got != nil {
@@ -1020,7 +1020,7 @@ func TestPass7ScenarioReadmeFixes(t *testing.T) {
 	}
 }
 
-func TestPass9AggregatedPodLifetimeSamplesCapped(t *testing.T) {
+func TestAggregatedPodLifetimeSamplesCapped(t *testing.T) {
 	const hugeCount = 1_000_000_000
 	delEp := 142.0
 	stats := collectInitialPodStats([]schema.ScrapedPodEntry{

@@ -497,7 +497,7 @@ func TestDictionaryWriterPermissionsNewlineRejectionAndIncrementalAppend(t *test
 	}
 }
 
-func TestPR28R2SanitizationHardeningAndNodeEfficiency(t *testing.T) {
+func TestSanitizationHardeningAndNodeEfficiency(t *testing.T) {
 	hasher := NewSensitiveDataHasher(nil, []byte("0123456789abcdef0123456789abcdef"))
 	noop := NewNoopHasher()
 

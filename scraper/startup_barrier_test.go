@@ -338,7 +338,7 @@ func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
 	}
 }
 
-func TestPR28TwoPhaseT0OrderingAndReadyMarker(t *testing.T) {
+func TestTwoPhaseT0OrderingAndReadyMarker(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	kubeClient := kubefake.NewSimpleClientset(

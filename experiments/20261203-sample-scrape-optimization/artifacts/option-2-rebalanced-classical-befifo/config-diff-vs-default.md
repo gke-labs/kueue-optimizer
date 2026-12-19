@@ -22,9 +22,9 @@ Compares `artifacts/option-2-rebalanced-classical-befifo/` against the unmodifie
 | All `20` `ClusterQueue`s | `spec.preemption.borrowWithinCohort` | `{policy: LowerPriority}` | `{policy: LowerPriority, maxPriorityThreshold: 500}` | Allows `high` (`1000`) and `herojob` (`2000`) workloads to borrow-preempt `low` (`100`) and `medium` (`500`) workloads while protecting `high` and `herojob` from cross-queue borrow-preemption. |
 | All `20` `ClusterQueue`s | `lendingLimit` & `borrowingLimit` | `0%`–`50%` lending; `50%` borrowing on non-hero CQs | *(removed / unbounded)* | Unlocks cohort-wide idle capacity and removes self-preemption ceilings. |
 
-## Nominal Quota Diff Table (`1` node = `4` `google.com/tpu`, `224` `cpu`, `960Gi` `memory`)
+## Nominal Quota Diff Table (`1` node = `4` `google.com/tpu`, `224` `cpu`, `960Gi` `memory`; `0a082a7` Trace Snapshot)
 
-| ClusterQueue | Cohort | Offered Share | Baseline Nodes (TPUs) | Option 2 Nodes (TPUs) | Delta Nodes |
+| ClusterQueue | Cohort | `0a082a7` Offered Share | Baseline Nodes (TPUs) | Option 2 Nodes (TPUs) | Delta Nodes |
 | :--- | :--- | ---: | ---: | ---: | ---: |
 | `cq-alpha-01` | `cohort-alpha` | 17.95% | 32 (128) | 56 (224) | +24 |
 | `cq-alpha-02` | `cohort-alpha` | 18.71% | 24 (96) | 56 (224) | +32 |
@@ -51,4 +51,4 @@ Compares `artifacts/option-2-rebalanced-classical-befifo/` against the unmodifie
 | *`cohort-gamma` subtotal* | | *10.89%* | *80 (320)* | *38 (152)* | *-42* |
 | **Total** | | **100.00%** | **320 (1,280)** | **320 (1,280)** | **0** |
 
-Note: Cohort subtotals (`63.75%`, `25.36%`, `10.89%`) are computed directly from unrounded TPU-seconds and sum to `100.00%`; the independently rounded per-queue values in `cohort-alpha` sum to `63.77%` (`+0.02%` rounding difference). Giving `cq-alpha-01` (`56n`), `cq-alpha-02` (`56n`), and `cq-alpha-03` (`40n`) nominal quota `>= 32` nodes (`128` TPUs) allows `32`-node (`4x4x8`) `herojob` superslices in those queues to reclaim their own nominal quota instead of relying solely on cross-queue borrowing.
+Note: Cohort subtotals (`63.75%`, `25.36%`, `10.89%`) reflect the `2026-12-03` trace snapshot (`commit 0a082a7`, `10,485` pods) and are computed directly from unrounded TPU-seconds summing to `100.00%` (the independently rounded per-queue values in `cohort-alpha` sum to `63.77%`, a `+0.02%` rounding difference). On current `HEAD` after commit `b3152f2` migrated the trace generator to Go `math/rand/v2` (`10,964` pods), cohort shares are `55.04% / 34.25% / 10.70%`, so re-deriving demand-proportional quotas against `HEAD` would shift roughly `24–28` nodes from `cohort-alpha` to `cohort-beta`. Giving `cq-alpha-01` (`56n`), `cq-alpha-02` (`56n`), and `cq-alpha-03` (`40n`) nominal quota `>= 32` nodes (`128` TPUs) allows `32`-node (`4x4x8`) `herojob` superslices in those queues to reclaim their own nominal quota instead of relying solely on cross-queue borrowing.

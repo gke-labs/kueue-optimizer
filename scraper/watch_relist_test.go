@@ -270,7 +270,7 @@ func TestRelistPodsAtEmptyClusterAndUIDReplacement(t *testing.T) {
 	})
 }
 
-func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
+func TestMainRelistNaNAndOrderedWriterEdgeCases(t *testing.T) {
 	// 1. applyEnvConfig ignores whitespace-only salt with WARN when --hash-names=false,
 	//    parseFlags rejects NaN/Inf --qps, and runMain guards empty args.
 	envFrom := func(m map[string]string) func(string) string {
@@ -456,7 +456,7 @@ func TestPR28R2EdgeCasesMainRelistNaNAndOrderedWriter(t *testing.T) {
 	}
 }
 
-func TestCoreP2EdgeCasesUIDReplacementClampsDNSAndFlags(t *testing.T) {
+func TestUIDReplacementClampsDNSAndFlagsEdgeCases(t *testing.T) {
 	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
 	t.Run("workflow UID replacement emits Deleted+New without leaking old linkMeta or creationTime", func(t *testing.T) {

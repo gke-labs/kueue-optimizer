@@ -375,7 +375,7 @@ func TestDeleteWorkflowAndChildrenUsesValidV1DeleteOptions(t *testing.T) {
 	}
 }
 
-func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing.T) {
+func TestLWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing.T) {
 	// 1. Long multi-replica LWS name (> 45 chars) must produce distinct metadata.name per replica.
 	longName := "super-long-production-leaderworkerset-inference-deployment-name-alpha"
 	rawLWS := &unstructured.Unstructured{Object: map[string]any{
@@ -645,7 +645,7 @@ func TestPass3LWSLongNameCollisionPostT0FastDeletionAndJobParallelism(t *testing
 	}
 }
 
-func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOutage(t *testing.T) {
+func TestLWSSplitPodBalanceMultiKueueLinkDeleteDurationAndOutage(t *testing.T) {
 	ctx := context.Background()
 	skipOff := false
 
@@ -966,7 +966,7 @@ func TestPass4LWSSplitPodBalanceLongRawParentMultiKueueLinkDeleteDurationAndOuta
 	}
 }
 
-func TestPass5RunnerFixes(t *testing.T) {
+func TestLWSNameLabelTruncationProfileBalanceAndMultiKueueLinking(t *testing.T) {
 	// 1. (Item 4a) >63-char LWS name must produce a valid <=63-char leaderworkerset.sigs.k8s.io/name
 	// label on BOTH expandLeaderWorkerSetScheduledItems and T0 RawParentManifest, while preserving
 	// exact formatLWSReplicaName consistency without relying on the label text.
@@ -1295,7 +1295,7 @@ func TestPass5RunnerFixes(t *testing.T) {
 	}
 }
 
-func TestPass6RunnerFixes(t *testing.T) {
+func TestCandidatePriorityOutageRollbackImputationAndCleanupFlags(t *testing.T) {
 	// 1. (Item #5) resolveCandidatePriority:
 	//   (a) Missing WPC label must NOT fall through to PodSpec K8s priorityClassName.
 	//   (b) Workload with neither WPC nor PodSpec priorityClassName uses lowest-value globalDefault K8s PC.

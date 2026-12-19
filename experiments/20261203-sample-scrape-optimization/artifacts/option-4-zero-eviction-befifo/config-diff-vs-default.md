@@ -13,7 +13,7 @@ Compares `artifacts/option-4-zero-eviction-befifo/` against the unmodified basel
 | Object / Scope | Field | Baseline (`sample-scrape`) | Option 4 (`option-4-zero-eviction-befifo`) | Rationale |
 | :--- | :--- | :--- | :--- | :--- |
 | `Configuration` | `fairSharing.preemptionStrategies` | `[LessThanOrEqualToFinalShare, LessThanInitialShare]` | `[LessThanOrEqualToFinalShare]` | Conservative Fair Sharing setting (inactive while all CQ preemption policies are `Never`). |
-| `Cohort/cohort-alpha`, `cohort-beta`, `cohort-gamma` | `spec.fairSharing.weight` | `"0.5"`, `"1"`, `"4"` | `"6"`, `"2.5"`, `"1"` | Aligns cohort weights with offered TPU-second demand (`63.8%` / `25.4%` / `10.9%`). |
+| `Cohort/cohort-alpha`, `cohort-beta`, `cohort-gamma` | `spec.fairSharing.weight` | `"0.5"`, `"1"`, `"4"` | `"6"`, `"2.5"`, `"1"` | Aligns cohort weights with offered TPU-second demand in the `0a082a7` snapshot (`63.8%` / `25.4%` / `10.9%`; current `HEAD` is `55.0%` / `34.3%` / `10.7%`). |
 | All `20` `ClusterQueue`s | `spec.queueingStrategy` | `StrictFIFO` | `BestEffortFIFO` | Eliminates head-of-line blocking behind queued `herojob`s (`0` queues at `P50 = 0%`). |
 | All `20` `ClusterQueue`s | `spec.fairSharing.weight` | `"0.5"` (hero) / `"2"` (non-hero) | `"1"` | Uniform queue weighting. |
 | All `20` `ClusterQueue`s | `spec.preemption.withinClusterQueue` | `LowerPriority` | `Never` | Disables in-queue preemption; eliminates wasted partial runs at the cost of higher `high`-priority wait time. |

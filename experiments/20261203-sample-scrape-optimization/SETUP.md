@@ -13,9 +13,17 @@ Build the unified CLI and source the exact pinned image digests and replay flags
 ```bash
 make build-cli
 source experiments/20261203-sample-scrape-optimization/config/versions.env
-echo "Scenario: ${SCENARIO_PATH} | Speedup: ${SPEEDUP}x | Duration: ${DURATION} | Scrape: ${SCRAPE_INTERVAL}"
+echo "Scenario: ${SCENARIO_PATH} (historical trace commit: ${SCENARIO_TRACE_COMMIT_SHA}) | Speedup: ${SPEEDUP}x | Duration: ${DURATION} | Scrape: ${SCRAPE_INTERVAL}"
 echo "Kueue image: ${UPSTREAM_KUEUE_IMAGE}"
 ```
+
+> [!NOTE]
+> **Exact `2026-12-03` Trace Snapshot (`0a082a7` vs. Current `HEAD`):** The `20+1` chambers reported in this study were evaluated against `testscenarios/sample-scrape/` at commit **`0a082a7`** (`10,485` pods; cohort offered TPU-s demand `63.75% / 25.36% / 10.89%`). Commit `b3152f2` subsequently migrated `internal/scenariogen/samplescrape/` to Go `math/rand/v2`, regenerating current `HEAD` to `10,964` pods and `55.04% / 34.25% / 10.70%` cohort shares (still `4,000` workloads and exact `200.00%` offered TPU load). To reproduce the exact `2026-12-03` trace bit-for-bit without modifying your working tree, extract `0a082a7`'s trace into a temporary directory and point `SCENARIO_PATH` at it:
+> ```bash
+> HIST_SCENARIO="$(mktemp -d)"
+> git archive "${SCENARIO_TRACE_COMMIT_SHA}" testscenarios/sample-scrape | tar -x --strip-components=2 -C "${HIST_SCENARIO}"
+> SCENARIO_PATH="${HIST_SCENARIO}"
+> ```
 
 This is a **pure declarative configuration experiment** — zero lines of upstream Kueue or JobSet Go source code were modified, and no local `./kueue` build or custom image push into `kwok-registry` is required. Pass `--kueue-image "${UPSTREAM_KUEUE_IMAGE}"` to pin the exact immutable `@sha256:` digest evaluated in this study (if you later evaluate a custom Kueue Go patch on top of any option, push it strictly into each chamber's ephemeral in-memory `kwok-registry` using `--kueue-build-dir ./kueue` or `./bin/kueue-optimizer registry` — never to an external remote registry).
 

@@ -54,7 +54,7 @@ Passing `--single-pod` (or `CHAMBER_SINGLE_POD=true`) to `kueue-optimizer testru
 │   ├── dependabot.yml                             # Dependabot update configuration
 │   └── workflows/
 │       ├── ci.yml                                 # Tier 1 CI pipeline (gofmt, go vet, CLI & scraper builds, race unit tests, drift checks & offline Kustomize render)
-│       └── e2e-kind.yml                           # Tier 2 E2E CI pipeline on kind (single-cluster + scraper, mock AdmissionCheck extension & MultiKueue 1+2)
+│       └── e2e-kind.yml                           # Tier 2 E2E CI pipeline on kind (single-cluster + Deployment + scraper + mock extension, A/B FIFO/preemption/Fair Sharing pairs & MultiKueue 1+2)
 ├── .gitignore                                     # Ignore rules (local checkouts, PKI, kubeconfigs, bin/, my-experiments/*, my-scrapes/*)
 ├── AGENTS.md                                      # Repository engineering & AI agent instructions
 ├── DETAILS.md                                     # Architecture, directory structure, prerequisites & manual CLI reference
@@ -81,8 +81,9 @@ Passing `--single-pod` (or `CHAMBER_SINGLE_POD=true`) to `kueue-optimizer testru
 │       ├── cmd_gen_scenarios.go                   # gen-scenarios subcommand (sample-scrape, self-tests, self-tests-multikueue)
 │       ├── cmd_apply_option.go                    # apply-option subcommand (merges staged option YAML onto baseline infra.json)
 │       ├── cmd_upstream_manifests.go              # upstream-manifests subcommand (used by deploy/scripts/generate.sh & make set-namespace)
-│       ├── cmd_verify.go                          # verify subcommand (offline kustomize & scraper-manifests checks)
+│       ├── cmd_verify.go                          # verify subcommand (offline kustomize & scraper-manifests checks, self-test & e2e-* router)
 │       ├── cmd_verify_e2e.go                      # verify e2e-* checks (e2e-st02, e2e-st96, e2e-ext-st96, e2e-mk01)
+│       ├── cmd_verify_selftest.go                 # verify self-test & verify self-test-pair subcommands (all 131 scenarios & 25 A/B pairs)
 │       ├── cli_test.go                            # CLI subcommand dispatch & flag unit tests
 │       └── cli_fixes_test.go                      # CLI regression tests (signal handling, broken pipe, registry status, apply-option)
 ├── pkg/                                           # Core Go packages for chamber orchestration, scenario replay & metrics
@@ -93,11 +94,12 @@ Passing `--single-pod` (or `CHAMBER_SINGLE_POD=true`) to `kueue-optimizer testru
 │   ├── scenarioreadme/                            # Scenario analysis, histograms & auto-generated Markdown README.md renderers
 │   └── runner/                                    # Scenario validation, single/MultiKueue loaders, t0 bootstrap (with wide-cluster scaled timeouts & dangling-LQ tolerance), controller config, steady-state pprof capture (pprof.go), cluster-scraper control, terminal outlines & SharedInformer-backed timed replay engines
 ├── internal/
-│   └── scenariogen/                               # Deterministic Go scenario suite generators (invoked via kueue-optimizer gen-scenarios)
-│       ├── common/                                # Shared deterministic node, configuration, timestamp & JSONL builders
-│       ├── samplescrape/                          # Generator & --check verifier for testscenarios/sample-scrape/ (320-node TPU v7x benchmark)
-│       ├── selftests/                             # Generator & --check verifier for the 101-scenario single-cluster self-test suite (st01–st101)
-│       └── multikueue/                            # Generator & --check verifier for the 30-scenario MultiKueue self-test suite (mk01–mk30)
+│   ├── scenariogen/                               # Deterministic Go scenario suite generators (invoked via kueue-optimizer gen-scenarios)
+│   │   ├── common/                                # Shared deterministic node, configuration, timestamp & JSONL builders
+│   │   ├── samplescrape/                          # Generator & --check verifier for testscenarios/sample-scrape/ (320-node TPU v7x benchmark)
+│   │   ├── selftests/                             # Generator & --check verifier for the 101-scenario single-cluster self-test suite (st01–st101)
+│   │   └── multikueue/                            # Generator & --check verifier for the 30-scenario MultiKueue self-test suite (mk01–mk30)
+│   └── selftestverify/                            # Deterministic machine-checkable expectations & evaluators for all 131 self-test scenarios (st01–st101, mk01–mk30) and 25 A/B pairs
 ├── deploy/                                        # Chamber Kustomize manifests & upstream manifest refresh helper
 │   ├── kustomization.yaml                         # Default entrypoint (namespace: kueue-optimizer-chamber-01 + sample queues)
 │   ├── base/                                      # Core multi-pod control-plane manifests, tuned configs (incl. kube-scheduler-config.yaml) & bootstrap CRDs
