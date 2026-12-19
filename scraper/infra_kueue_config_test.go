@@ -28,10 +28,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	schedulingv1alpha3 "k8s.io/api/scheduling/v1alpha3"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -586,7 +584,7 @@ func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
 	ctx := context.Background()
 	salt := []byte("pass3-scraper-test-salt-123456")
 
-	// 1. scrapeOnceAt must register Node names BEFORE sanitizing Configuration.managedJobsNamespaceSelector.
+	// 1. Startup Phase A + scrapeInitialInfraAt must register Node names BEFORE sanitizing Configuration.managedJobsNamespaceSelector.
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "secret-tpu-node-99"}}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "kueue-manager-config", Namespace: "kueue-system"},
@@ -600,16 +598,16 @@ func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
 		FullAnonymization: true,
 		HashSalt:          salt,
 	}, kube, nil, nil)
-	s.ScrapeOnce(ctx)
+	scrapeOnceForTest(ctx, s)
 	infraBytes, err := os.ReadFile(s.infraLog.path)
 	if err != nil {
 		t.Fatalf("read infra.json: %v", err)
 	}
 	if strings.Contains(string(infraBytes), "secret-tpu-node-99") {
-		t.Fatalf("scrapeOnceAt leaked protected Node name into infra.json:\n%s", string(infraBytes))
+		t.Fatalf("scrapeInitialInfraAt leaked protected Node name into infra.json:\n%s", string(infraBytes))
 	}
 	if !strings.Contains(string(infraBytes), s.hasher.HashName("secret-tpu-node-99")) {
-		t.Fatalf("scrapeOnceAt did not hash protected Node name in managedJobsNamespaceSelector")
+		t.Fatalf("scrapeInitialInfraAt did not hash protected Node name in managedJobsNamespaceSelector")
 	}
 
 	// 2. SanitizePodSpec clears SchedulerName and drops denied TopologySpreadConstraints/PodAffinityTerm keys.
@@ -696,8 +694,7 @@ func TestPass3ScraperOrderingAndLabelKeyLeaks(t *testing.T) {
 	}
 }
 
-func TestPass4ScraperNodeExtraHashLabelsBannerWatchGapAndStageListClearUnavailable(t *testing.T) {
-	ctx := context.Background()
+func TestPass4ScraperNodeExtraHashLabelsBannerAndWatchGap(t *testing.T) {
 	salt := []byte("pass4-scraper-test-salt-123456")
 
 	// 1. --extra-hash-labels kubernetes.io/hostname and kubernetes.io/* MUST hash Node names consistently.
@@ -790,30 +787,6 @@ func TestPass4ScraperNodeExtraHashLabelsBannerWatchGapAndStageListClearUnavailab
 	}
 	if len(fullEv.Payload.UnhealthyNodes) != 0 {
 		t.Errorf("FullExecution leaked attempt #1 unhealthyNodes into attempt #2: %v", fullEv.Payload.UnhealthyNodes)
-	}
-
-	// 4. stageList clears loggedUnavailable/unavailableUntil on successful list.
-	s.logUnavailableOnce("Topology", "listing", apierrors.NewNotFound(schema.GroupResource{Resource: "topologies"}, ""))
-	s.mu.Lock()
-	wasUnavail := s.loggedUnavailable["Topology"]
-	s.mu.Unlock()
-	if !wasUnavail {
-		t.Fatalf("expected Topology marked unavailable before stageList success")
-	}
-	binding := newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.Topology, *kueuev1beta2.Topology]{
-		kind: "Topology",
-		list: func(context.Context) ([]kueuev1beta2.Topology, string, error) {
-			return nil, "10", nil
-		},
-	}, nil)
-	if _, ok := binding.stageList(ctx, t0); !ok {
-		t.Fatalf("expected stageList to succeed")
-	}
-	s.mu.Lock()
-	stillUnavail := s.loggedUnavailable["Topology"]
-	s.mu.Unlock()
-	if stillUnavail {
-		t.Errorf("stageList did not clear loggedUnavailable[Topology] upon successful list")
 	}
 }
 

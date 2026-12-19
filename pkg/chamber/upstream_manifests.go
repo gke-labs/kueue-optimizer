@@ -304,7 +304,7 @@ func UpdateKWOKHeartbeat(stagesPath, upstreamHeartbeatYAML string) error {
 	var outChunks []string
 	replaced := false
 	for idx, chunk := range rawChunks {
-		docs, _ := parseYAMLDocsStrict(chunk)
+		docs, _ := schema.ParseYAMLUnstructured(chunk)
 		if len(docs) == 1 && isHeartbeatStageDoc(docs[0]) {
 			if !replaced {
 				prefix := LeadingYAMLHeader(chunk)
@@ -330,7 +330,7 @@ func UpdateKWOKHeartbeat(stagesPath, upstreamHeartbeatYAML string) error {
 	if !replaced {
 		insertIdx := len(outChunks)
 		for i, chunk := range outChunks {
-			docs, _ := parseYAMLDocsStrict(chunk)
+			docs, _ := schema.ParseYAMLUnstructured(chunk)
 			if len(docs) == 1 && docs[0].GetKind() == "Stage" && docs[0].GetName() == "node-initialize" {
 				insertIdx = i + 1
 				break

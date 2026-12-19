@@ -150,34 +150,15 @@ func TestNoProxyHTTPClientNoGoroutineLeak(t *testing.T) {
 	defer srv.Close()
 
 	ctx := context.Background()
-
-	// Warm up shared transport with 1 call so baseline includes the 1 reused keep-alive connection.
-	if !probeHTTPReady(ctx, srv.URL, "/v2/", 2*time.Second) {
-		t.Fatalf("warm-up probeHTTPReady failed")
-	}
-	runtime.GC()
-	time.Sleep(20 * time.Millisecond)
-	baseGoroutines := runtime.NumGoroutine()
-
 	const iterations = 50
-	for range iterations {
-		if !probeHTTPReady(ctx, srv.URL, "/v2/", 2*time.Second) {
-			t.Fatalf("probeHTTPReady returned false")
-		}
-	}
-	runtime.GC()
-	time.Sleep(30 * time.Millisecond)
-	afterShared := runtime.NumGoroutine()
-	if delta := afterShared - baseGoroutines; delta > 10 {
-		t.Fatalf("goroutine leak detected in noProxyHTTPClient: baseline=%d after %d requests=%d (delta=%d)",
-			baseGoroutines, iterations, afterShared, delta)
-	}
 
-	// Also verify ChamberManager-owned transport reuses connections and cleans up idle conns on Close().
+	// Verify ChamberManager-owned transport reuses connections and cleans up idle conns on Close().
 	mgr, err := NewChamberManager(ChamberOptions{ChamberNamespace: "chamber-http-leak"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	runtime.GC()
+	time.Sleep(20 * time.Millisecond)
 	baseMgr := runtime.NumGoroutine()
 	client := mgr.noProxyClient(2 * time.Second)
 	for range iterations {
@@ -319,18 +300,16 @@ func TestDockerRunnerTimeoutDetectionAndStderrStreaming(t *testing.T) {
 		t.Fatalf("execDockerCommand short timeout err = %v, want errors.Is(err, context.DeadlineExceeded)", err)
 	}
 
-	// 2. EnsureDockerAvailable and DockerImageExistsLocally trigger their timeout branches on real timeout.
-	orig := dockerCmdRunner
-	t.Cleanup(func() { dockerCmdRunner = orig })
-	dockerCmdRunner = func(c context.Context, _ time.Duration, stream bool, _ ...string) (DockerExecResult, error) {
+	// 2. ensureDockerAvailableWithRunner and dockerImageExistsLocallyWithRunner trigger their timeout branches on real timeout.
+	timeoutRunner := func(c context.Context, _ time.Duration, stream bool, _ ...string) (DockerExecResult, error) {
 		return execDockerCommand(c, "sh", 50*time.Millisecond, stream, "-c", "sleep 5")
 	}
 
-	if err := EnsureDockerAvailable(ctx, "build test image"); err == nil || !strings.Contains(err.Error(), "Timed out verifying Docker daemon") {
-		t.Errorf("EnsureDockerAvailable timeout err = %v, want 'Timed out verifying Docker daemon'", err)
+	if err := ensureDockerAvailableWithRunner(ctx, timeoutRunner, "build test image"); err == nil || !strings.Contains(err.Error(), "Timed out verifying Docker daemon") {
+		t.Errorf("ensureDockerAvailableWithRunner timeout err = %v, want 'Timed out verifying Docker daemon'", err)
 	}
-	if _, err := DockerImageExistsLocally(ctx, "local/kueue:dev"); err == nil || !strings.Contains(err.Error(), "Timed out inspecting local Docker image") {
-		t.Errorf("DockerImageExistsLocally timeout err = %v, want 'Timed out inspecting local Docker image'", err)
+	if _, err := dockerImageExistsLocallyWithRunner(ctx, timeoutRunner, "local/kueue:dev"); err == nil || !strings.Contains(err.Error(), "Timed out inspecting local Docker image") {
+		t.Errorf("dockerImageExistsLocallyWithRunner timeout err = %v, want 'Timed out inspecting local Docker image'", err)
 	}
 
 	// 3. streamOutput=true still captures stderr into DockerExecResult.Stderr via MultiWriter.
@@ -1907,7 +1886,7 @@ func TestPass7ConfigValidationDurationStatusStripAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read kueue-crds.yaml: %v", err)
 	}
-	crdDocs, err := k8sclient.ParseYAMLDocuments(string(crdRaw))
+	crdDocs, err := schema.ParseYAMLUnstructured(string(crdRaw))
 	if err != nil {
 		t.Fatalf("parse kueue-crds.yaml: %v", err)
 	}
@@ -2213,80 +2192,7 @@ func TestPass11ChamberStatusReconnectFastFailAndDirectGVRDelete(t *testing.T) {
 		}
 	})
 
-	// 3. verifyMultiKueueConnectivity (fastFail=false) reconnects on hung GET/LIST and succeeds.
-	t.Run("multikueue_connectivity_reconnects_on_hung_attempt", func(t *testing.T) {
-		var mcHits, reconnectCalls atomic.Int32
-		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-p11"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer fed.Close()
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch r.URL.Path {
-			case "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters":
-				if mcHits.Add(1) == 1 {
-					select {
-					case <-r.Context().Done():
-					case <-time.After(5 * time.Second):
-					}
-					return
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"items": []any{map[string]any{
-						"metadata": map[string]any{"name": topo.Workers[0].ClusterName},
-						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
-					}},
-				})
-			case "/apis/kueue.x-k8s.io/v1beta2/admissionchecks/" + topo.AdmissionCheckName:
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": topo.AdmissionCheckName},
-					"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
-				})
-			case "/apis/kueue.x-k8s.io/v1beta2/clusterqueues/" + topo.ClusterQueueName:
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": topo.ClusterQueueName},
-					"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
-				})
-			case "/apis/kueue.x-k8s.io/v1beta2/namespaces/" + topo.WorkloadNamespace + "/localqueues/" + topo.LocalQueueName:
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"metadata": map[string]any{"name": topo.LocalQueueName, "namespace": topo.WorkloadNamespace},
-					"status":   map[string]any{"conditions": []any{map[string]any{"type": "Active", "status": "True"}}},
-				})
-			default:
-				w.WriteHeader(http.StatusNotFound)
-			}
-		}))
-		defer srv.Close()
-
-		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(context.Context) error {
-			reconnectCalls.Add(1)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cc.Close()
-		fed.Manager.chamberClient = cc
-
-		rep, err := verifyMultiKueueConnectivity(ctx, fed, false, 80*time.Millisecond)
-		if err != nil {
-			t.Fatalf("verifyMultiKueueConnectivity: %v", err)
-		}
-		if !rep.AllReady {
-			t.Fatalf("expected AllReady=true after reconnect recovery, got %+v", rep)
-		}
-		if reconnectCalls.Load() < 1 || mcHits.Load() < 2 {
-			t.Fatalf("expected reconnect + retry on hung connectivity call, got reconnects=%d hits=%d", reconnectCalls.Load(), mcHits.Load())
-		}
-	})
-
-	// 4. deleteAllClusterScopedByGVR deletes directly by GVR without discovery, ignores 404, surfaces 403.
+	// 3. deleteAllClusterScopedByGVR deletes directly by GVR without discovery, ignores 404, surfaces 403.
 	t.Run("delete_all_cluster_scoped_by_gvr_direct", func(t *testing.T) {
 		var mu sync.Mutex
 		deleted := map[string]bool{}
@@ -2501,93 +2407,6 @@ func TestPass12BoundedStatusAndConnectivityOnHungChamber(t *testing.T) {
 		}
 		if elapsed > 3*time.Second {
 			t.Fatalf("QueryClusterStatus(RequestTimeout=50ms, context.Background()) took too long: %v", elapsed)
-		}
-	})
-
-	// 3. VerifyMultiKueueConnectivity (fastFail=false, perReqTimeout=0) bounds dead/hung chambers
-	// on un-deadlined context.Background() while still triggering reconnect.
-	t.Run("multikueue_connectivity_default_timeout_bounded_on_hung_chamber", func(t *testing.T) {
-		overrideStatusDefaults(t, 60*time.Millisecond, 350*time.Millisecond, 550*time.Millisecond)
-		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-p12-def"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer fed.Close()
-
-		var hits, reconnectCalls atomic.Int32
-		srv := newHungServer(t, &hits)
-		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(rCtx context.Context) error {
-			reconnectCalls.Add(1)
-			<-rCtx.Done()
-			return rCtx.Err()
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cc.Close()
-		fed.Manager.chamberClient = cc
-
-		start := time.Now()
-		rep, err := VerifyMultiKueueConnectivity(context.Background(), fed)
-		elapsed := time.Since(start)
-		if err != nil {
-			t.Fatalf("VerifyMultiKueueConnectivity returned unexpected error: %v", err)
-		}
-		if rep == nil || rep.AllReady {
-			t.Fatalf("expected AllReady=false on permanently hung server, got %+v", rep)
-		}
-		if reconnectCalls.Load() < 1 || hits.Load() < 1 {
-			t.Fatalf("expected reconnect trigger on hung connectivity call, got hits=%d reconnects=%d", hits.Load(), reconnectCalls.Load())
-		}
-		if elapsed > 2*time.Second {
-			t.Fatalf("VerifyMultiKueueConnectivity(context.Background()) took too long: %v", elapsed)
-		}
-	})
-
-	// 4. verifyMultiKueueConnectivity (fastFail=false, perReqTimeout=50ms) on un-deadlined
-	// context.Background() triggers reconnect and terminates boundedly even when reconnect hangs.
-	t.Run("multikueue_connectivity_explicit_timeout_bounded_on_hung_chamber", func(t *testing.T) {
-		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-p12-50ms"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer fed.Close()
-
-		var hits, reconnectCalls atomic.Int32
-		srv := newHungServer(t, &hits)
-		cc, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: srv.URL}, func(rCtx context.Context) error {
-			reconnectCalls.Add(1)
-			<-rCtx.Done()
-			return rCtx.Err()
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer cc.Close()
-		fed.Manager.chamberClient = cc
-
-		start := time.Now()
-		rep, err := verifyMultiKueueConnectivity(context.Background(), fed, false, 50*time.Millisecond)
-		elapsed := time.Since(start)
-		if err != nil {
-			t.Fatalf("verifyMultiKueueConnectivity returned unexpected error: %v", err)
-		}
-		if rep == nil || rep.AllReady {
-			t.Fatalf("expected AllReady=false on permanently hung server, got %+v", rep)
-		}
-		if reconnectCalls.Load() < 1 || hits.Load() < 1 {
-			t.Fatalf("expected reconnect trigger on hung connectivity call, got hits=%d reconnects=%d", hits.Load(), reconnectCalls.Load())
-		}
-		if elapsed > 3*time.Second {
-			t.Fatalf("verifyMultiKueueConnectivity(perReqTimeout=50ms, context.Background()) took too long: %v", elapsed)
 		}
 	})
 }

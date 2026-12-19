@@ -308,7 +308,7 @@ func ApplyScenarioQueuesAndWait(
 			it := &cqList.Items[i]
 			cqByN[it.Name] = it
 		}
-		for _, cqN := range sortedMapKeys(cqNames) {
+		for _, cqN := range schema.SortedKeys(cqNames) {
 			obj := cqByN[cqN]
 			if obj == nil {
 				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: missing", cqN))

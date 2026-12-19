@@ -682,9 +682,9 @@ func TestCaptureClusterSaturationSnapshotFallbackAndError(t *testing.T) {
 		{Epoch: 10.0, Capacity: map[string]float64{"cpu": 8}},
 	}
 
-	snap := c.CaptureClusterSaturationSnapshot(context.Background(), 1234.5, true, 5*time.Second, retired, timeline)
-	if snap == nil {
-		t.Fatal("expected non-nil saturation snapshot via v1beta1 fallback")
+	snap, err := c.CaptureClusterSaturationSnapshotWithError(context.Background(), 1234.5, true, 5*time.Second, retired, timeline)
+	if err != nil || snap == nil {
+		t.Fatalf("expected non-nil saturation snapshot via v1beta1 fallback: snap=%v err=%v", snap, err)
 	}
 	if snap.CapturedAtEpoch != 1234.5 {
 		t.Fatalf("capturedAtEpoch = %v, want 1234.5", snap.CapturedAtEpoch)
@@ -714,15 +714,15 @@ func TestCaptureClusterSaturationSnapshotFallbackAndError(t *testing.T) {
 	}
 
 	// Single-point timeline is omitted.
-	snapSingle := c.CaptureClusterSaturationSnapshot(context.Background(), 1234.5, false, 5*time.Second, nil, timeline[:1])
-	if snapSingle == nil || len(snapSingle.NodeCapacityTimeline) != 0 {
-		t.Fatalf("expected single-point timeline omitted, got %+v", snapSingle)
+	snapSingle, err := c.CaptureClusterSaturationSnapshotWithError(context.Background(), 1234.5, false, 5*time.Second, nil, timeline[:1])
+	if err != nil || snapSingle == nil || len(snapSingle.NodeCapacityTimeline) != 0 {
+		t.Fatalf("expected single-point timeline omitted, got snap=%+v err=%v", snapSingle, err)
 	}
 
-	// Any non-200 response returns nil.
+	// Any non-200 response returns an error and nil snapshot.
 	failNodes.Store(true)
-	if got := c.CaptureClusterSaturationSnapshot(context.Background(), 1234.5, true, 5*time.Second, nil, nil); got != nil {
-		t.Fatalf("expected nil snapshot on non-200 nodes response, got %+v", got)
+	if got, err := c.CaptureClusterSaturationSnapshotWithError(context.Background(), 1234.5, true, 5*time.Second, nil, nil); err == nil || got != nil {
+		t.Fatalf("expected error and nil snapshot on non-200 nodes response, got snap=%+v err=%v", got, err)
 	}
 }
 

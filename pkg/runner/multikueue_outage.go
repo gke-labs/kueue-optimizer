@@ -330,7 +330,12 @@ func simulateWorkerClusterOutage(
 
 	if !wasOffline {
 		if client := wMgr.ChamberClient(); client != nil {
-			if snap := client.CaptureClusterSaturationSnapshot(ctx, outageEpoch, true, 10*time.Second, nil, timelineCopy); snap != nil {
+			snap, snapErr := client.CaptureClusterSaturationSnapshotWithError(ctx, outageEpoch, true, 10*time.Second, nil, timelineCopy)
+			if snapErr != nil {
+				if errOut != nil {
+					fmt.Fprintf(errOut, "  ! [t=%.2fs wall] WARNING: failed to capture pre-outage snapshot for worker '%s': %v\n", wallElapsed, clusterName, snapErr)
+				}
+			} else if snap != nil {
 				if snap.CapturedAtEpoch == 0 && outageEpoch != 0 {
 					snap.CapturedAtEpoch = outageEpoch
 				}

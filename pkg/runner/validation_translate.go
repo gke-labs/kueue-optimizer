@@ -415,49 +415,45 @@ func parseBoundedLWSReplicas(raw any, ns, name string, def int) (int, error) {
 	if raw == nil {
 		return def, nil
 	}
-	switch v := raw.(type) {
-	case float32:
-		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
-			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies non-finite replicas=%v", ns, name, raw)
-		}
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies non-finite replicas=%v", ns, name, raw)
-		}
-	case json.Number:
-		if _, err := v.Int64(); err != nil {
-			f, fErr := v.Float64()
-			if errors.Is(fErr, strconv.ErrRange) || (fErr == nil && (math.IsNaN(f) || math.IsInf(f, 0))) {
-				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range or non-finite replicas=%q", ns, name, v)
-			}
-			if fErr == nil && f > float64(MaxLeaderWorkerSetReplicas) {
-				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%v, exceeding maximum supported expansion of %d", ns, name, raw, MaxLeaderWorkerSetReplicas)
-			}
-		}
-	case string:
-		trimmed := strings.TrimSpace(v)
-		if n, err := strconv.Atoi(trimmed); err == nil {
-			if n > MaxLeaderWorkerSetReplicas {
-				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%d, exceeding maximum supported expansion of %d", ns, name, n, MaxLeaderWorkerSetReplicas)
-			}
-			return max(0, n), nil
-		} else if errors.Is(err, strconv.ErrRange) {
-			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range replicas=%q", ns, name, v)
-		}
-		if f, err := strconv.ParseFloat(trimmed, 64); errors.Is(err, strconv.ErrRange) || (err == nil && (math.IsNaN(f) || math.IsInf(f, 0))) {
-			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range or non-finite replicas=%q", ns, name, v)
-		} else if err == nil && f > float64(MaxLeaderWorkerSetReplicas) {
-			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%q, exceeding maximum supported expansion of %d", ns, name, v, MaxLeaderWorkerSetReplicas)
-		}
-	}
+	var (
+		exact              int
+		hasExact, hasFloat bool
+		f                  float64
+	)
 	if n, ok := schema.AsIntExact(raw); ok {
-		if n > MaxLeaderWorkerSetReplicas {
-			return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%d, exceeding maximum supported expansion of %d", ns, name, n, MaxLeaderWorkerSetReplicas)
+		exact, hasExact, f, hasFloat = n, true, float64(n), true
+	} else {
+		switch v := raw.(type) {
+		case float32:
+			f, hasFloat = float64(v), true
+		case float64:
+			f, hasFloat = v, true
+		case json.Number, string:
+			s := strings.TrimSpace(fmt.Sprint(v))
+			n, err := strconv.Atoi(s)
+			if err == nil {
+				exact, hasExact, f, hasFloat = n, true, float64(n), true
+				break
+			}
+			if !errors.Is(err, strconv.ErrRange) {
+				f, err = strconv.ParseFloat(s, 64)
+				hasFloat = err == nil
+			}
+			if errors.Is(err, strconv.ErrRange) {
+				return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies out-of-range replicas=%q", ns, name, s)
+			}
+		default:
+			f, hasFloat = schema.AsFloat64(raw)
 		}
-		return max(0, n), nil
 	}
-	if f, ok := schema.AsFloat64(raw); ok && f > float64(MaxLeaderWorkerSetReplicas) {
+	if hasFloat && (math.IsNaN(f) || math.IsInf(f, 0)) {
+		return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies non-finite replicas=%v", ns, name, raw)
+	}
+	if hasFloat && f > float64(MaxLeaderWorkerSetReplicas) {
 		return 0, fmt.Errorf("LeaderWorkerSet %s/%s specifies replicas=%v, exceeding maximum supported expansion of %d", ns, name, raw, MaxLeaderWorkerSetReplicas)
+	}
+	if hasExact {
+		return max(0, exact), nil
 	}
 	return def, nil
 }

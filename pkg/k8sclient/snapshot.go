@@ -399,24 +399,6 @@ func UnmarshalClusterSnapshot(data []byte) (*ClusterSnapshot, error) {
 	return &snap, nil
 }
 
-// CaptureClusterSaturationSnapshot captures exact Node capacities, Kueue Workloads
-// (falling back from v1beta2 to v1beta1 only on HTTP 404), Pod phases, and WorkloadPriorityClass
-// values. Returns nil on any error.
-func (c *ChamberClient) CaptureClusterSaturationSnapshot(
-	ctx context.Context,
-	evalEpoch float64,
-	fastFail bool,
-	timeout time.Duration,
-	retiredServing []kueuev1beta2.Workload,
-	nodeTimeline []NodeCapacityPoint,
-) *ClusterSnapshot {
-	snap, err := c.CaptureClusterSaturationSnapshotWithError(ctx, evalEpoch, fastFail, timeout, retiredServing, nodeTimeline)
-	if err != nil {
-		return nil
-	}
-	return snap
-}
-
 // CaptureClusterSaturationSnapshotWithError captures exact Node capacities, Kueue Workloads
 // (falling back from v1beta2 to v1beta1 only on HTTP 404), Pod phases, and WorkloadPriorityClass
 // numeric values using typed client-go, Kueue, and dynamic clients, returning any error.

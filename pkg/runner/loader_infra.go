@@ -190,7 +190,7 @@ func parseInfraResources(
 		if !schema.ContractEventTypes[evType] {
 			return nil, fmt.Errorf(
 				"%s event #%d: disallowed infra eventType %q; allowed: %v.",
-				infFile, idx, evType, sortedMapKeys(schema.ContractEventTypes),
+				infFile, idx, evType, schema.SortedKeys(schema.ContractEventTypes),
 			)
 		}
 		evEpoch := infraEventEpochs[idx]

@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 
@@ -234,7 +235,7 @@ func reconcileMultiKueueTypedSnapshots(
 	if mgrTypedSnap != nil {
 		for i := range mgrTypedSnap.Workloads {
 			wl := &mgrTypedSnap.Workloads[i]
-			ns := defaultNamespace(wl.Namespace)
+			ns := cmp.Or(wl.Namespace, schema.DefaultNamespace)
 			if schema.SatSystemNamespaces[ns] {
 				continue
 			}
@@ -298,7 +299,7 @@ func reconcileMultiKueueTypedSnapshots(
 				if origin == "" || wWL.Name == "" {
 					continue
 				}
-				wNS := defaultNamespace(wWL.Namespace)
+				wNS := cmp.Or(wWL.Namespace, schema.DefaultNamespace)
 				okey := originKey{origin: origin, ns: wNS, name: wWL.Name}
 				rank := mkOriginCopyRankTyped(wWL, wIsStale)
 				if prev, exists := mkOriginOwner[okey]; !exists || rank > prev.rank {
@@ -341,7 +342,7 @@ func reconcileMultiKueueTypedSnapshots(
 		var pods []corev1.Pod
 		if isWorkerStale {
 			for i := range rawPods {
-				if defaultNamespace(rawPods[i].Namespace) != schema.ChamberInfraNamespace {
+				if cmp.Or(rawPods[i].Namespace, schema.DefaultNamespace) != schema.ChamberInfraNamespace {
 					pods = append(pods, rawPods[i])
 				}
 			}
@@ -353,7 +354,7 @@ func reconcileMultiKueueTypedSnapshots(
 		liveKeys := make(map[NamespacedKey]struct{})
 		for i := range rawLiveWls {
 			wWL := &rawLiveWls[i]
-			wNS := defaultNamespace(wWL.Namespace)
+			wNS := cmp.Or(wWL.Namespace, schema.DefaultNamespace)
 			wKey := NamespacedKey{Namespace: wNS, Name: wWL.Name}
 
 			var mWL *kueuev1beta2.Workload
@@ -389,7 +390,7 @@ func reconcileMultiKueueTypedSnapshots(
 		supplemented := 0
 		for _, mWL := range mgrByWorker[wName] {
 			mKey := NamespacedKey{
-				Namespace: defaultNamespace(mWL.Namespace),
+				Namespace: cmp.Or(mWL.Namespace, schema.DefaultNamespace),
 				Name:      mWL.Name,
 			}
 			if _, exists := liveKeys[mKey]; !exists {

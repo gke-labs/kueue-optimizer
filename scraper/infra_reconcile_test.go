@@ -340,7 +340,7 @@ func TestReconcileInfraKindAtPreservesPrevRVOnZeroListRVTombstone(t *testing.T) 
 	}
 }
 
-func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
+func TestPR28R2DeletedInfraTombstoneAndPeriodicSkipping(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	// 1. Watch-deleted MultiKueueCluster must NOT be resurrected by a stale concurrent List(),
@@ -355,7 +355,7 @@ func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
 	s.handleInfraObjectWatchEventAt(watch.Added, "MultiKueueCluster", "worker-02", "worker-02", "", pl100, t0)
 	s.handleInfraObjectWatchEventAt(watch.Deleted, "MultiKueueCluster", "worker-02", "worker-02", "", mkPayload("worker-02", "101"), t0.Add(50*time.Millisecond))
 
-	// Stale ScrapeOnce List started at t0 (before deletion) returns worker-02 at RV=100.
+	// Stale List started at t0 (before deletion) returns worker-02 at RV=100.
 	s.reconcileInfraKindAt("MultiKueueCluster", t0, t0, 100, map[string]cachedObject{
 		"worker-02": {name: "worker-02", digest: canonicalDigest(pl100), resourceVersion: "100", observedAt: t0, payload: pl100},
 	})
@@ -373,7 +373,7 @@ func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
 		t.Fatalf("expected [New, Deleted, New] without resurrection or duplicate Deleted, got:\n%s", dumpEvents(t, evs))
 	}
 
-	// 2. ScrapeOnce-deleted Node (listRV=201) followed by late watch.Deleted(RV=201) must emit only ONE EventDeleted.
+	// 2. List-deleted Node (listRV=201) followed by late watch.Deleted(RV=201) must emit only ONE EventDeleted.
 	sNode := newTestScraper(t, Config{}, nil, nil, nil)
 	sNode.handleNodeWatchEventAt(watch.Added, testNode("node-a", withNodeRV("200")), t0)
 	sNode.reconcileInfraKindAt("Node", t0.Add(time.Second), t0.Add(time.Second), 201, map[string]cachedObject{})
@@ -383,33 +383,35 @@ func TestPR28R2DeletedInfraTombstoneAndScrapeOnceSkipping(t *testing.T) {
 		t.Fatalf("expected [New, Deleted] without duplicate watch.Deleted, got:\n%s", dumpEvents(t, nodeEvs))
 	}
 
-	// 3. ScrapeOnce skips active healthy watched kinds AND respects watchUnavailableBackoff on 403/404.
-	kubeClient := kubefake.NewSimpleClientset(testNode("n-0"))
+	// 3. scrapePeriodicOnly skips active healthy watched kinds, never re-lists watched-only kinds,
+	//    AND respects watchUnavailableBackoff on 403/404.
+	kubeClient := kubefake.NewSimpleClientset(testNode("n-0"), testNS("ns-0"))
 	kueueClient := kueuefake.NewSimpleClientset(testCQ("cq-0"))
-	var cohortLists int
-	kueueClient.PrependReactor("list", "cohorts", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		cohortLists++
-		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "cohorts"}, "")
+	var rcLists int
+	kubeClient.PrependReactor("list", "runtimeclasses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		rcLists++
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "node.k8s.io", Resource: "runtimeclasses"}, "")
 	})
 	sSkip := newTestScraper(t, Config{DisableKueueConfig: true}, kubeClient, kueueClient, nil)
+	sSkip.setWatchActive("Namespace", true)
 	sSkip.setWatchActive("Node", true)
 	sSkip.setWatchActive("ClusterQueue", true)
 	sSkip.setWatchActive("Pod", true)
-	sSkip.ScrapeOnce(context.Background())
-	sSkip.ScrapeOnce(context.Background())
+	sSkip.scrapePeriodicOnly(context.Background(), t0)
+	sSkip.scrapePeriodicOnly(context.Background(), t0.Add(time.Second))
 
 	for _, a := range kubeClient.Actions() {
-		if a.GetVerb() == "list" && (a.GetResource().Resource == "nodes" || a.GetResource().Resource == "pods") {
-			t.Errorf("expected ScrapeOnce to skip actively watched %s, saw action %+v", a.GetResource().Resource, a)
+		if a.GetVerb() == "list" && (a.GetResource().Resource == "namespaces" || a.GetResource().Resource == "nodes" || a.GetResource().Resource == "pods") {
+			t.Errorf("expected scrapePeriodicOnly to skip actively watched %s, saw action %+v", a.GetResource().Resource, a)
 		}
 	}
 	for _, a := range kueueClient.Actions() {
 		if a.GetVerb() == "list" && a.GetResource().Resource == "clusterqueues" {
-			t.Errorf("expected ScrapeOnce to skip actively watched clusterqueues, saw action %+v", a)
+			t.Errorf("expected scrapePeriodicOnly to skip actively watched clusterqueues, saw action %+v", a)
 		}
 	}
-	if cohortLists != 1 {
-		t.Errorf("expected 404 Cohort list to be backed off after 1st ScrapeOnce, got %d list calls", cohortLists)
+	if rcLists != 1 {
+		t.Errorf("expected 404 RuntimeClass list to be backed off after 1st scrapePeriodicOnly, got %d list calls", rcLists)
 	}
 }
 

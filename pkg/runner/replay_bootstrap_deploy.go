@@ -69,7 +69,7 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wl 
 		if len(cands) == 0 {
 			return ""
 		}
-		sortedCands := sortedMapKeys(cands)
+		sortedCands := schema.SortedKeys(cands)
 		if node != nil {
 			for _, fn := range sortedCands {
 				if nodeMatchesFlavor(node, idep.FlavorsByName[fn]) {
@@ -192,7 +192,7 @@ func BootstrapInitialDeployments(
 		return nil
 	}
 
-	namespaces := sortedMapKeys(nsSet)
+	namespaces := schema.SortedKeys(nsSet)
 	type podWLPair struct {
 		podName string
 		wl      *kueuev1beta2.Workload

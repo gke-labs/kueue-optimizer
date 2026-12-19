@@ -504,10 +504,6 @@ func waitForScraperT0Barrier(
 				counts["ClusterQueue"] >= expectedByKind["ClusterQueue"] &&
 				counts["MultiKueueCluster"] >= expectedByKind["MultiKueueCluster"]
 			if (!allZeroExpected || totalEvents > 0) && countsMet {
-				if handle.ReadyFile == "" {
-					time.Sleep(250 * time.Millisecond)
-					return nil
-				}
 				if time.Since(lastGrowth) >= jsonlFallbackQuiescence {
 					return nil
 				}

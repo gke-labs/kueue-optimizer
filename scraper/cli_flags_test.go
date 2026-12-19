@@ -194,7 +194,7 @@ func TestScraperUsesNoopHasherWhenHashNamesDisabled(t *testing.T) {
 		},
 	}
 	scraper := newTestScraper(t, Config{HashNames: false}, kubefake.NewSimpleClientset(ns), nil, nil)
-	scraper.ScrapeOnce(context.Background())
+	scrapeOnceForTest(context.Background(), scraper)
 
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{

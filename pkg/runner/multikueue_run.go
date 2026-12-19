@@ -388,7 +388,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		if opts.MetricsReport && !replayResult.Interrupted() {
 			endSnapshots = chamber.CaptureFederationEndSnapshots(
 				ctx, federation, replayResult.EndEpoch,
-				sortedMapKeys(outageReport.OfflineWorkers), sortedMapKeys(outageReport.UnreachableWorkers),
+				schema.SortedKeys(outageReport.OfflineWorkers), schema.SortedKeys(outageReport.UnreachableWorkers),
 				15*time.Second,
 			)
 			attachNodeTimelinesToEndSnapshots(endSnapshots, nodeTimelines)

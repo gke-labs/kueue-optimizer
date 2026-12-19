@@ -24,7 +24,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func runCLI(t *testing.T, args ...string) (int, string, string) {
@@ -301,9 +301,9 @@ func TestChamberRenderAdhocOnly(t *testing.T) {
 	if strings.Contains(out, "Note:") {
 		t.Fatalf("unexpected Note: line on stdout of chamber render")
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(out)
+	docs, err := schema.ParseYAMLUnstructured(out)
 	if err != nil {
-		t.Fatalf("ParseYAMLDocuments failed: %v", err)
+		t.Fatalf("ParseYAMLUnstructured failed: %v", err)
 	}
 	if len(docs) < 20 {
 		t.Fatalf("expected >= 20 rendered YAML docs, got %d", len(docs))
@@ -477,9 +477,9 @@ func TestUpstreamManifestsRenderKWOKNodes(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("render-kwok-nodes failed (code=%d): stderr=%s", code, errOut)
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(out)
+	docs, err := schema.ParseYAMLUnstructured(out)
 	if err != nil {
-		t.Fatalf("ParseYAMLDocuments: %v", err)
+		t.Fatalf("ParseYAMLUnstructured: %v", err)
 	}
 	if len(docs) != 2 || docs[0] == nil || docs[0].GetKind() != "Node" || docs[1] == nil || docs[1].GetKind() != "Node" {
 		t.Fatalf("expected 2 Node docs, got %d", len(docs))

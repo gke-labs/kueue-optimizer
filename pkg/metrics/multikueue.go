@@ -479,7 +479,6 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	mgrPayload := results[schema.ManagerSnapshotKey]
 	if mgrPayload != nil && mgrPayload.Snapshot == nil && opts.PreCollectedSnapshots[schema.ManagerSnapshotKey] != nil {
 		mgrPayload.Snapshot = opts.PreCollectedSnapshots[schema.ManagerSnapshotKey]
-		mgrPayload.SnapshotIsStale = true
 	}
 
 	workersMap := make(map[string]*ChamberMetricsPayload, len(opts.WorkerTargets))

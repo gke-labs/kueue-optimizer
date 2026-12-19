@@ -103,7 +103,7 @@ func loadManifestPath(baseDir string, relStr string, fieldName string) ([]*unstr
 		if rErr != nil {
 			return nil, fmt.Errorf("read %q: %w", fpath, rErr)
 		}
-		parsed, pErr := parseYAMLDocsStrict(string(rawBytes))
+		parsed, pErr := schema.ParseYAMLUnstructured(string(rawBytes))
 		if pErr != nil {
 			return nil, fmt.Errorf("failed to parse YAML/JSON in %q: %w", fpath, pErr)
 		}

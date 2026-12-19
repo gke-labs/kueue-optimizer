@@ -57,15 +57,6 @@ func newNoProxyHTTPTransport() *http.Transport {
 	return tr
 }
 
-var sharedNoProxyTransport = newNoProxyHTTPTransport()
-
-func noProxyHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: sharedNoProxyTransport,
-	}
-}
-
 func (m *ChamberManager) getHTTPTransport() *http.Transport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -166,10 +157,6 @@ func probeHTTPReadyWithClient(ctx context.Context, client *http.Client, baseURL,
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
-}
-
-func probeHTTPReady(ctx context.Context, baseURL, path string, timeout time.Duration) bool {
-	return probeHTTPReadyWithClient(ctx, noProxyHTTPClient(0), baseURL, path, timeout)
 }
 
 func probeUntilReady(

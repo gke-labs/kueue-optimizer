@@ -170,13 +170,13 @@ func ValidateWorkflowEvents(workflowEvents []schema.WorkflowEvent, wfFile string
 		if !schema.ContractEventTypes[evType] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow eventType %q; allowed: %v.",
-				wfFile, idx, evType, sortedMapKeys(schema.ContractEventTypes),
+				wfFile, idx, evType, schema.SortedKeys(schema.ContractEventTypes),
 			)
 		}
 		if ev.WorkloadState != "" && !schema.ContractWorkloadStates[ev.WorkloadState] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow workloadState %q; allowed: %v.",
-				wfFile, idx, ev.WorkloadState, sortedMapKeys(schema.ContractWorkloadStates),
+				wfFile, idx, ev.WorkloadState, schema.SortedKeys(schema.ContractWorkloadStates),
 			)
 		}
 		if !ev.HasPayload {
@@ -187,7 +187,7 @@ func ValidateWorkflowEvents(workflowEvents []schema.WorkflowEvent, wfFile string
 		if !AllowedWorkflowKinds[kind] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow objectKind %q; allowed kinds: %v.",
-				wfFile, idx, kind, sortedMapKeys(AllowedWorkflowKinds),
+				wfFile, idx, kind, schema.SortedKeys(AllowedWorkflowKinds),
 			)
 		}
 		wfName, err := schema.ValidateDNSSubdomain(pl.Name, fmt.Sprintf("%s event #%d payload.name", wfFile, idx))

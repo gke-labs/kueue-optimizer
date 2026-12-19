@@ -75,7 +75,7 @@ func (c *ChamberClient) wrapDynamicError(op, path string, err error, obj any) er
 			Path:       path,
 			StatusCode: code,
 			RawBody:    rawBody,
-			Message:    FormatAPIError(op, path, code, rawBody, obj, nil),
+			Message:    FormatAPIError(op, path, code, rawBody, obj),
 			Err:        err,
 		}
 	}

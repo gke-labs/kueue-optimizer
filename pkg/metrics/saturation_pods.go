@@ -23,8 +23,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
-
-	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 var (
@@ -44,11 +42,6 @@ var (
 		corev1.PodSucceeded: true,
 	}
 )
-
-// IsFailedFinishCondition returns true when a Kueue Finished=True condition indicates failure rather than success.
-func IsFailedFinishCondition(finReason, finMsg string) bool {
-	return schema.IsFailedFinishCondition(finReason, finMsg)
-}
 
 func podMatchesPodSetTyped(pod *corev1.Pod, psName string) bool {
 	if psName == "" || pod == nil {

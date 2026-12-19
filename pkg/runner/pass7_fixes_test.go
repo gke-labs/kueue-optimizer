@@ -753,7 +753,7 @@ func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
 		t.Fatalf("callback partial held pods = %+v, want [default/job-a-held]", cbPodsA)
 	}
 
-	// (b) ApplyManifestsParallel fails partway -> still discovers partially spawned held pods.
+	// (b) ApplySliceParallel fails partway -> still discovers partially spawned held pods.
 	wMgrB := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/jobs/job-fail") {
@@ -778,7 +778,7 @@ func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
 		cbMu.Unlock()
 	}, nil)
 	if errB == nil {
-		t.Fatalf("expected error from partial ApplyManifestsParallel failure")
+		t.Fatalf("expected error from partial ApplySliceParallel failure")
 	}
 	if len(gotB) != 1 || gotB[0] != ([2]string{"default", "job-ok-0"}) {
 		t.Fatalf("returned partial held pods = %+v, want [default/job-ok-0]", gotB)
@@ -787,7 +787,7 @@ func TestPass8BootstrapWorkerT0LinksPartialHeldDiscovery(t *testing.T) {
 		t.Fatalf("callback partial held pods = %+v, want [default/job-ok-0]", cbPodsB)
 	}
 
-	// (c) Infinite-only link failing in ApplyManifestsParallel skips pod discovery scan.
+	// (c) Infinite-only link failing in ApplySliceParallel skips pod discovery scan.
 	var infScanCalls atomic.Int32
 	wMgrC := newTestChamberWithServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -432,7 +432,7 @@ func (m *ChamberManager) getDockerRunner() DockerCmdRunner {
 	if r != nil {
 		return r
 	}
-	return dockerCmdRunner
+	return defaultDockerCmdRunner
 }
 
 // SetWatchCache attaches (or clears when nil) a client-go SharedInformer cache for fast status reads,

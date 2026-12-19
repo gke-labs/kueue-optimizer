@@ -30,7 +30,6 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -222,7 +221,7 @@ func loadDefaultChamberKWOKNodes(rootDir string) []*corev1.Node {
 	if err != nil {
 		return nil
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
+	docs, err := schema.ParseYAMLUnstructured(string(raw))
 	if err != nil {
 		return nil
 	}

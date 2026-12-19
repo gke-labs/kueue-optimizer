@@ -422,7 +422,7 @@ func applyExecutionPayloadMetadata(info *WorkloadExecutionInfo, pl executionTime
 			info.UnhealthyNodes = append(info.UnhealthyNodes, unS)
 		}
 	}
-	if len(pl.PodSetAssignments) > 0 {
+	if pl.PodSetAssignments != nil {
 		info.PodSetAssignments = pl.PodSetAssignments
 	}
 	return nil

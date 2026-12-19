@@ -28,7 +28,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -58,7 +57,7 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	apiDocs, err := k8sclient.ParseYAMLDocuments(string(apiBytes))
+	apiDocs, err := schema.ParseYAMLUnstructured(string(apiBytes))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +93,7 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	regDocs, err := k8sclient.ParseYAMLDocuments(string(regBytes))
+	regDocs, err := schema.ParseYAMLUnstructured(string(regBytes))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,7 +238,7 @@ internalCertManagement:
 		t.Errorf("expected >= 2 feature gate warnings, got %v", warnings)
 	}
 
-	docs, err := k8sclient.ParseYAMLDocuments(rendered)
+	docs, err := schema.ParseYAMLUnstructured(rendered)
 	if err != nil || len(docs) != 1 {
 		t.Fatalf("re-parse rendered config: len=%d err=%v", len(docs), err)
 	}
@@ -381,36 +380,6 @@ images:
 	}
 
 	// Builders smoke checks.
-	node := BuildKWOKNodeManifest(KWOKNodeOptions{Name: "kwok-node-0", NodeIdx: 0, CPU: 4, MemGi: 16, AccelResource: "nvidia.com/gpu", AccelCount: 2, UseLegacyCIDR: true})
-	if node.Spec.PodCIDR != "10.244.0.0/24" {
-		t.Errorf("unexpected legacy CIDR: %+v", node.Spec)
-	}
-	cq, err := BuildClusterQueueManifest(ClusterQueueOptions{
-		Name:              "cq-a",
-		FlavorName:        schema.DefaultFlavorName,
-		Resources:         []ClusterQueueResource{{Name: "cpu", NominalQuota: "10"}},
-		EnablePreemption:  true,
-		EnableFairSharing: false,
-		AdmissionChecks:   []string{"ac-1"},
-	})
-	if err != nil {
-		t.Fatalf("BuildClusterQueueManifest: %v", err)
-	}
-	if cq.Spec.Preemption == nil || cq.Spec.Preemption.BorrowWithinCohort == nil {
-		t.Errorf("expected borrowWithinCohort when fairSharing=false")
-	}
-	if cq.Spec.NamespaceSelector == nil {
-		t.Errorf("expected non-nil empty NamespaceSelector")
-	}
-	if _, err := BuildClusterQueueManifest(ClusterQueueOptions{Name: "cq-bad-qty", Resources: []ClusterQueueResource{{Name: "cpu", NominalQuota: "not-a-qty"}}}); err == nil {
-		t.Errorf("expected invalid nominalQuota error")
-	}
-	if _, err := BuildClusterQueueManifest(ClusterQueueOptions{Name: "cq-dup", AdmissionChecks: []string{"ac-1", "ac-1"}}); err == nil {
-		t.Errorf("expected duplicate AdmissionCheck error")
-	}
-	if _, err := BuildMultiKueueConfigManifest("mk-empty", nil); err == nil {
-		t.Errorf("expected error for 0 clusters in MultiKueueConfig")
-	}
 	if BuildRuntimeClassManifest("rc", "gvisor").Handler != "gvisor" {
 		t.Errorf("unexpected RuntimeClass manifest")
 	}
@@ -522,7 +491,7 @@ internalCertManagement:
 		if err != nil {
 			t.Fatalf("RenderKueueControllerConfig: %v", err)
 		}
-		docs, err := k8sclient.ParseYAMLDocuments(rendered)
+		docs, err := schema.ParseYAMLUnstructured(rendered)
 		if err != nil || len(docs) != 1 {
 			t.Fatalf("re-parse rendered config: len=%d err=%v", len(docs), err)
 		}

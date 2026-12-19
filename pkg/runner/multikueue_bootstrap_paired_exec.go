@@ -51,7 +51,7 @@ func discoverPartialHeldPods(ctx context.Context, client *k8sclient.ChamberClien
 	scanCtx, cancel := k8sclient.WithFastFailTimeout(context.WithoutCancel(baseCtx), 10*time.Second)
 	defer cancel()
 	var partial [][2]string
-	for _, ns := range sortedMapKeys(nsSet) {
+	for _, ns := range schema.SortedKeys(nsSet) {
 		if scanCtx.Err() != nil {
 			break
 		}
@@ -221,7 +221,7 @@ func bootstrapWorkerT0Links(
 						hostSet[h] = true
 					}
 					if allKnown {
-						psHosts = sortedMapKeys(hostSet)
+						psHosts = schema.SortedKeys(hostSet)
 					}
 				} else if len(skipPinPS) == 0 {
 					psHosts = fallbackHosts

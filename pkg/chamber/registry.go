@@ -136,16 +136,6 @@ func sanitizeRegistryTag(raw string) string {
 	return clean
 }
 
-// ProbeRegistryReady checks GET <baseURL>/v2/ bypassing any ambient HTTP proxy.
-func ProbeRegistryReady(ctx context.Context, baseURL string, timeout time.Duration) bool {
-	return probeHTTPReady(ctx, baseURL, "/v2/", timeout)
-}
-
-// FetchRegistryManifestDigest queries HEAD <baseURL>/v2/<repo>/manifests/<tag> and returns Docker-Content-Digest.
-func FetchRegistryManifestDigest(ctx context.Context, baseURL, repo, tag string) (string, error) {
-	return fetchRegistryManifestDigestWithClient(ctx, noProxyHTTPClient(10*time.Second), baseURL, repo, tag)
-}
-
 func fetchRegistryManifestDigestWithClient(ctx context.Context, client *http.Client, baseURL, repo, tag string) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -165,11 +155,6 @@ func fetchRegistryManifestDigestWithClient(ctx context.Context, client *http.Cli
 		return "", &registryHTTPError{method: http.MethodHead, url: u, statusCode: resp.StatusCode}
 	}
 	return strings.TrimSpace(resp.Header.Get("Docker-Content-Digest")), nil
-}
-
-// ListRegistryImages queries /v2/_catalog, /v2/<repo>/tags/list, and HEAD digests on an OCI v2 registry.
-func ListRegistryImages(ctx context.Context, baseURL, displayHost string) ([]RegistryImageEntry, error) {
-	return listRegistryImagesWithClient(ctx, noProxyHTTPClient(0), baseURL, displayHost)
 }
 
 func listRegistryImagesWithClient(ctx context.Context, client *http.Client, baseURL, displayHost string) ([]RegistryImageEntry, error) {
@@ -290,11 +275,6 @@ func listRegistryImagesWithClient(ctx context.Context, client *http.Client, base
 		}
 	}
 	return entries, nil
-}
-
-// DeleteRegistryManifest issues DELETE <baseURL>/v2/<repo>/manifests/<digest>.
-func DeleteRegistryManifest(ctx context.Context, baseURL, repo, digest string) error {
-	return deleteRegistryManifestWithClient(ctx, noProxyHTTPClient(0), baseURL, repo, digest)
 }
 
 func deleteRegistryManifestWithClient(ctx context.Context, client *http.Client, baseURL, repo, digest string) error {

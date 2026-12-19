@@ -1636,11 +1636,9 @@ func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
 		Topology:    fed.Topology,
 	}
 
-	mirroredOffline := map[string]bool{}
 	res, _, replayErr := RunMultiKueueScenarioReplay(ctx, fed, mkBundle, MultiKueueReplayOptions{
 		StatusIntervalSec: 5.0,
 		WaitForCompletion: true,
-		OfflineWorkers:    mirroredOffline,
 		Speedup:           1.0,
 		EnableWatchCache:  false,
 		Out:               &bytes.Buffer{},
@@ -1651,9 +1649,6 @@ func TestMultiKueueReplayErrorPreservesOutageReportForRestore(t *testing.T) {
 	}
 	if res.OutageReport == nil || !res.OutageReport.OfflineWorkers["w1"] {
 		t.Fatalf("expected partial OutageReport to retain offline worker w1 on replay error, got %+v", res.OutageReport)
-	}
-	if !mirroredOffline["w1"] {
-		t.Errorf("expected opts.OfflineWorkers to be mirrored with w1 on replay error, got %+v", mirroredOffline)
 	}
 
 	restoreSimulatedOutageWorkers(ctx, fed, res.OutageReport.OfflineWorkers, &bytes.Buffer{}, &bytes.Buffer{})

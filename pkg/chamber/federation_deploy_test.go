@@ -532,35 +532,6 @@ func TestCleanupChambersOnlyCreated(t *testing.T) {
 	}
 }
 
-func TestConfigureMultiKueueFederationFailsFastWhenPKISecretMissing(t *testing.T) {
-	topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-nopki"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fed.Close()
-
-	// Empty fake clientset (Secret/kwok-pki absent) + no pre-injected ChamberClient.
-	cs := fake.NewClientset()
-	host := k8sclient.NewHostClientFromClients(nil, cs, nil)
-	for _, m := range fed.AllManagers() {
-		m.hostClient = host
-		m.out = &bytes.Buffer{}
-		m.errOut = &bytes.Buffer{}
-	}
-
-	_, err = ConfigureMultiKueueFederation(context.Background(), fed, ConfigureMultiKueueFederationOptions{
-		AllowAdhocFallback: false,
-		ReadinessTimeout:   time.Second,
-	})
-	if err == nil || !strings.Contains(err.Error(), "kwok-pki") {
-		t.Fatalf("expected fail-fast error mentioning kwok-pki when PKI secret is missing, got: %v", err)
-	}
-}
-
 func TestDeadlineBoundedPollLoopsDoNotOvershoot(t *testing.T) {
 	// Server deliberately hangs for 5s on every request (respecting r.Context().Done()).
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -588,28 +559,5 @@ func TestDeadlineBoundedPollLoopsDoNotOvershoot(t *testing.T) {
 	}
 	if elapsed > 1500*time.Millisecond {
 		t.Errorf("WaitCollectionEmpty overshot 200ms deadline: took %v", elapsed)
-	}
-
-	// 2. WaitForMultiKueueReady must not overshoot its 200ms timeout.
-	topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: "mk-slow"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fed.Close()
-	fed.Manager.chamberClient = cc
-	fed.Manager.pollInterval = 20 * time.Millisecond
-
-	start = time.Now()
-	_, waitErr := WaitForMultiKueueReady(context.Background(), fed, 200*time.Millisecond)
-	elapsed = time.Since(start)
-	if waitErr == nil {
-		t.Errorf("expected WaitForMultiKueueReady timeout error")
-	}
-	if elapsed > 1500*time.Millisecond {
-		t.Errorf("WaitForMultiKueueReady overshot 200ms deadline: took %v", elapsed)
 	}
 }

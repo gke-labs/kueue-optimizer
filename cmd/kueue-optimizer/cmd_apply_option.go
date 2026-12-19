@@ -29,7 +29,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -99,7 +98,7 @@ func applyOptionToInfra(baseInfra, optionDir, outputPath string, stdout io.Write
 		if rErr != nil {
 			return fmt.Errorf("read %s: %w", yml, rErr)
 		}
-		docs, pErr := k8sclient.ParseYAMLDocuments(string(raw))
+		docs, pErr := schema.ParseYAMLUnstructured(string(raw))
 		if pErr != nil {
 			return fmt.Errorf("parse %s: %w", yml, pErr)
 		}

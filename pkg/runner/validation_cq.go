@@ -67,7 +67,7 @@ func FilterCQAdmissionChecks(cq *kueuev1beta2.ClusterQueue, allowedChecks map[st
 	for _, s := range stripped {
 		strippedSet[s] = true
 	}
-	return sortedMapKeys(strippedSet)
+	return schema.SortedKeys(strippedSet)
 }
 
 // AttachCQAdmissionChecks merges extension AdmissionCheck attach rules into a ClusterQueue's
@@ -194,7 +194,7 @@ func mergeStrippedAdmissionChecksAnnotation(existing string, stripped []string) 
 			mergedSet[st] = true
 		}
 	}
-	return strings.Join(sortedMapKeys(mergedSet), ",")
+	return strings.Join(schema.SortedKeys(mergedSet), ",")
 }
 
 func filterUnstructuredCQAdmissionChecks(doc *unstructured.Unstructured, cqSpec map[string]any, allowedChecks map[string]bool) {

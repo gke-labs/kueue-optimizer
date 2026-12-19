@@ -74,9 +74,8 @@ func TestSaturationNaNInfAndReversedWindowGuards(t *testing.T) {
 		if comp := ComputeSaturationComponents(snap, s, e); comp != nil {
 			t.Errorf("ComputeSaturationComponents(%v,%v) expected nil, got %+v", s, e, comp)
 		}
-		rows, sub := ComputeEffectiveClusterSaturation(snap, s, e)
-		if len(rows) != 0 || sub != "" {
-			t.Errorf("ComputeEffectiveClusterSaturation(%v,%v) expected empty, got rows=%v sub=%q", s, e, rows, sub)
+		if dur, ok := validEvalWindow(s, e); ok || dur != 0 {
+			t.Errorf("validEvalWindow(%v,%v) = (%v,%v), want (0,false)", s, e, dur, ok)
 		}
 		dEffR, dFullR := RunningEffectiveDuration(0, s, e, &cfg30)
 		if dEffR != 0 || dFullR != 0 || math.IsNaN(dEffR) || math.IsNaN(dFullR) {

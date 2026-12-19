@@ -24,6 +24,7 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const verifyRootUsage = `kueue-optimizer verify — Offline manifest and E2E verification checks
@@ -124,7 +125,7 @@ func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName stri
 	if strings.Contains(raw, "Note:") {
 		return fmt.Errorf("unexpected non-YAML Note: line on stdout of %s", targetName)
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(raw)
+	docs, err := schema.ParseYAMLUnstructured(raw)
 	if err != nil {
 		return fmt.Errorf("%s: parse rendered YAML: %w", targetName, err)
 	}
@@ -204,7 +205,7 @@ func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stder
 			fmt.Fprintf(stderr, "ERROR: render %s: %v\n", disp, err)
 			return 1
 		}
-		docs, err := k8sclient.ParseYAMLDocuments(raw)
+		docs, err := schema.ParseYAMLUnstructured(raw)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: parse rendered YAML for %s: %v\n", disp, err)
 			return 1
@@ -234,7 +235,7 @@ func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stder
 		fmt.Fprintf(stderr, "ERROR: read %s: %v\n", copyPodPath, err)
 		return 1
 	}
-	cpDocs, err := k8sclient.ParseYAMLDocuments(string(rawCopyPod))
+	cpDocs, err := schema.ParseYAMLUnstructured(string(rawCopyPod))
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: parse %s: %v\n", copyPodPath, err)
 		return 1

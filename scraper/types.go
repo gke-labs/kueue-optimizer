@@ -15,7 +15,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -290,19 +289,6 @@ func (l *JSONEventLog) Err() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.firstErr
-}
-
-// Append marshals event as a single-line compact JSON object outside the mutex and appends it as one line to the file.
-func (l *JSONEventLog) Append(event any) error {
-	raw, err := json.Marshal(event)
-	if err != nil {
-		err = fmt.Errorf("marshal event for %s: %w", l.path, err)
-		l.mu.Lock()
-		l.recordErrLocked(err)
-		l.mu.Unlock()
-		return err
-	}
-	return l.AppendRaw(raw)
 }
 
 // AppendRaw writes a pre-marshaled compact JSON line (appending a trailing newline if absent) to the file.

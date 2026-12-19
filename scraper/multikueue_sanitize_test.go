@@ -396,7 +396,7 @@ multiKueue:
 				HashNames:   hashNames,
 				HashSalt:    []byte("fixed-unit-test-hash-salt-123456"),
 			}, kubeClient, kueueClient, dynClient)
-			scraper.scrapeOnceAt(context.Background(), t0, nil)
+			scrapeOnceAtForTest(context.Background(), scraper, t0)
 
 			// Simulate watch Update & Deleted on MultiKueueCluster / MultiKueueConfig.
 			scraper.handleInfraObjectWatchEventAt(

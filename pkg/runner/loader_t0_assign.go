@@ -109,7 +109,7 @@ func resolveCQAndLQForCandidate(
 	}
 
 	if cqName == "" && len(pi.CQs) == 1 {
-		cqName = sortedMapKeys(pi.CQs)[0]
+		cqName = schema.SortedKeys(pi.CQs)[0]
 	}
 
 	if cqName != "" {
@@ -361,7 +361,7 @@ func pickFittingNodeForPod(
 		passes = []pass{{true, true}, {true, false}, {false, false}}
 	}
 
-	nodeNames := sortedMapKeys(pi.Nodes)
+	nodeNames := schema.SortedKeys(pi.Nodes)
 	for _, p := range passes {
 		if p.preferUnused && allNodesUsed {
 			continue

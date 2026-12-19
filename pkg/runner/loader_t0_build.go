@@ -280,7 +280,7 @@ func buildInitialWorkloadsAndPods(
 	)
 
 	remNodeAlloc := make(map[string]map[string]float64, len(pi.Nodes))
-	for _, nName := range sortedMapKeys(pi.Nodes) {
+	for _, nName := range schema.SortedKeys(pi.Nodes) {
 		nDoc := pi.Nodes[nName]
 		if nDoc == nil {
 			remNodeAlloc[nName] = map[string]float64{}

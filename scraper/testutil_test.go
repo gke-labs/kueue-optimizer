@@ -204,6 +204,21 @@ func runScraperUntilReadyAndStop(t *testing.T, s *Scraper) {
 	}
 }
 
+// scrapeOnceForTest exercises the real production initial-infra scrape path
+// (collectInitialStartupPhaseA + scrapeInitialInfraAt + syncLogs) at the current time.
+func scrapeOnceForTest(ctx context.Context, s *Scraper) map[string]string {
+	return scrapeOnceAtForTest(ctx, s, time.Now().UTC())
+}
+
+// scrapeOnceAtForTest exercises the real production initial-infra scrape path
+// (collectInitialStartupPhaseA + scrapeInitialInfraAt + syncLogs) at now.
+func scrapeOnceAtForTest(ctx context.Context, s *Scraper, now time.Time) map[string]string {
+	snap := s.collectInitialStartupPhaseA(ctx)
+	rVs := s.scrapeInitialInfraAt(ctx, now, snap)
+	_ = s.syncLogs()
+	return rVs
+}
+
 func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

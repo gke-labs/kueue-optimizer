@@ -183,7 +183,7 @@ func ParseKueueConfigurationPayload(doc map[string]any, sourceDesc string) (*Par
 				if _, isBool := rawBLC.(bool); isBool {
 					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be an integer", sourceDesc)
 				}
-				iv, ok := exactInt(rawBLC)
+				iv, ok := schema.AsIntExact(rawBLC)
 				if !ok || iv < 0 {
 					return nil, fmt.Errorf("%s: waitForPodsReady.requeuingStrategy.backoffLimitCount must be a non-negative integer", sourceDesc)
 				}

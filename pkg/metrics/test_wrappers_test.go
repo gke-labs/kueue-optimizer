@@ -82,18 +82,6 @@ func IntegrateClusterCapacity(
 	return integrateTypedClusterCapacity(nodes, startEpoch, endEpoch, nodeTimeline)
 }
 
-func ComputeEffectiveClusterSaturation(snapshot *k8sclient.ClusterSnapshot, startEpoch, endEpoch float64) ([][]string, string) {
-	evalDuration, ok := validEvalWindow(startEpoch, endEpoch)
-	if !ok {
-		return [][]string{}, ""
-	}
-	comp := ComputeSaturationComponents(snapshot, startEpoch, endEpoch)
-	if comp == nil {
-		return [][]string{}, ""
-	}
-	return FormatSaturationReport(comp.CapResSec, comp.AvgCap, comp.Acc, evalDuration)
-}
-
 func ClassifyWorkloadForSaturation(
 	wl *kueuev1beta2.Workload,
 	assocPods []*corev1.Pod,

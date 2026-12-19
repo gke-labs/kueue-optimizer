@@ -23,7 +23,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -43,7 +42,7 @@ func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
 	if !strings.HasPrefix(three, "# Copyright 2026 Google LLC") {
 		t.Errorf("missing Apache header")
 	}
-	nodeDocs, err := k8sclient.ParseYAMLDocuments(three)
+	nodeDocs, err := schema.ParseYAMLUnstructured(three)
 	if err != nil || len(nodeDocs) != 3 {
 		t.Fatalf("parsed nodes = %d, err=%v", len(nodeDocs), err)
 	}

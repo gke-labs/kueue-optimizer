@@ -450,7 +450,7 @@ func TestR4SanitizationAndAnonymizationFixes(t *testing.T) {
 		}
 	})
 
-	t.Run("P2-9 watch out-of-scope LocalQueue, virtual Cohort ParentName, ClusterQueue OnFlavors, and ScrapeOnce protectedValueSet", func(t *testing.T) {
+	t.Run("P2-9 watch out-of-scope LocalQueue, virtual Cohort ParentName, ClusterQueue OnFlavors, and startup protectedValueSet", func(t *testing.T) {
 		k8sClient := kubefake.NewClientset(
 			&corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{Name: DefaultKueueConfigMapName, Namespace: DefaultKueueNamespace},
@@ -494,8 +494,8 @@ func TestR4SanitizationAndAnonymizationFixes(t *testing.T) {
 			KueueConfigMapName: DefaultKueueConfigMapName,
 		}, k8sClient, kueueClient, nil)
 
-		// ScrapeOnce should register Namespaces & Kueue resources BEFORE sanitizing Nodes.
-		s.ScrapeOnce(context.Background())
+		// Startup Phase A + scrapeInitialInfraAt should register Namespaces & Kueue resources BEFORE sanitizing Nodes.
+		scrapeOnceForTest(context.Background(), s)
 		infraEvs := readJSONLines[map[string]any](t, mustReadFile(t, s.cfg.InfraFile))
 		var nodeLabels map[string]any
 		for _, ev := range infraEvs {
@@ -505,7 +505,7 @@ func TestR4SanitizationAndAnonymizationFixes(t *testing.T) {
 			}
 		}
 		if nodeLabels == nil {
-			t.Fatalf("expected Node event in ScrapeOnce output")
+			t.Fatalf("expected Node event in initial infra scrape output")
 		}
 		if nodeLabels["custom.io/cohort"] != s.hasher.HashName("virtual-parent-cohort") {
 			t.Errorf("virtual Cohort.Spec.ParentName not hashed on Node: got %v", nodeLabels["custom.io/cohort"])

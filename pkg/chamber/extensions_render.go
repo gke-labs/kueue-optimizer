@@ -454,11 +454,6 @@ func PatchKustomizationExtensions(kustPath string, extensionResourceFiles []stri
 	})
 }
 
-// OrderNamespacesFirst returns manifest documents with Namespace objects first, preserving relative order.
-func OrderNamespacesFirst(docs []*unstructured.Unstructured) []*unstructured.Unstructured {
-	return schema.OrderNamespacesFirst(docs)
-}
-
 // SubstituteCABundleInDocs substitutes __KWOK_CA_BUNDLE__ and caBundle fields inside virtual manifest documents.
 func SubstituteCABundleInDocs(docs []*unstructured.Unstructured, caPEM []byte) ([]*unstructured.Unstructured, error) {
 	if len(docs) == 0 {
@@ -469,7 +464,7 @@ func SubstituteCABundleInDocs(docs []*unstructured.Unstructured, caPEM []byte) (
 		return nil, err
 	}
 	replaced, _ := InjectCABundleText(rawYAML, caPEM)
-	return parseYAMLDocsStrict(replaced)
+	return schema.ParseYAMLUnstructured(replaced)
 }
 
 // RenderExtensionBootstrapYAML orders Namespace docs first, substitutes __KWOK_CA_BUNDLE__,
@@ -478,7 +473,7 @@ func RenderExtensionBootstrapYAML(docs []*unstructured.Unstructured, caPEM []byt
 	if len(docs) == 0 {
 		return "", nil
 	}
-	rawYAML, err := DumpYAMLDocs(OrderNamespacesFirst(docs))
+	rawYAML, err := DumpYAMLDocs(schema.OrderNamespacesFirst(docs))
 	if err != nil {
 		return "", err
 	}

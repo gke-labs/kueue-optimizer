@@ -99,7 +99,7 @@ func readUpstreamManifestDocs(path, label string) ([]*unstructured.Unstructured,
 	if err != nil {
 		return nil, fmt.Errorf("read raw %s manifest %q: %w", label, path, err)
 	}
-	docs, err := parseYAMLDocsStrict(string(rawBytes))
+	docs, err := schema.ParseYAMLUnstructured(string(rawBytes))
 	if err != nil {
 		return nil, fmt.Errorf("parse raw %s manifest %q: %w", label, path, err)
 	}

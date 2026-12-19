@@ -285,7 +285,7 @@ func TestInfraScrapeAndPodWatchEvents(t *testing.T) {
 	scraper := newTestScraper(t, Config{HashNames: true}, kubeClient, kueueClient, nil)
 
 	ctx := context.Background()
-	scraper.ScrapeOnce(ctx)
+	scrapeOnceForTest(ctx, scraper)
 
 	// Simulate watch deletion of the running pod.
 	scraper.handlePodWatchEvent(watch.Deleted, runningPod)
@@ -505,7 +505,7 @@ func TestCohortScrapeLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Initial scrape emits "New" for Cohort.
-	scraper.ScrapeOnce(ctx)
+	scrapeOnceForTest(ctx, scraper)
 
 	// 2. Second scrape with only ResourceVersion and Status modified must NOT emit an Update.
 	modifiedMeta := cohort.DeepCopy()
@@ -514,7 +514,7 @@ func TestCohortScrapeLifecycle(t *testing.T) {
 	if _, err := kueueClient.KueueV1beta2().Cohorts().Update(ctx, modifiedMeta, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update cohort status/resourceVersion: %v", err)
 	}
-	scraper.ScrapeOnce(ctx)
+	scrapeOnceForTest(ctx, scraper)
 
 	// 3. Updating Spec.FairSharing.Weight emits "Update".
 	modifiedSpec := modifiedMeta.DeepCopy()
@@ -522,13 +522,13 @@ func TestCohortScrapeLifecycle(t *testing.T) {
 	if _, err := kueueClient.KueueV1beta2().Cohorts().Update(ctx, modifiedSpec, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update cohort spec: %v", err)
 	}
-	scraper.ScrapeOnce(ctx)
+	scrapeOnceForTest(ctx, scraper)
 
 	// 4. Deleting the Cohort emits "Deleted".
 	if err := kueueClient.KueueV1beta2().Cohorts().Delete(ctx, cohort.Name, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("delete cohort: %v", err)
 	}
-	scraper.ScrapeOnce(ctx)
+	scrapeOnceForTest(ctx, scraper)
 
 	rawInfra := mustReadFile(t, scraper.cfg.InfraFile)
 	events := readJSONLines[InfraEvent](t, rawInfra)
@@ -598,7 +598,7 @@ func TestCohortScrapeMissingCRD(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "cohorts"}, "")
 	})
 	scraper := newTestScraper(t, Config{}, nil, cqOnlyClient, nil)
-	scraper.ScrapeOnce(context.Background())
+	scrapeOnceForTest(context.Background(), scraper)
 
 	missingEvents := readInfraEvents(t, scraper)
 	if len(missingEvents) != 1 {

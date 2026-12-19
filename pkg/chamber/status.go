@@ -110,7 +110,7 @@ func ReadLiveKueueFairSharing(ctx context.Context, host *k8sclient.HostClient, c
 	if strings.TrimSpace(cfgYAML) == "" {
 		return nil, nil
 	}
-	docs, err := parseYAMLDocsStrict(cfgYAML)
+	docs, err := schema.ParseYAMLUnstructured(cfgYAML)
 	if err != nil || len(docs) == 0 {
 		return nil, err
 	}

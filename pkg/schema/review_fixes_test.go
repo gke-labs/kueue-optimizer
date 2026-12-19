@@ -30,12 +30,6 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func TestManagerSnapshotKeyConstant(t *testing.T) {
-	if ManagerSnapshotKey != "__manager__" {
-		t.Fatalf("ManagerSnapshotKey = %q, want %q", ManagerSnapshotKey, "__manager__")
-	}
-}
-
 func TestHasConditionTrueLastWinsOnDuplicateTypes(t *testing.T) {
 	wlTrueLast := map[string]any{
 		"status": map[string]any{

@@ -77,7 +77,7 @@ func applyMissingDurationPolicy(
 			}
 		}
 		var parts []string
-		for _, k := range sortedMapKeys(tot) {
+		for _, k := range schema.SortedKeys(tot) {
 			if tot[k] > 0 {
 				parts = append(parts, fmt.Sprintf("%s=%.6f", k, tot[k]))
 			}

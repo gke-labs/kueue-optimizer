@@ -469,7 +469,7 @@ func LoadScenarioBundle(opts LoadScenarioOptions) (*ScenarioBundle, error) {
 	for k := range pi.PostT0CQNames {
 		allCQSet[k] = true
 	}
-	allCQNames := sortedMapKeys(allCQSet)
+	allCQNames := schema.SortedKeys(allCQSet)
 
 	nodesList := sortedMapValues(pi.Nodes)
 	if nodesList == nil {

@@ -264,7 +264,7 @@ func (m *ChamberManager) ApplyChamberManifests(ctx context.Context, dir string) 
 	if err != nil {
 		return err
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(rendered)
+	docs, err := schema.ParseYAMLUnstructured(rendered)
 	if err != nil {
 		return fmt.Errorf("parse rendered kustomize manifests from %q: %w", dir, err)
 	}
@@ -431,7 +431,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		if err != nil {
 			return err
 		}
-		ordered := OrderNamespacesFirst(subbed)
+		ordered := schema.OrderNamespacesFirst(subbed)
 		m.printf("==> Applying %d extension virtual manifest(s) to kwok-kube-apiserver...\n", len(ordered))
 		// Apply Namespace docs first, then remaining manifests.
 		var nsDocs, restDocs []*unstructured.Unstructured
@@ -608,7 +608,7 @@ func (m *ChamberManager) ApplyKWOKStages(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read %q: %w", stagesPath, err)
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
+	docs, err := schema.ParseYAMLUnstructured(string(raw))
 	if err != nil {
 		return fmt.Errorf("parse %q: %w", stagesPath, err)
 	}

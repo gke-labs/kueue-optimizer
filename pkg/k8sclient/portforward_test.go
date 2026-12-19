@@ -395,8 +395,8 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 
 	// WebSocket+SPDY fallback helpers construct cleanly and recognize UpgradeFailureError.
 	cfg := &rest.Config{Host: "https://127.0.0.1:6443"}
-	if _, err := newPortForwardDialer(cfg, u); err != nil {
-		t.Fatalf("newPortForwardDialer: %v", err)
+	if _, err := newPortForwardDialerWithStop(cfg, u, nil); err != nil {
+		t.Fatalf("newPortForwardDialerWithStop: %v", err)
 	}
 	if _, err := newRemoteCommandExecutor(cfg, u); err != nil {
 		t.Fatalf("newRemoteCommandExecutor: %v", err)
@@ -412,7 +412,7 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	}
 
 	// Real HTTP server rejecting WebSocket upgrades must trigger SPDY fallback for both
-	// newPortForwardDialer and newRemoteCommandExecutor (client-go emits streaming httpstream errors).
+	// newPortForwardDialerWithStop and newRemoteCommandExecutor (client-go emits streaming httpstream errors).
 	var (
 		reqMu     sync.Mutex
 		reqProtos []string
@@ -433,9 +433,9 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fbDialer, err := newPortForwardDialer(wsRejectCfg, pfURL)
+	fbDialer, err := newPortForwardDialerWithStop(wsRejectCfg, pfURL, nil)
 	if err != nil {
-		t.Fatalf("newPortForwardDialer(wsReject): %v", err)
+		t.Fatalf("newPortForwardDialerWithStop(wsReject): %v", err)
 	}
 	if conn, _, dErr := fbDialer.Dial("portforward.k8s.io"); dErr == nil {
 		_ = conn.Close()
@@ -486,9 +486,9 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dialer, err := newPortForwardDialer(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, hangURL)
+	dialer, err := newPortForwardDialerWithStop(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, hangURL, nil)
 	if err != nil {
-		t.Fatalf("newPortForwardDialer(timeout): %v", err)
+		t.Fatalf("newPortForwardDialerWithStop(timeout): %v", err)
 	}
 	dialStart := time.Now()
 	if conn, _, dErr := dialer.Dial("portforward.k8s.io"); dErr == nil {

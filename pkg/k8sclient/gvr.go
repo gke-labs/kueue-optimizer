@@ -335,23 +335,6 @@ func buildAPIPath(gvr k8sschema.GroupVersionResource, namespaced bool, namespace
 	return fmt.Sprintf("%s/%s/%s", prefix, escRes, escName), nil
 }
 
-// resourceRESTPath builds the Kubernetes REST API path for an object using unified
-// GVR/plural/scope metadata, defaulting empty namespaces on namespaced kinds to "default".
-func resourceRESTPath(apiVersion, kind, namespace, name string) (string, error) {
-	return resourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, schema.DefaultNamespace)
-}
-
-// resourceRESTPathWithDefaultNS builds the Kubernetes REST API path for an object,
-// using defaultNamespace when a namespaced kind omits namespace.
-func resourceRESTPathWithDefaultNS(apiVersion, kind, namespace, name, defaultNamespace string) (string, error) {
-	cleanName := strings.TrimSpace(name)
-	if cleanName == "" {
-		return "", fmt.Errorf("resource name must be non-empty for kind %q", kind)
-	}
-	gvr, namespaced := resolveGVR(apiVersion, kind)
-	return buildAPIPath(gvr, namespaced, namespace, cleanName, defaultNamespace)
-}
-
 // discoveryGVRResolver resolves unknown GroupKinds through a cached Kubernetes discovery
 // RESTMapper while keeping static GroupKind hits zero-RPC.
 // DeferredDiscoveryRESTMapper is internally synchronized, so network RPCs never hold an outer mutex.
@@ -407,11 +390,4 @@ func (r *discoveryGVRResolver) Resolve(ctx context.Context, apiVersion, kind str
 	}
 	gvr, namespaced = resolveGVR(cleanAPI, cleanKind)
 	return gvr, namespaced, false
-}
-
-// ParseYAMLDocuments decodes a single- or multi-document YAML stream into normalized,
-// deep-copy-safe *unstructured.Unstructured objects. Empty, null, or comment-only
-// documents are skipped.
-func ParseYAMLDocuments(yamlText string) ([]*unstructured.Unstructured, error) {
-	return schema.ParseYAMLUnstructured(yamlText)
 }

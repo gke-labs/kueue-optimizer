@@ -470,7 +470,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	printSingleChamberExecutionSummary(out, mgr, bundle, replayResult, finalSnap, totalPods, effectiveKueueImg)
 
 	if opts.MetricsReport && !replayResult.Interrupted() && !replayResult.ControlPlaneUnhealthy() {
-		if err := runSingleChamberMetricsReport(ctx, opts, mgr, bundle, replayResult, totalPods, out); err != nil {
+		if err := runSingleChamberMetricsReport(ctx, opts, mgr, bundle, replayResult, totalPods, out, errOut); err != nil {
 			return 1, err
 		}
 	}
@@ -578,13 +578,18 @@ func runSingleChamberMetricsReport(
 	replayResult ReplayResult,
 	totalPods int,
 	out io.Writer,
+	errOut io.Writer,
 ) error {
 	var snap *k8sclient.ClusterSnapshot
 	if client := mgr.ChamberClient(); client != nil {
-		snap = client.CaptureClusterSaturationSnapshot(
+		var snapErr error
+		snap, snapErr = client.CaptureClusterSaturationSnapshotWithError(
 			ctx, replayResult.EndEpoch, false, 15*time.Second,
 			replayResult.RetiredServingWorkloads, replayResult.NodeCapacityTimeline,
 		)
+		if snapErr != nil && errOut != nil {
+			fmt.Fprintf(errOut, "WARNING: failed to capture chamber saturation snapshot: %v\n", snapErr)
+		}
 	}
 	promURL := ""
 	queryEnd := replayResult.EndEpoch

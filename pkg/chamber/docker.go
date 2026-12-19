@@ -60,9 +60,6 @@ type DockerExecResult struct {
 // DockerCmdRunner executes local `docker` CLI invocations.
 type DockerCmdRunner func(ctx context.Context, timeout time.Duration, streamOutput bool, args ...string) (DockerExecResult, error)
 
-// dockerCmdRunner executes local `docker` CLI invocations (replaceable in tests).
-var dockerCmdRunner DockerCmdRunner = defaultDockerCmdRunner
-
 type tailBuffer struct {
 	limit     int
 	buf       []byte
@@ -164,12 +161,7 @@ func effectiveDockerRunner(runner DockerCmdRunner) DockerCmdRunner {
 	if runner != nil {
 		return runner
 	}
-	return dockerCmdRunner
-}
-
-// EnsureDockerAvailable verifies the local Docker CLI is installed and the Docker daemon is reachable.
-func EnsureDockerAvailable(ctx context.Context, action string) error {
-	return ensureDockerAvailableWithRunner(ctx, dockerCmdRunner, action)
+	return defaultDockerCmdRunner
 }
 
 func ensureDockerAvailableWithRunner(ctx context.Context, runner DockerCmdRunner, action string) error {
@@ -230,12 +222,6 @@ var (
 	}
 )
 
-// DockerImageExistsLocally returns true if imageRef exists in the local Docker daemon.
-// Returns DockerUnavailableError when Docker CLI is missing or the daemon reports a connectivity/permission/timeout error.
-func DockerImageExistsLocally(ctx context.Context, imageRef string) (bool, error) {
-	return dockerImageExistsLocallyWithRunner(ctx, dockerCmdRunner, imageRef)
-}
-
 func dockerImageExistsLocallyWithRunner(ctx context.Context, runner DockerCmdRunner, imageRef string) (bool, error) {
 	res, err := effectiveDockerRunner(runner)(ctx, 15*time.Second, false, "image", "inspect", imageRef)
 	if err == nil {
@@ -284,11 +270,6 @@ func dockerImageExistsLocallyWithRunner(ctx context.Context, runner DockerCmdRun
 	}
 }
 
-// RemoveEphemeralDockerTag performs best-effort removal of an ephemeral localhost:<port>/... Docker tag.
-func RemoveEphemeralDockerTag(ctx context.Context, imageRef string) {
-	removeEphemeralDockerTagWithRunner(ctx, dockerCmdRunner, imageRef)
-}
-
 func removeEphemeralDockerTagWithRunner(ctx context.Context, runner DockerCmdRunner, imageRef string) {
 	if strings.TrimSpace(imageRef) == "" {
 		return
@@ -298,7 +279,7 @@ func removeEphemeralDockerTagWithRunner(ctx context.Context, runner DockerCmdRun
 
 // RemoveLocalDockerTags performs best-effort removal of temporary local Docker image tags.
 func RemoveLocalDockerTags(ctx context.Context, tags []string) {
-	removeLocalDockerTagsWithRunner(ctx, dockerCmdRunner, tags)
+	removeLocalDockerTagsWithRunner(ctx, defaultDockerCmdRunner, tags)
 }
 
 func removeLocalDockerTagsWithRunner(ctx context.Context, runner DockerCmdRunner, tags []string) {
@@ -309,7 +290,7 @@ func removeLocalDockerTagsWithRunner(ctx context.Context, runner DockerCmdRunner
 
 // BuildSharedKueueLocalImage builds a shared local Kueue image once after checking Docker availability.
 func BuildSharedKueueLocalImage(ctx context.Context, srcDir, localTag, contextDesc string) (string, error) {
-	return buildSharedKueueLocalImageWithRunner(ctx, dockerCmdRunner, nil, srcDir, localTag, contextDesc)
+	return buildSharedKueueLocalImageWithRunner(ctx, defaultDockerCmdRunner, nil, srcDir, localTag, contextDesc)
 }
 
 func buildSharedKueueLocalImageWithRunner(ctx context.Context, runner DockerCmdRunner, out io.Writer, srcDir, localTag, contextDesc string) (string, error) {

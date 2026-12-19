@@ -98,7 +98,7 @@ func schedulePostT0NonKueuePods(
 	kueuePrefixesByNS := map[string][]string{}
 	for ns, names := range kueueWFNamesByNS {
 		var pfxs []string
-		for _, nm := range sortedMapKeys(names) {
+		for _, nm := range schema.SortedKeys(names) {
 			if nm != "" && !(strings.HasPrefix(nm, "h-") && len(nm) == 34) {
 				pfxs = append(pfxs, nm+"-")
 			}
@@ -307,7 +307,7 @@ func synthesizeReferencedObjects(
 	pi.Namespaces[infraPodsNamespace] = chamber.BuildNamespaceManifest(
 		infraPodsNamespace, "kueue-optimizer-testrunner", true, nil,
 	)
-	for _, nsName := range sortedMapKeys(referencedNS) {
+	for _, nsName := range schema.SortedKeys(referencedNS) {
 		if !schema.SystemNamespaces[nsName] {
 			if _, exists := pi.Namespaces[nsName]; !exists {
 				pi.Namespaces[nsName] = chamber.BuildNamespaceManifest(
@@ -561,7 +561,7 @@ func synthesizeReferencedObjects(
 		prereqDocs = append(prereqDocs, pi.LQsByKey[k])
 	}
 
-	workloadNS := sortedMapKeys(referencedNS)
+	workloadNS := schema.SortedKeys(referencedNS)
 	if len(workloadNS) == 0 {
 		workloadNS = []string{"default"}
 	}
@@ -569,7 +569,7 @@ func synthesizeReferencedObjects(
 }
 
 func appendSortedRuntimeObjects[V runtime.Object](dst []runtime.Object, m map[string]V) []runtime.Object {
-	for _, k := range sortedMapKeys(m) {
+	for _, k := range schema.SortedKeys(m) {
 		dst = append(dst, m[k])
 	}
 	return dst

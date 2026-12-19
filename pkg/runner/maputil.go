@@ -34,7 +34,7 @@ func fmtCompactFloat(v float64) string {
 func canonicalResourceProfile(reqs map[string]string) string {
 	parsed := schema.ParseResourceStringMap(reqs)
 	var parts []string
-	for _, rk := range sortedMapKeys(parsed) {
+	for _, rk := range schema.SortedKeys(parsed) {
 		if rk == "pods" || rk == "ephemeral-storage" {
 			continue
 		}
@@ -64,8 +64,6 @@ func copyStringMap(m map[string]string) map[string]string {
 	}
 	return maps.Clone(m)
 }
-
-func sortedMapKeys[V any](m map[string]V) []string { return schema.SortedKeys(m) }
 
 func sortedMapValues[V any](m map[string]V) []V {
 	if len(m) == 0 {

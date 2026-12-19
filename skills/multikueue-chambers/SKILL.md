@@ -76,43 +76,9 @@ kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig apply -f my-jobset.y
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig -n mk-workloads get jobsets,workloads -w
 ```
 
-### Option B: Programmatic Go API (`pkg/chamber`)
+### Option B: Programmatic Orchestration (`pkg/runner` & `pkg/chamber`)
 
-For Go test harnesses or custom federation tools inside this repository, import `github.com/gke-labs/kueue-optimizer/pkg/chamber`:
-
-```go
-topology, err := chamber.BuildMultiKueueTopology(chamber.MultiKueueTopologyOptions{
-    WorkerCount:    3,
-    NodesPerWorker: 8,
-    NodeCPU:        4,
-    NodeMemoryGB:   16,
-})
-federation, err := chamber.CreateMultiKueueFederation(topology, chamber.CreateMultiKueueFederationOptions{})
-defer federation.Close()
-
-workerNodes := make(map[string][]*corev1.Node, len(topology.Workers))
-weight := resource.MustParse("1")
-for _, w := range topology.Workers {
-    nodes, _, err := chamber.BuildWorkerChamberManifests(topology, w, true, &weight)
-    if err != nil {
-        return err
-    }
-    workerNodes[w.ClusterName] = nodes
-}
-
-res, err := chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFederationOptions{
-    WorkerInitialNodes: workerNodes,
-})
-defer res.Cleanup()
-defer federation.CleanupChambers(ctx, true, 0)
-if err != nil {
-    return err
-}
-
-conn, err := chamber.ConfigureMultiKueueFederation(ctx, federation, chamber.ConfigureMultiKueueFederationOptions{})
-// Submit JobSets via k8sclient.ApplySliceParallel(ctx, federation.Manager.ChamberClient(), jobSetDocs, 16, "")
-// Monitor dispatch across workers via chamber.QueryMultiKueueStatus(ctx, federation, ...)
-```
+For Go harnesses or custom federation tools inside this repository, use the MultiKueue runner orchestration in `pkg/runner` (`RunMultiKueueTestrunner` / `SetupAndActivateFederation`) together with `pkg/chamber` federation primitives (`BuildMultiKueueTopology`, `CreateMultiKueueFederation`, `DeployMultiKueueFederation`, `ExtractWorkerExternalKubeconfig`, `QueryMultiKueueStatus`, `CaptureFederationEndSnapshots`), or invoke `./bin/kueue-optimizer testrunner` directly as shown in Option A.
 
 ---
 
