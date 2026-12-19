@@ -148,7 +148,7 @@ Passing `--single-pod` (or `CHAMBER_SINGLE_POD=true`) to `kueue-optimizer testru
 │   ├── generate-testscenario/SKILL.md             # Parametric scenario authoring & validation workflow
 │   └── multikueue-chambers/SKILL.md               # MultiKueue multi-chamber federation setup & worker metrics aggregation
 ├── experiments/                                   # Tracked public sample experiments
-│   └── 20261203-sample-scrape-optimization/       # End-to-end 20-chamber pure-config optimization of testscenarios/sample-scrape/ (3-tier reports, SETUP.md, config/ & artifacts/)
+│   └── 20261219-sample-scrape-optimization/       # End-to-end 20-chamber (15m --single-pod, n=3) pure-config optimization of testscenarios/sample-scrape/ (3-tier reports, SETUP.md, config/ & artifacts/)
 ├── my-experiments/                                # Default gitignored workspace for user experiments & dictionaries (only README.md, AGENTS.md & _template/ tracked)
 │   ├── AGENTS.md                                  # Experiment naming, patch isolation, version-pinning & critical reporting standard
 │   ├── README.md                                  # Standard experiment folder structure, template index & reproduction workflow

@@ -1,0 +1,12 @@
+# kueue-optimizer Pure-Configuration Option Patch (zero Kueue Go source edits)
+# Option           : option-2-rebalanced-classical-befifo
+# Description      : Demand-proportional nominal quotas (176/110/34 nodes), BestEffortFIFO, equal weights, and Classical Preemption (fairSharing omitted from Configuration; borrowWithinCohort LowerPriority with maxPriorityThreshold=500).
+# Base Repository  : https://github.com/kubernetes-sigs/kueue
+# Pinned Image Ref : us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue@sha256:689c862a73a247156da7b9c8781e637dd9fad69c127a25b0e47316427c68a1eb
+# Runner Flags     : --single-pod --speedup 24 --duration 15m --scrape-interval 10s
+# Verify Command   : git apply --check --allow-empty "experiments/20261219-sample-scrape-optimization/artifacts/option-2-rebalanced-classical-befifo/kueue.patch"
+#
+# This option modifies zero lines of upstream Kueue Go source code.
+# All policy changes are declarative Kubernetes manifests in this directory
+# (01-kueue-configuration.yaml, 02-cohorts.yaml, 03-clusterqueues.yaml).
+# Pass `--allow-empty` with Git >= 2.35 when running `git apply --check`.
