@@ -252,6 +252,9 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 	if !opts.Cleanup && (math.IsNaN(opts.Speedup) || math.IsInf(opts.Speedup, 0) || opts.Speedup <= 0) {
 		return errors.New("--speedup / --time-compression must be a finite number > 0")
 	}
+	if mode := strings.ToLower(strings.TrimSpace(opts.ExecutionMode)); mode != "" && mode != ExecutionModeInCluster && mode != ExecutionModeLocal {
+		return fmt.Errorf("--execution-mode must be %q or %q (got %q)", ExecutionModeInCluster, ExecutionModeLocal, opts.ExecutionMode)
+	}
 	if opts.Cleanup && opts.CleanupWorkloads {
 		return errors.New("--cleanup and --cleanup-workloads cannot be combined.")
 	}
@@ -380,6 +383,10 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 }
 
 func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
+	return planSingleChamberRunWithInCluster(opts, nil)
+}
+
+func planSingleChamberRunWithInCluster(opts TestrunnerOptions, workerCfg *InClusterWorkerConfig) (*singleChamberPlan, error) {
 	common, err := parseCommonRunFlags(opts)
 	if err != nil {
 		return nil, err
@@ -424,6 +431,9 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(opts.DisplayScenarioDir) != "" {
+		bundle.ScenarioDir = strings.TrimSpace(opts.DisplayScenarioDir)
+	}
 
 	scCfg := bundle.KueueConfiguration
 	ctrlCfg, err := ResolveChamberControllerConfig(opts, scCfg, common.MaxRunSeconds, false)
@@ -441,6 +451,12 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 	scrapeInterval, autoScrapePlanned := resolveAutoScrapeInterval(opts, func() float64 {
 		return PlannedReplaySeconds(bundle, opts.Speedup, common.MaxRunSeconds)
 	})
+	if workerCfg != nil {
+		if strings.TrimSpace(workerCfg.ResolvedScrapeInterval) != "" {
+			scrapeInterval = workerCfg.ResolvedScrapeInterval
+		}
+		autoScrapePlanned = workerCfg.AutoScrapePlannedSec
+	}
 
 	chamberOpts := chamber.ChamberOptions{
 		ChamberNamespace:    opts.Namespace,
@@ -457,6 +473,15 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 		DeployDir:           opts.DeployDir,
 		RootDir:             opts.RootDir,
 		HostKubeconfigPath:  opts.HostKubeconfigPath,
+	}
+	if workerCfg != nil {
+		chamberOpts.InCluster = true
+		chamberOpts.InClusterPKIDir = "/etc/kubernetes/pki"
+		chamberOpts.KubeconfigOut = chamber.ChamberKubeconfigPath
+		if workerCfg.HostRegistryPort > 0 {
+			rp := workerCfg.HostRegistryPort
+			chamberOpts.RegistryPort = &rp
+		}
 	}
 	ctrlCfg.ApplyToChamberOptions(&chamberOpts)
 	mgr, err := chamber.NewChamberManager(chamberOpts)

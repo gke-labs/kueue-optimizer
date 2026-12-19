@@ -199,6 +199,17 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 	fs.StringArrayVar(&opts.ExtensionImages, "extension-image", nil,
 		"Repeatable [EXTENSION:]DEPLOYMENT[/CONTAINER]=IMAGE override for extension container images")
 
+	// Execution mode flags (in-cluster chamber Pod by default; --local opts out to workstation execution).
+	fs.StringVar(&opts.ExecutionMode, "execution-mode", opts.ExecutionMode,
+		"Where to run the testrunner replay loop: 'in-cluster' (default, inside a chamber Pod with ephemeral emptyDir storage) or 'local'")
+	fs.Bool("local", false, "Shorthand for --execution-mode=local (run replay locally over port-forwards)")
+	fs.StringVar(&opts.RunnerImage, "runner-image", opts.RunnerImage,
+		"Container image used for the in-cluster testrunner Pod (must include /bin/sh and tar)")
+	fs.BoolVar(&opts.InClusterWorker, "in-cluster-worker", false, "Internal: execute replay inside the chamber testrunner Pod")
+	fs.StringVar(&opts.InClusterConfigPath, "in-cluster-config", "", "Internal: path to staged worker-config.json inside /workspace")
+	_ = fs.MarkHidden("in-cluster-worker")
+	_ = fs.MarkHidden("in-cluster-config")
+
 	return fs, nil
 }
 
@@ -232,6 +243,18 @@ func parseTestrunnerArgsWithEnv(args []string, useEnv bool) (runner.TestrunnerOp
 		return opts, fs, false, err
 	}
 	opts.ResourceProfile = normProfile
+
+	if localFlag, lErr := fs.GetBool("local"); lErr == nil && localFlag {
+		if fs.Changed("execution-mode") && !strings.EqualFold(strings.TrimSpace(opts.ExecutionMode), runner.ExecutionModeLocal) {
+			return opts, fs, false, fmt.Errorf("--local cannot be combined with --execution-mode=%s", opts.ExecutionMode)
+		}
+		opts.ExecutionMode = runner.ExecutionModeLocal
+	}
+	normExecMode, err := validateChoice("--execution-mode", opts.ExecutionMode, []string{runner.ExecutionModeInCluster, runner.ExecutionModeLocal}, true)
+	if err != nil {
+		return opts, fs, false, err
+	}
+	opts.ExecutionMode = normExecMode
 
 	normPolicy, err := validateChoice("--missing-duration-policy", opts.MissingDurationPolicy, []string{"impute", "fallback", "error"}, false)
 	if err != nil {

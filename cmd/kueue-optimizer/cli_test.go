@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
+	"github.com/gke-labs/kueue-optimizer/pkg/runner"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -277,6 +278,39 @@ func TestPairedBoolFlagsAndAliases(t *testing.T) {
 		}
 		if err := validateTestrunnerCLIArgs([]string{"--missing-duration-policy", "invalid"}); err == nil {
 			t.Fatalf("expected invalid choice error")
+		}
+	})
+
+	t.Run("execution_mode_flags", func(t *testing.T) {
+		opts, _, _, err := parseTestrunnerArgsWithEnv(nil, false)
+		if err != nil {
+			t.Fatalf("default parse failed: %v", err)
+		}
+		if opts.ExecutionMode != runner.ExecutionModeInCluster {
+			t.Fatalf("expected default execution-mode=%q, got %q", runner.ExecutionModeInCluster, opts.ExecutionMode)
+		}
+
+		opts, _, _, err = parseTestrunnerArgsWithEnv([]string{"--local"}, false)
+		if err != nil {
+			t.Fatalf("--local parse failed: %v", err)
+		}
+		if opts.ExecutionMode != runner.ExecutionModeLocal {
+			t.Fatalf("expected --local to set execution-mode=%q, got %q", runner.ExecutionModeLocal, opts.ExecutionMode)
+		}
+
+		opts, _, _, err = parseTestrunnerArgsWithEnv([]string{"--execution-mode=local", "--runner-image=busybox:test"}, false)
+		if err != nil {
+			t.Fatalf("--execution-mode=local parse failed: %v", err)
+		}
+		if opts.ExecutionMode != runner.ExecutionModeLocal || opts.RunnerImage != "busybox:test" {
+			t.Fatalf("unexpected opts: mode=%q image=%q", opts.ExecutionMode, opts.RunnerImage)
+		}
+
+		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--local", "--execution-mode=in-cluster"}, false); err == nil {
+			t.Fatalf("expected conflict error for --local + --execution-mode=in-cluster")
+		}
+		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--execution-mode=bogus"}, false); err == nil {
+			t.Fatalf("expected error for invalid --execution-mode")
 		}
 	})
 }

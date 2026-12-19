@@ -88,6 +88,9 @@ type ChamberOptions struct {
 	DeployDir                    string
 	RootDir                      string
 	HostKubeconfigPath           string
+	InCluster                    bool
+	InClusterPKIDir              string
+	InClusterPrometheusURL       string
 	HostClient                   *k8sclient.HostClient
 	ChamberClient                *k8sclient.ChamberClient
 	Out                          io.Writer
@@ -122,6 +125,9 @@ type ChamberManager struct {
 	DeployDir                    string
 	RootDir                      string
 	HostKubeconfigPath           string
+	InCluster                    bool
+	InClusterPKIDir              string
+	InClusterPrometheusURL       string
 
 	explicitPrometheusPort *int
 	explicitRegistryPort   *int
@@ -360,7 +366,23 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		}
 	}
 
-	kcPath := schema.ResolveKubeconfigPath(chamberNS, opts.KubeconfigOut, rootDir, opts.ScopeKubeconfigByNamespace)
+	var kcPath string
+	inClusterPKIDir := strings.TrimSpace(opts.InClusterPKIDir)
+	inClusterPromURL := strings.TrimRight(strings.TrimSpace(opts.InClusterPrometheusURL), "/")
+	if opts.InCluster {
+		kcPath = strings.TrimSpace(opts.KubeconfigOut)
+		if kcPath == "" && inClusterPKIDir != "" {
+			kcPath = filepath.Join(inClusterPKIDir, "kubeconfig")
+		}
+		if kcPath == "" {
+			kcPath = ChamberKubeconfigPath
+		}
+		if inClusterPromURL == "" {
+			inClusterPromURL = fmt.Sprintf("http://prometheus.%s.svc:9090", chamberNS)
+		}
+	} else {
+		kcPath = schema.ResolveKubeconfigPath(chamberNS, opts.KubeconfigOut, rootDir, opts.ScopeKubeconfigByNamespace)
+	}
 
 	var expProm, expReg *int
 	if opts.PrometheusPort != nil {
@@ -401,6 +423,9 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		DeployDir:                    deployDir,
 		RootDir:                      rootDir,
 		HostKubeconfigPath:           opts.HostKubeconfigPath,
+		InCluster:                    opts.InCluster,
+		InClusterPKIDir:              inClusterPKIDir,
+		InClusterPrometheusURL:       inClusterPromURL,
 		explicitPrometheusPort:       expProm,
 		explicitRegistryPort:         expReg,
 		out:                          opts.Out,
@@ -778,6 +803,9 @@ func (m *ChamberManager) ensureTempDir(slot *string, prefix, label string) (stri
 
 // EnsurePKI obtains chamber PKI from host Secret/kwok-pki or generates ad-hoc pure-Go PKI.
 func (m *ChamberManager) EnsurePKI(ctx context.Context, preferCluster, allowAdhocFallback bool) (string, error) {
+	if strings.TrimSpace(m.InClusterPKIDir) != "" {
+		return m.InClusterPKIDir, nil
+	}
 	pkiDir, err := m.ensureTempDir(&m.tmpPKIDir, "kueue-optimizer-pki-", "PKI")
 	if err != nil {
 		return "", err

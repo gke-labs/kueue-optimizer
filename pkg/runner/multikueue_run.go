@@ -215,6 +215,10 @@ func attachNodeTimelinesToEndSnapshots(endSnapshots map[string]*k8sclient.Cluste
 // RunMultiKueueTestrunner executes the full MultiKueue runner lifecycle (cleanup, dry-run, or live run).
 // Returns (exitCode, usageError, runtimeError).
 func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, errOut io.Writer) (int, error, error) {
+	return executeMultiKueueRun(ctx, opts, nil, out, errOut)
+}
+
+func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg *InClusterWorkerConfig, out, errOut io.Writer) (int, error, error) {
 	out, errOut = schema.NewSyncWriterPair(out, errOut)
 	if opts.CleanupWorkloads {
 		return 2, errors.New("--cleanup-workloads is not supported for MultiKueue scenario directories; use --cleanup to tear down the management and worker chambers"), nil
@@ -229,8 +233,22 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 	if err != nil {
 		return 2, err, nil
 	}
-	if skippedUpds := plan.MKBundle.TotalScheduledWorkflowUpdates(); skippedUpds > 0 && errOut != nil {
-		fmt.Fprintf(errOut, "WARNING: %d scheduled workflow Update event(s) (Deployment scale, upgrade, pause) are not replayed in MultiKueue mode.\n", skippedUpds)
+	if workerCfg != nil {
+		if strings.TrimSpace(workerCfg.ResolvedScrapeInterval) != "" {
+			plan.ScrapeInterval = workerCfg.ResolvedScrapeInterval
+		}
+		plan.AutoScrapePlannedSec = workerCfg.AutoScrapePlannedSec
+		if strings.TrimSpace(opts.DisplayScenarioDir) != "" {
+			plan.MKBundle.ScenarioDir = strings.TrimSpace(opts.DisplayScenarioDir)
+		}
+	}
+
+	delegateInCluster := workerCfg == nil && opts.effectiveExecutionMode() == ExecutionModeInCluster
+
+	if !delegateInCluster {
+		if skippedUpds := plan.MKBundle.TotalScheduledWorkflowUpdates(); skippedUpds > 0 && errOut != nil {
+			fmt.Fprintf(errOut, "WARNING: %d scheduled workflow Update event(s) (Deployment scale, upgrade, pause) are not replayed in MultiKueue mode.\n", skippedUpds)
+		}
 	}
 	if opts.DryRun {
 		PrintMultiKueueDryRun(plan.MKBundle, opts, plan, out)
@@ -242,16 +260,22 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			return 1, nil, err
 		}
 	}
-	if out != nil {
+	if !delegateInCluster && out != nil {
 		announceAutoScrape(out, plan.ScrapeInterval, plan.AutoScrapePlannedSec, true)
 	}
 
 	mkBundle := plan.MKBundle
 	workerOverrides := make(map[string]func(*chamber.ChamberOptions), len(mkBundle.WorkerOrder))
 	for _, w := range mkBundle.WorkerOrder {
-		wCfg := plan.ControllerConfigs[w]
-		workerOverrides[w] = func(co *chamber.ChamberOptions) {
+		wName := w
+		wCfg := plan.ControllerConfigs[wName]
+		workerOverrides[wName] = func(co *chamber.ChamberOptions) {
 			wCfg.ApplyToChamberOptions(co)
+			if workerCfg != nil {
+				co.InCluster = true
+				co.InClusterPKIDir = workerCfg.WorkerPKIDirs[wName]
+				co.KubeconfigOut = workerCfg.WorkerExternalKubeconfig[wName]
+			}
 		}
 	}
 	mgrCfg := plan.ControllerConfigs[ManagementClusterKey]
@@ -266,6 +290,11 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		HostKubeconfigPath:  opts.HostKubeconfigPath,
 		ManagerOverrides: func(co *chamber.ChamberOptions) {
 			mgrCfg.ApplyToChamberOptions(co)
+			if workerCfg != nil {
+				co.InCluster = true
+				co.InClusterPKIDir = "/etc/kubernetes/pki"
+				co.KubeconfigOut = chamber.ChamberKubeconfigPath
+			}
 		},
 		WorkerOverrides: workerOverrides,
 	})
@@ -274,7 +303,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 	}
 	defer federation.Close()
 
-	shouldCleanup := !opts.NoCleanup
+	shouldCleanup := workerCfg == nil && !opts.NoCleanup
 	cleanupTimeout := 2*time.Minute + 30*time.Second*time.Duration(len(mkBundle.WorkerOrder))
 	cleanupFederationBounded := func(onlyCreated bool, reason string) {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -283,7 +312,7 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 			fmt.Fprintf(errOut, "WARNING: MultiKueue chamber cleanup failed (%s):\n  - %s\n", reason, strings.Join(cleanErrs, "\n  - "))
 		}
 	}
-	if !opts.SkipChamberDeploy {
+	if workerCfg == nil && !opts.SkipChamberDeploy {
 		workerInitNodes := make(map[string][]*corev1.Node, len(mkBundle.WorkerOrder))
 		for _, w := range mkBundle.WorkerOrder {
 			workerInitNodes[w] = mkBundle.Workers[w].Bundle.Nodes
@@ -315,10 +344,26 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		}
 	}()
 
-	if opts.SkipChamberDeploy && (strings.TrimSpace(opts.KueueBuildDir) != "" || strings.TrimSpace(opts.KueueImage) != "") {
+	if workerCfg == nil && opts.SkipChamberDeploy && (strings.TrimSpace(opts.KueueBuildDir) != "" || strings.TrimSpace(opts.KueueImage) != "") {
 		if err := hotSwapReusedChambersKueueImage(ctx, opts, federation, out); err != nil {
 			return 1, nil, err
 		}
+	}
+
+	if delegateInCluster {
+		exitCode, runErr := runMultiKueueInClusterHost(ctx, opts, plan, federation, out, errOut)
+		if runErr != nil {
+			return 1, nil, runErr
+		}
+		if opts.NoCleanup {
+			kcCtx, kcCancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			for _, m := range federation.AllManagers() {
+				_, _ = m.WriteLocalKubeconfig(kcCtx, true, false)
+			}
+			kcCancel()
+			printMultiKueueNoCleanupNote(out, opts, federation)
+		}
+		return exitCode, nil, nil
 	}
 
 	var t0State *FederationT0State
@@ -418,31 +463,38 @@ func RunMultiKueueTestrunner(ctx context.Context, opts TestrunnerOptions, out, e
 		}
 	}
 
-	if opts.NoCleanup && out != nil {
-		addrOpts, _ := resolveMultiKueueChamberAddressOpts(opts)
-		topo := federation.Topology
-		nsList := []string{topo.ManagerNamespace}
-		for _, w := range topo.Workers {
-			nsList = append(nsList, w.ChamberNamespace)
-		}
-		fmt.Fprintf(out, "\nMultiKueue chambers left running (--no-cleanup): %s\n", strings.Join(nsList, ", "))
-		fmt.Fprintln(out, "  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
-		fmt.Fprintf(out, "  export KUBECONFIG=%s  # management cluster\n", federation.Manager.KubeconfigPath)
-		fmt.Fprintf(out, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", topo.ManagerNamespace, topo.ManagerAPIServerPort)
-		fmt.Fprintf(out, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", topo.ManagerNamespace, topo.ManagerPrometheusPort)
-		for _, ow := range federation.OrderedWorkers() {
-			ws := ow.Spec
-			fmt.Fprintf(
-				out,
-				"  Worker '%s': KUBECONFIG=%s | make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d | make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n",
-				ws.ClusterName, ow.Manager.KubeconfigPath, ws.ChamberNamespace, ws.APIServerPort, ws.ChamberNamespace, ws.PrometheusPort,
-			)
-		}
-		fmt.Fprintf(
-			out,
-			"To tear down every chamber    : kueue-optimizer testrunner --cleanup %s --namespace-prefix %s --base-port %d\n",
-			opts.ScenarioDir, addrOpts.NamespacePrefix, addrOpts.BasePort,
-		)
+	if workerCfg == nil && opts.NoCleanup && out != nil {
+		printMultiKueueNoCleanupNote(out, opts, federation)
 	}
 	return replayResult.ExitCode(), nil, nil
+}
+
+func printMultiKueueNoCleanupNote(out io.Writer, opts TestrunnerOptions, federation *chamber.MultiKueueFederation) {
+	if out == nil {
+		return
+	}
+	addrOpts, _ := resolveMultiKueueChamberAddressOpts(opts)
+	topo := federation.Topology
+	nsList := []string{topo.ManagerNamespace}
+	for _, w := range topo.Workers {
+		nsList = append(nsList, w.ChamberNamespace)
+	}
+	fmt.Fprintf(out, "\nMultiKueue chambers left running (--no-cleanup): %s\n", strings.Join(nsList, ", "))
+	fmt.Fprintln(out, "  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
+	fmt.Fprintf(out, "  export KUBECONFIG=%s  # management cluster\n", federation.Manager.KubeconfigPath)
+	fmt.Fprintf(out, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", topo.ManagerNamespace, topo.ManagerAPIServerPort)
+	fmt.Fprintf(out, "  make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n", topo.ManagerNamespace, topo.ManagerPrometheusPort)
+	for _, ow := range federation.OrderedWorkers() {
+		ws := ow.Spec
+		fmt.Fprintf(
+			out,
+			"  Worker '%s': KUBECONFIG=%s | make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d | make port-forward-prometheus NAMESPACE=%s LOCAL_PROMETHEUS_PORT=%d\n",
+			ws.ClusterName, ow.Manager.KubeconfigPath, ws.ChamberNamespace, ws.APIServerPort, ws.ChamberNamespace, ws.PrometheusPort,
+		)
+	}
+	fmt.Fprintf(
+		out,
+		"To tear down every chamber    : kueue-optimizer testrunner --cleanup %s --namespace-prefix %s --base-port %d\n",
+		opts.ScenarioDir, addrOpts.NamespacePrefix, addrOpts.BasePort,
+	)
 }

@@ -40,7 +40,7 @@ help: ## Show available targets
 
 .PHONY: build-cli
 build-cli: ## Build the unified Go kueue-optimizer CLI binary ($(KUEUE_OPTIMIZER_BIN))
-	@GOWORK=off go build -o $(KUEUE_OPTIMIZER_BIN) ./cmd/kueue-optimizer
+	@CGO_ENABLED=0 GOWORK=off go build -o $(KUEUE_OPTIMIZER_BIN) ./cmd/kueue-optimizer
 
 .PHONY: set-namespace
 set-namespace: build-cli ## Update the target namespace and Prometheus scrape interval in Kustomize manifests
@@ -105,7 +105,7 @@ testrunner-clean: build-cli ## Tear down chamber(s) deployed by testrunner (for 
 
 .PHONY: scraper-build
 scraper-build: ## Build the Go Kubernetes & Kueue cluster scraper binary (./scraper/cluster-scraper)
-	cd ./scraper && GOWORK=off go build -o cluster-scraper .
+	cd ./scraper && CGO_ENABLED=0 GOWORK=off go build -o cluster-scraper .
 
 .PHONY: scraper-image
 scraper-image: ## Build the minimal non-root container image for in-cluster cluster-scraper deployment

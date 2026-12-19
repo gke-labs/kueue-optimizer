@@ -480,3 +480,84 @@ func RenderExtensionBootstrapYAML(docs []*unstructured.Unstructured, caPEM []byt
 	replaced, _ := InjectCABundleText(rawYAML, caPEM)
 	return replaced, nil
 }
+
+// SerializeExtensionFiles serializes a loaded ChamberExtension into a self-contained directory
+// map (relative filename -> YAML bytes) that LoadChamberExtension can re-load inside an isolated
+// in-cluster workspace without depending on host relative paths.
+func SerializeExtensionFiles(ext *ChamberExtension) (map[string][]byte, error) {
+	if ext == nil {
+		return nil, fmt.Errorf("extension must not be nil")
+	}
+	files := make(map[string][]byte)
+	spec := &chamberExtensionSpecDoc{
+		TLSCertMountPath: ext.TLSCertMountPath,
+	}
+	if len(ext.CRDDocs) > 0 {
+		raw, err := DumpYAMLDocs(ext.CRDDocs)
+		if err != nil {
+			return nil, fmt.Errorf("serialize extension %q crds: %w", ext.Name, err)
+		}
+		files["crds.yaml"] = []byte(raw)
+		spec.CRDs = []string{"crds.yaml"}
+	}
+	if len(ext.BootstrapManifestDocs) > 0 {
+		raw, err := DumpYAMLDocs(ext.BootstrapManifestDocs)
+		if err != nil {
+			return nil, fmt.Errorf("serialize extension %q bootstrapManifests: %w", ext.Name, err)
+		}
+		files["bootstrap.yaml"] = []byte(raw)
+		spec.BootstrapManifests = []string{"bootstrap.yaml"}
+	}
+	if len(ext.ManifestDocs) > 0 {
+		raw, err := DumpYAMLDocs(ext.ManifestDocs)
+		if err != nil {
+			return nil, fmt.Errorf("serialize extension %q manifests: %w", ext.Name, err)
+		}
+		files["manifests.yaml"] = []byte(raw)
+		spec.Manifests = []string{"manifests.yaml"}
+	}
+	if len(ext.HostDocs) > 0 {
+		raw, err := DumpYAMLDocs(ext.HostDocs)
+		if err != nil {
+			return nil, fmt.Errorf("serialize extension %q deployments: %w", ext.Name, err)
+		}
+		files["deployments.yaml"] = []byte(raw)
+		spec.Deployments = []string{"deployments.yaml"}
+	}
+	if ext.AdmissionCheckPolicy.IsActive() {
+		rawAC := &rawAdmissionCheckPolicy{
+			PreserveControllers: schema.SortedKeys(ext.AdmissionCheckPolicy.PreserveControllers),
+			PreserveNames:       schema.SortedKeys(ext.AdmissionCheckPolicy.PreserveNames),
+		}
+		for _, r := range ext.AdmissionCheckPolicy.AttachRules {
+			rawAC.AttachToClusterQueues = append(rawAC.AttachToClusterQueues, rawAdmissionAttachRule{
+				Name:          r.Name,
+				ClusterQueues: r.ClusterQueues,
+				OnFlavors:     r.OnFlavors,
+			})
+		}
+		spec.AdmissionChecks = rawAC
+	}
+	for _, mt := range ext.MetricsTargets {
+		spec.Metrics = append(spec.Metrics, rawExtensionMetricsEntry{
+			Service:   mt.Service,
+			Port:      mt.Port,
+			Scheme:    mt.Scheme,
+			Path:      mt.Path,
+			JobName:   mt.JobName,
+			AuthToken: mt.AuthToken,
+		})
+	}
+	doc := chamberExtensionDoc{
+		APIVersion: ExtensionAPIVersion,
+		Kind:       ExtensionKind,
+		Metadata:   &chamberExtensionMeta{Name: ext.Name},
+		Spec:       spec,
+	}
+	extYAML, err := yaml.Marshal(&doc)
+	if err != nil {
+		return nil, fmt.Errorf("marshal ChamberExtension %q: %w", ext.Name, err)
+	}
+	files["extension.yaml"] = extYAML
+	return files, nil
+}

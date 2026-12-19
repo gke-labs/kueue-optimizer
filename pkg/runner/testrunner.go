@@ -44,6 +44,10 @@ func RunTestrunner(ctx context.Context, opts TestrunnerOptions, stdout, stderr i
 		ctx = context.Background()
 	}
 
+	if opts.InClusterWorker {
+		return runInClusterWorker(ctx, opts, stdout, stderr)
+	}
+
 	explicitTraceFiles := strings.TrimSpace(opts.InfraFile) != "" ||
 		strings.TrimSpace(opts.WorkflowsFile) != "" ||
 		strings.TrimSpace(opts.ExecutionTimeFile) != ""
@@ -142,7 +146,7 @@ func RunTestrunner(ctx context.Context, opts TestrunnerOptions, stdout, stderr i
 		return 0
 	}
 
-	code, runErr := executeSingleChamberRun(ctx, opts, plan, stdout, stderr)
+	code, runErr := executeSingleChamberRun(ctx, opts, plan, nil, stdout, stderr)
 	if runErr != nil {
 		fmt.Fprintf(stderr, "ERROR: %v\n", runErr)
 		return 1
@@ -168,11 +172,13 @@ func resolveEffectiveKueueImage(ctx context.Context, mgr *chamber.ChamberManager
 	return mgr.KueueImage
 }
 
-func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *singleChamberPlan, out, errOut io.Writer) (int, error) {
+func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *singleChamberPlan, workerCfg *InClusterWorkerConfig, out, errOut io.Writer) (int, error) {
 	bundle := plan.Bundle
 	ctrlCfg := plan.ControllerCfg
 	mgr := plan.Mgr
 	defer mgr.Close()
+
+	delegateInCluster := workerCfg == nil && opts.effectiveExecutionMode() == ExecutionModeInCluster
 
 	var scraperBin string
 	scrapeOutRaw := strings.TrimSpace(opts.ScrapeOutputDir)
@@ -184,26 +190,28 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}
 
-	fsVal := ctrlCfg.EnableFairSharing
-	bannerFS := &fsVal
-	if opts.SkipChamberDeploy {
-		if liveFS, err := mgr.ReadLiveKueueFairSharing(ctx); err == nil {
-			bannerFS = liveFS
-		} else {
-			bannerFS = nil
+	if !delegateInCluster {
+		fsVal := ctrlCfg.EnableFairSharing
+		bannerFS := &fsVal
+		if opts.SkipChamberDeploy {
+			if liveFS, err := mgr.ReadLiveKueueFairSharing(ctx); err == nil {
+				bannerFS = liveFS
+			} else {
+				bannerFS = nil
+			}
 		}
+		PrintScenarioOutline(out, bundle, ScenarioOutlineOptions{
+			Speedup:               opts.Speedup,
+			EnableFairSharing:     bannerFS,
+			ReusedChamber:         opts.SkipChamberDeploy,
+			WaitForPodsReady:      ctrlCfg.WaitForPodsReady,
+			FairSharingStrategies: ctrlCfg.FairSharingStrategies,
+			AdmissionFairSharing:  ctrlCfg.AdmissionFairSharing,
+			ConfigFromScenario:    bundle.KueueConfiguration != nil,
+			Extensions:            mgr.Extensions,
+		})
+		announceAutoScrape(out, plan.ScrapeInterval, plan.AutoScrapePlannedSec, false)
 	}
-	PrintScenarioOutline(out, bundle, ScenarioOutlineOptions{
-		Speedup:               opts.Speedup,
-		EnableFairSharing:     bannerFS,
-		ReusedChamber:         opts.SkipChamberDeploy,
-		WaitForPodsReady:      ctrlCfg.WaitForPodsReady,
-		FairSharingStrategies: ctrlCfg.FairSharingStrategies,
-		AdmissionFairSharing:  ctrlCfg.AdmissionFairSharing,
-		ConfigFromScenario:    bundle.KueueConfiguration != nil,
-		Extensions:            mgr.Extensions,
-	})
-	announceAutoScrape(out, plan.ScrapeInterval, plan.AutoScrapePlannedSec, false)
 
 	hasDynamicNodeAdd := false
 	for _, ie := range bundle.ScheduledInfraEvents {
@@ -215,11 +223,11 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	hasWorkloads := len(bundle.ScheduledWorkflows) > 0 || len(bundle.InitialWorkloads) > 0 ||
 		len(bundle.InitialDeployments) > 0 || len(bundle.InitialPods) > 0
 	useDefaultNodesFallback := len(bundle.Nodes) == 0 && !hasDynamicNodeAdd && hasWorkloads
-	if useDefaultNodesFallback {
+	if useDefaultNodesFallback && !delegateInCluster {
 		fmt.Fprintln(errOut, "WARNING: infra.json defines 0 KWOK Nodes and no post-t0 Node creation events; keeping default chamber KWOK Nodes so local workloads can schedule.")
 	}
 
-	shouldCleanupChamber := !opts.NoCleanup
+	shouldCleanupChamber := workerCfg == nil && !opts.NoCleanup
 	cleanupChamberBounded := func(reason string) {
 		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
@@ -227,7 +235,7 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			fmt.Fprintf(errOut, "WARNING: chamber '%s' cleanup failed (%s): %v\n", mgr.ChamberNamespace, reason, cErr)
 		}
 	}
-	if !opts.SkipChamberDeploy {
+	if workerCfg == nil && !opts.SkipChamberDeploy {
 		setInitialNodes := !useDefaultNodesFallback
 		if err := mgr.DeployChamber(ctx, bundle.Nodes, setInitialNodes); err != nil {
 			if shouldCleanupChamber && mgr.CreatedNamespaceInThisRun() {
@@ -242,8 +250,8 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}()
 
-	updatedKueueImage := ""
-	if opts.SkipChamberDeploy && (strings.TrimSpace(opts.KueueBuildDir) != "" || strings.TrimSpace(opts.KueueImage) != "") {
+	updatedKueueImage := opts.EffectiveKueueImage
+	if workerCfg == nil && opts.SkipChamberDeploy && (strings.TrimSpace(opts.KueueBuildDir) != "" || strings.TrimSpace(opts.KueueImage) != "") {
 		if strings.TrimSpace(opts.KueueBuildDir) != "" {
 			builtRef, builtDig, err := mgr.BuildAndPushKueueImage(ctx, opts.KueueBuildDir, "adhoc", "", nil, true)
 			if err != nil {
@@ -267,7 +275,28 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}
 
-	fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' on localhost:%d...\n", mgr.ChamberNamespace, mgr.APIServerPort)
+	if delegateInCluster {
+		imgCtx, imgCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		effImg := resolveEffectiveKueueImage(imgCtx, mgr, updatedKueueImage)
+		imgCancel()
+		exitCode, runErr := runSingleChamberInClusterHost(ctx, opts, plan, effImg, out, errOut)
+		if runErr != nil {
+			return 1, runErr
+		}
+		if !shouldCleanupChamber {
+			kcCtx, kcCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_, _ = mgr.WriteLocalKubeconfig(kcCtx, true, false)
+			kcCancel()
+			printSingleChamberNoCleanupNote(out, mgr, bundle)
+		}
+		return exitCode, nil
+	}
+
+	if mgr.InCluster {
+		fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' via in-cluster service...\n", mgr.ChamberNamespace)
+	} else {
+		fmt.Fprintf(out, "==> Connecting to chamber KWOK kube-apiserver in '%s' on localhost:%d...\n", mgr.ChamberNamespace, mgr.APIServerPort)
+	}
 	client, err := mgr.EnsureKWOKConnection(ctx, false)
 	if err != nil {
 		return 1, err
@@ -476,10 +505,15 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	}
 
 	exitCode := replayResult.ExitCode()
-	if shouldCleanupChamber {
+	if shouldCleanupChamber || workerCfg != nil {
 		return exitCode, nil
 	}
 
+	printSingleChamberNoCleanupNote(out, mgr, bundle)
+	return exitCode, nil
+}
+
+func printSingleChamberNoCleanupNote(out io.Writer, mgr *chamber.ChamberManager, bundle *ScenarioBundle) {
 	fmt.Fprintf(out, "\nChamber '%s' left running (--no-cleanup).\n", mgr.ChamberNamespace)
 	fmt.Fprintln(out, "  Note: background port-forwards stopped on exit; restart port-forwarding before running kubectl.")
 	fmt.Fprintf(out, "  make port-forward NAMESPACE=%s LOCAL_APISERVER_PORT=%d\n", mgr.ChamberNamespace, mgr.APIServerPort)
@@ -488,7 +522,6 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	fmt.Fprintf(out, "  kubectl -n %s get clusterqueues,localqueues,jobsets,workloads,pods\n", bundle.PrimaryWorkloadNamespace)
 	fmt.Fprintf(out, "To clean up workloads only: kueue-optimizer testrunner --cleanup-workloads --namespace %s\n", mgr.ChamberNamespace)
 	fmt.Fprintf(out, "To tear down the chamber  : kueue-optimizer testrunner --cleanup --namespace %s\n", mgr.ChamberNamespace)
-	return exitCode, nil
 }
 
 func printSingleChamberExecutionSummary(
@@ -593,8 +626,8 @@ func runSingleChamberMetricsReport(
 	}
 	promURL := ""
 	queryEnd := replayResult.EndEpoch
-	if port, err := mgr.EnsurePrometheusConnection(ctx, 30*time.Second); err == nil && port > 0 {
-		promURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	if _, err := mgr.EnsurePrometheusConnection(ctx, 30*time.Second); err == nil {
+		promURL = mgr.EffectivePrometheusURL()
 		if ts, err := mgr.WaitForPrometheusScrape(ctx, replayResult.EndEpoch); err == nil && float64(ts) > queryEnd {
 			queryEnd = float64(ts)
 		}
