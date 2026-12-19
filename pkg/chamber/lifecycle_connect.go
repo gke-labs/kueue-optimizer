@@ -88,6 +88,11 @@ func (m *ChamberManager) WriteLocalKubeconfig(ctx context.Context, preferCluster
 		"https://kwok-kube-apiserver:6443",
 		fmt.Sprintf("https://127.0.0.1:%d", m.APIServerPort),
 	)
+	kcText = strings.ReplaceAll(
+		kcText,
+		"https://127.0.0.1:6443",
+		fmt.Sprintf("https://127.0.0.1:%d", m.APIServerPort),
+	)
 	kcBytes := []byte(kcText)
 	if err := WriteFileMode(m.KubeconfigPath, kcBytes, 0o600); err != nil {
 		return "", err
@@ -111,6 +116,9 @@ func (m *ChamberManager) EffectivePrometheusURL() string {
 	if m.InCluster {
 		if u := strings.TrimRight(strings.TrimSpace(m.InClusterPrometheusURL), "/"); u != "" {
 			return u
+		}
+		if m.SinglePod {
+			return "http://127.0.0.1:9090"
 		}
 		return fmt.Sprintf("http://prometheus.%s.svc:9090", m.ChamberNamespace)
 	}

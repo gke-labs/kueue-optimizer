@@ -66,12 +66,20 @@ spec:
         args:
         - --config=/controller_manager_config.yaml
         - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --zap-log-level=2
+        - --zap-devel=false
+        - --zap-log-level=error
+        - --zap-stacktrace-level=panic
+        - --kube-api-qps=5000
+        - --kube-api-burst=10000
         env:
         - name: NAMESPACE
           value: jobset-system
         - name: KUBECONFIG
           value: /etc/kubernetes/pki/kubeconfig
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 1536MiB
         ports:
         - name: webhook
           containerPort: 9443
@@ -109,7 +117,6 @@ spec:
             cpu: 1350m
             memory: 1382Mi
           limits:
-            cpu: 5400m
             memory: 11059Mi
         volumeMounts:
         - name: manager-config

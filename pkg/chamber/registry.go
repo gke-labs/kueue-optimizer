@@ -526,6 +526,9 @@ func (m *ChamberManager) StageRegistryOnly(ctx context.Context, timeout time.Dur
 	if err := m.waitForDeploymentReady(ctx, "kwok-registry", timeout); err != nil {
 		return "", err
 	}
+	m.mu.Lock()
+	m.standaloneRegistryStaged = true
+	m.mu.Unlock()
 	return m.EnsureRegistryConnection(ctx, 60*time.Second)
 }
 
@@ -600,6 +603,25 @@ func (m *ChamberManager) EnsureRegistryConnection(ctx context.Context, timeout t
 	return fmt.Sprintf("localhost:%d", regPort), nil
 }
 
+func (m *ChamberManager) resolveLiveRegistryTarget(ctx context.Context, host *k8sclient.HostClient) (depName, containerName string, err error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	_, gErr := host.GetDeployment(checkCtx, m.ChamberNamespace, "kwok-registry")
+	cancel()
+	if gErr == nil {
+		return "kwok-registry", "", nil
+	}
+	if !apierrors.IsNotFound(gErr) {
+		return "", "", gErr
+	}
+	spCtx, spCancel := context.WithTimeout(ctx, 15*time.Second)
+	_, spErr := host.GetDeployment(spCtx, m.ChamberNamespace, schema.SinglePodChamberDeploymentName)
+	spCancel()
+	if spErr == nil {
+		return schema.SinglePodChamberDeploymentName, "registry", nil
+	}
+	return "kwok-registry", "", gErr
+}
+
 func (m *ChamberManager) ensureRegistryStagedOrConnected(ctx context.Context, stageIfNeeded bool) error {
 	if m.registryBaseURLOverride != "" {
 		return nil
@@ -609,9 +631,7 @@ func (m *ChamberManager) ensureRegistryStagedOrConnected(ctx context.Context, st
 		if err != nil {
 			return err
 		}
-		checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		_, gErr := host.GetDeployment(checkCtx, m.ChamberNamespace, "kwok-registry")
-		cancel()
+		_, _, gErr := m.resolveLiveRegistryTarget(ctx, host)
 		if gErr != nil {
 			if !apierrors.IsNotFound(gErr) {
 				return fmt.Errorf("check deployment/kwok-registry in namespace %q before staging: %w", m.ChamberNamespace, gErr)
@@ -671,20 +691,24 @@ func (m *ChamberManager) GetChamberRegistryMemoryUsage(ctx context.Context) (*Re
 	if err != nil {
 		return nil, err
 	}
+	depName, ctrName, err := m.resolveLiveRegistryTarget(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("locate chamber registry deployment in %q: %w", m.ChamberNamespace, err)
+	}
 	execCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, "kwok-registry", "", []string{"df", "-Pk", "/var/lib/registry"})
+	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, depName, ctrName, []string{"df", "-Pk", "/var/lib/registry"})
 	if err != nil {
 		if msg := strings.TrimSpace(stderr); msg != "" {
-			return nil, fmt.Errorf("exec df in deployment/kwok-registry (%s): %w: %s", m.ChamberNamespace, err, msg)
+			return nil, fmt.Errorf("exec df in deployment/%s (%s): %w: %s", depName, m.ChamberNamespace, err, msg)
 		}
-		return nil, fmt.Errorf("exec df in deployment/kwok-registry (%s): %w", m.ChamberNamespace, err)
+		return nil, fmt.Errorf("exec df in deployment/%s (%s): %w", depName, m.ChamberNamespace, err)
 	}
 	if strings.TrimSpace(stdout) == "" {
 		if msg := strings.TrimSpace(stderr); msg != "" {
-			return nil, fmt.Errorf("df -Pk /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout: %s", m.ChamberNamespace, msg)
+			return nil, fmt.Errorf("df -Pk /var/lib/registry in deployment/%s (%s) produced empty stdout: %s", depName, m.ChamberNamespace, msg)
 		}
-		return nil, fmt.Errorf("df -Pk /var/lib/registry in deployment/kwok-registry (%s) produced empty stdout", m.ChamberNamespace)
+		return nil, fmt.Errorf("df -Pk /var/lib/registry in deployment/%s (%s) produced empty stdout", depName, m.ChamberNamespace)
 	}
 	return parseDFOutput(stdout)
 }
@@ -726,11 +750,15 @@ func parseDFOutput(stdout string) (*RegistryMemoryUsage, error) {
 	}, nil
 }
 
-// GarbageCollectChamberRegistry runs `registry garbage-collect` inside deployment/kwok-registry.
+// GarbageCollectChamberRegistry runs `registry garbage-collect` inside the chamber registry deployment.
 func (m *ChamberManager) GarbageCollectChamberRegistry(ctx context.Context, deleteUntagged bool) (string, error) {
 	host, err := m.EnsureHostClient()
 	if err != nil {
 		return "", err
+	}
+	depName, ctrName, err := m.resolveLiveRegistryTarget(ctx, host)
+	if err != nil {
+		return "", fmt.Errorf("locate chamber registry deployment in %q: %w", m.ChamberNamespace, err)
 	}
 	cmd := []string{"registry", "garbage-collect"}
 	if deleteUntagged {
@@ -739,7 +767,7 @@ func (m *ChamberManager) GarbageCollectChamberRegistry(ctx context.Context, dele
 	cmd = append(cmd, "/etc/docker/registry/config.yml")
 	execCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, "kwok-registry", "", cmd)
+	stdout, stderr, err := host.ExecInDeployment(execCtx, m.ChamberNamespace, depName, ctrName, cmd)
 	if err != nil {
 		return stdout + stderr, err
 	}

@@ -106,6 +106,12 @@ spec:
         - --listen-client-urls=http://0.0.0.0:2379
         - --initial-cluster=node0=http://0.0.0.0:2380
         - --initial-cluster-state=new
+        - --log-level=error
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 3GiB
         ports:
         - name: client
           containerPort: 2379
@@ -142,11 +148,12 @@ spec:
             cpu: 675m
             memory: 1382Mi
           limits:
-            cpu: 5400m
             memory: 11059Mi
         volumeMounts:
         - name: etcd-data
           mountPath: /etcd-data
       volumes:
       - name: etcd-data
-        emptyDir: {}
+        emptyDir:
+          medium: Memory
+          sizeLimit: 6Gi

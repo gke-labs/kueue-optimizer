@@ -76,6 +76,7 @@ type ChamberOptions struct {
 	KueueResourceProfile         string
 	StrictFeatureGates           bool
 	EnablePprof                  bool
+	SinglePod                    bool
 	KueueImage                   string
 	KueueBuildDir                string
 	EnableFairSharing            *bool
@@ -117,6 +118,7 @@ type ChamberManager struct {
 	KueueResourceProfile         string
 	StrictFeatureGates           bool
 	EnablePprof                  bool
+	SinglePod                    bool
 	KueueImage                   string
 	KueueBuildDir                string
 	EnableFairSharing            bool
@@ -173,6 +175,7 @@ type ChamberManager struct {
 	strippedFeatureGates                []string
 	pendingKueueRestart                 bool
 	createdNamespaceInThisRun           bool
+	standaloneRegistryStaged            bool
 	tmpDeployDir                        string
 	tmpPKIDir                           string
 	pkiSource                           string
@@ -401,7 +404,11 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 			kcPath = ChamberKubeconfigPath
 		}
 		if inClusterPromURL == "" {
-			inClusterPromURL = fmt.Sprintf("http://prometheus.%s.svc:9090", chamberNS)
+			if opts.SinglePod {
+				inClusterPromURL = "http://127.0.0.1:9090"
+			} else {
+				inClusterPromURL = fmt.Sprintf("http://prometheus.%s.svc:9090", chamberNS)
+			}
 		}
 	} else {
 		kcPath = schema.ResolveKubeconfigPath(chamberNS, opts.KubeconfigOut, rootDir, opts.ScopeKubeconfigByNamespace)
@@ -433,6 +440,7 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		KueueResourceProfile:         kueueProfile,
 		StrictFeatureGates:           opts.StrictFeatureGates,
 		EnablePprof:                  opts.EnablePprof,
+		SinglePod:                    opts.SinglePod,
 		KueueImage:                   strings.TrimSpace(opts.KueueImage),
 		KueueBuildDir:                buildDir,
 		EnableFairSharing:            enableFS,
@@ -613,8 +621,18 @@ func (m *ChamberManager) ExtensionDeploymentNames() []string {
 
 // HealthComponents maps component/key -> Deployment name monitored during chamber replay health checks.
 func (m *ChamberManager) HealthComponents() map[string]string {
-	comps := make(map[string]string, len(schema.ChamberCoreHealthComponents)+len(m.Extensions))
-	maps.Copy(comps, schema.ChamberCoreHealthComponents)
+	core := schema.ChamberCoreHealthComponents
+	if m.SinglePod {
+		core = schema.SinglePodChamberCoreHealthComponents
+	}
+	comps := make(map[string]string, len(core)+len(m.Extensions)+1)
+	maps.Copy(comps, core)
+	m.mu.Lock()
+	hasStandaloneReg := m.standaloneRegistryStaged
+	m.mu.Unlock()
+	if m.SinglePod && hasStandaloneReg {
+		comps["registry"] = "kwok-registry"
+	}
 	for _, dep := range m.ExtensionDeploymentNames() {
 		if _, exists := comps[dep]; !exists {
 			comps[dep] = dep

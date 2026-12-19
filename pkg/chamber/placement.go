@@ -32,6 +32,7 @@ import (
 // pods and flags co-location conditions that can skew Kueue CPU/GC timings in benchmarks.
 type ChamberPlacementReport struct {
 	ChamberNamespace      string   `json:"chamberNamespace"`
+	SinglePod             bool     `json:"singlePod,omitempty"`
 	KueueNode             string   `json:"kueueNode,omitempty"`
 	APIServerNode         string   `json:"apiServerNode,omitempty"`
 	EtcdNode              string   `json:"etcdNode,omitempty"`
@@ -69,7 +70,7 @@ func activePodNodeByComponent(pods []corev1.Pod) map[string]string {
 }
 
 // CheckChamberPodPlacement inspects host-cluster Pod placement for chamberNamespace and
-// best-effort checks across all chamber namespaces for co-located kueue-controller-manager pods.
+// best-effort checks across all chamber namespaces for co-located chamber / kueue pods.
 func CheckChamberPodPlacement(ctx context.Context, host *k8sclient.HostClient, chamberNamespace string) (*ChamberPlacementReport, error) {
 	if host == nil {
 		return nil, fmt.Errorf("host client must not be nil")
@@ -99,31 +100,51 @@ func CheckChamberPodPlacement(ctx context.Context, host *k8sclient.HostClient, c
 		SchedulerNode:         nodesByComp["kube-scheduler"],
 	}
 
+	if spNode := nodesByComp["chamber"]; spNode != "" {
+		rep.SinglePod = true
+		rep.KueueNode = spNode
+		rep.APIServerNode = spNode
+		rep.EtcdNode = spNode
+		rep.ControllerManagerNode = spNode
+		rep.SchedulerNode = spNode
+	}
+
 	if rep.KueueNode != "" {
-		if rep.APIServerNode != "" && rep.KueueNode == rep.APIServerNode {
-			rep.CoLocatedWithAPI = true
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf(
-				"Host-node co-location in chamber '%s': kueue-controller-manager and kwok-kube-apiserver share node %q (may skew GC pauses and replay CPU).",
-				ns, rep.KueueNode,
-			))
-		}
-		if rep.EtcdNode != "" && rep.KueueNode == rep.EtcdNode {
-			rep.CoLocatedWithEtcd = true
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf(
-				"Host-node co-location in chamber '%s': kueue-controller-manager and kwok-etcd share node %q (may skew GC pauses and replay CPU).",
-				ns, rep.KueueNode,
-			))
+		// In multi-pod mode, warn when Kueue shares a node with apiserver or etcd.
+		// In opt-in --single-pod mode, intra-chamber co-location is intentional.
+		if !rep.SinglePod {
+			if rep.APIServerNode != "" && rep.KueueNode == rep.APIServerNode {
+				rep.CoLocatedWithAPI = true
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+					"Host-node co-location in chamber '%s': kueue-controller-manager and kwok-kube-apiserver share node %q (may skew GC pauses and replay CPU).",
+					ns, rep.KueueNode,
+				))
+			}
+			if rep.EtcdNode != "" && rep.KueueNode == rep.EtcdNode {
+				rep.CoLocatedWithEtcd = true
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+					"Host-node co-location in chamber '%s': kueue-controller-manager and kwok-etcd share node %q (may skew GC pauses and replay CPU).",
+					ns, rep.KueueNode,
+				))
+			}
 		}
 
-		// Best-effort cluster-wide check for parallel chambers sharing the same host node.
+		// Best-effort cluster-wide check for parallel chambers sharing the same host node
+		// across both multi-pod (component=kueue-controller-manager) and single-pod (component=chamber).
 		// Gracefully ignored if running with namespace-scoped RBAC (e.g. in-cluster worker).
-		allCtx, allCancel := context.WithTimeout(ctx, 10*time.Second)
-		allKueuePods, allErr := host.ListPods(allCtx, metav1.NamespaceAll, "app.kubernetes.io/component=kueue-controller-manager,app.kubernetes.io/part-of=kueue-optimizer")
-		allCancel()
-		if allErr == nil && allKueuePods != nil {
-			otherSet := make(map[string]bool)
-			for i := range allKueuePods.Items {
-				p := &allKueuePods.Items[i]
+		otherSet := make(map[string]bool)
+		for _, sel := range []string{
+			"app.kubernetes.io/component=kueue-controller-manager,app.kubernetes.io/part-of=kueue-optimizer",
+			"app.kubernetes.io/component=chamber,app.kubernetes.io/part-of=kueue-optimizer",
+		} {
+			allCtx, allCancel := context.WithTimeout(ctx, 10*time.Second)
+			allPods, allErr := host.ListPods(allCtx, metav1.NamespaceAll, sel)
+			allCancel()
+			if allErr != nil || allPods == nil {
+				continue
+			}
+			for i := range allPods.Items {
+				p := &allPods.Items[i]
 				if p.Namespace == "" || p.Namespace == ns || p.DeletionTimestamp != nil {
 					continue
 				}
@@ -134,14 +155,18 @@ func CheckChamberPodPlacement(ctx context.Context, host *k8sclient.HostClient, c
 					otherSet[p.Namespace] = true
 				}
 			}
-			if len(otherSet) > 0 {
-				rep.CoLocatedOtherChamber = schema.SortedKeys(otherSet)
-				slices.Sort(rep.CoLocatedOtherChamber)
-				rep.Warnings = append(rep.Warnings, fmt.Sprintf(
-					"Host-node co-location across chambers: kueue-controller-manager in '%s' shares node %q with chamber(s) [%s] (may skew parallel A/B benchmark timings).",
-					ns, rep.KueueNode, strings.Join(rep.CoLocatedOtherChamber, ", "),
-				))
+		}
+		if len(otherSet) > 0 {
+			rep.CoLocatedOtherChamber = schema.SortedKeys(otherSet)
+			slices.Sort(rep.CoLocatedOtherChamber)
+			label := "kueue-controller-manager"
+			if rep.SinglePod {
+				label = "single-pod chamber"
 			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf(
+				"Host-node co-location across chambers: %s in '%s' shares node %q with chamber(s) [%s] (may skew parallel A/B benchmark timings).",
+				label, ns, rep.KueueNode, strings.Join(rep.CoLocatedOtherChamber, ", "),
+			))
 		}
 	}
 	return rep, nil

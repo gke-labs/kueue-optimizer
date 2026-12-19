@@ -1,54 +1,104 @@
-# Choosing Chamber Duration & Speedup (`--duration` / `--speedup`)
+# Choosing Chamber Duration, Speedup & Cluster Sizing (`--duration` / `--speedup` / `--single-pod`)
 
 Time compression (`--speedup`) shrinks simulated job arrivals and durations while Kubernetes, Kueue, JobSet, and KWOK control-plane reconciliation still execute in real wall-clock seconds. Compressing a trace too aggressively adds systematic bias (fixed pod startup/teardown time consumes compressed runtime) and high run-to-run volatility (control-plane API saturation).
 
-The thresholds below are calibrated from `45` replicated runs (`n = 3` per point across `5m`, `10m`, `15m`, `20m`, and `30m` at `12` parallel chambers) across [`testscenarios/sample-scrape`](testscenarios/sample-scrape/README.md) (baseline and `StrictFIFO` Option 1) and a contrasting short-duration, pod-heavy bursty synthetic GPU benchmark (`6h` original trace span).
+By default, every `kueue-optimizer` chamber runs with tuned control-plane settings — memory-only `etcd` (`emptyDir: { medium: Memory, sizeLimit: 6Gi }` with `fsync` preserved), error-only controller logging, Go GC tuning (`GOGC=600` with per-container `GOMEMLIMIT` ceilings totaling `21.0 GiB` and uncapped `limits.cpu`), and Kubernetes/KWOK/Kueue/JobSet throughput settings (`ConcurrentWatchObjectDecode=true`, `SchedulerAsyncAPICalls=true`, scheduler `parallelism: 64`, `clientConnection` `5000/10000`, expanded KCM/KWOK workers, and unused KCM controllers disabled). For maximum high-speedup repeatability on homogeneous `>= 8`-vCPU / `>= 28 GiB`-RAM nodes, pass opt-in **`--single-pod`** to co-locate all `10` chamber containers into a single `Deployment/kwok-chamber` Pod with loopback (`127.0.0.1`) traffic and strict `1:1` host-node isolation.
+
+The thresholds below are calibrated from replicated multi-chamber sweeps across [`testscenarios/sample-scrape`](testscenarios/sample-scrape/README.md) (baseline and `StrictFIFO` Option 1, `320` nodes, `4,000` workloads) and a contrasting short-duration, pod-heavy bursty GPU benchmark (`390` nodes, `6h` original trace span) running up to `12` parallel chambers on dedicated `8`-vCPU / `32 GiB` (`29.15 GiB` allocatable) host nodes.
 
 ---
 
-## Volatility Warning: Avoid `< 10 min` Chambers or `> 36x` Speedup on Typical Traces
+## Volatility & Accuracy Guide: Multi-Pod vs. Opt-In `--single-pod`
 
-Empirical sweeps across `6h` traces show that **below `10` wall-clock minutes — or above `~36x` speedup on a typical `6h` trace — both utilization and wait times become volatile and unrepresentative** as internal `kwok-kube-apiserver`, JobSet, Kueue, and KWOK reconciliation queues saturate:
+High speedup (`>= 36x–72x` on a `6h` trace) amplifies both internal control-plane latency and host-node scheduling jitter:
 
-- **At or below `5m` (`>= 72x` on a `6h` trace):** Effective cluster saturation (`Sec 5.4`) drops **`40%–64%`** below converged `30m (12x)` values with **`20%–45%` run-to-run CV** (`16.7%–38.9%` range on `sample-scrape` baseline), and A/B policy deltas break down. On `testscenarios/sample-scrape`, a true **`+27.2 pp`** saturation gain (`Option 1 StrictFIFO` vs. Baseline at `30m / 12x`) collapsed to **`+4.3 ± 8.1 pp`** (`15.9%` recovery) at `5m (72x)`, while the finished-workload delta flipped sign (`-46` vs. `+566` at `30m`). Reserve `<= 5m` chambers strictly for smoke/wiring checks.
-- **At `10m` (`36x` on a `6h` trace):** Exits the `< 10m` collapse regime (`+12` to `+40 pp` jump from `5m`), and moderate-throughput runs tighten (`sample-scrape` baseline reaches `3.8%` CV and `-7.8%` bias). However, high-throughput and short-duration bursty traces still exhibit **`~9%` CV** and **`-15%` to `-21%`** downward saturation bias, recovering **`69%`** (`+18.8 ± 3.8 pp`) of the `30m` A/B delta on `sample-scrape`.
+- **Default multi-pod mode (best portability, MultiKueue, and multi-node scaling):**
+  - **Avoid `< 10m` (`>= 72x` on a `6h` trace) for scheduling metrics:** Before tuning, untuned multi-pod chambers at `5m (72x)` collapsed `Sec 5.4` saturation by `40%–64%` (`20%–45%` CV) and recovered only `15.7%` of the `sample-scrape` A/B delta. While the default control-plane tuning (RAM `etcd`, error-only logs, `GOGC=600`, K8s throughput flags) removes disk `fsync`, log, and GC bottlenecks in multi-pod mode as well, multi-pod components still traverse cross-node cluster networking and can experience cross-chamber pod co-location on busy clusters. Reserve **`15m–20m` (`18x–24x`)** for decision-grade runs and **`30m` (`12x`)** for tight wait-time CIs and bursty short-job traces.
+- **Opt-in `--single-pod` mode (best high-speedup fidelity & repeatability on `>= 8`-vCPU / `>= 28 GiB` nodes):**
+  - Guarantees `1:1` chamber-to-node isolation (`6,400m` CPU request prevents two chambers from sharing an `8`-vCPU node) and eliminates cross-node network hops (`127.0.0.1` loopback).
+  - **At `5m` (`72x` on a `6h` trace, `n = 5`):** `Sec 5.4` CV tightens to **`1.4%–4.3%`** (`1.4%` on `sample-scrape` Option 1 vs. `19.0%` untuned single-pod and `25.6%` untuned multi-pod), recovering **`91.5%`** (`+25.25 ± 0.89 pp` SE) of the converged `30m` A/B delta (`+27.59 pp`). However, absolute `Sec 5.4` saturation still carries **`-11%` to `-12%`** downward bias on `sample-scrape` and **`-27.4%`** bias on bursty short-job GPU workloads, and eviction counts remain compressed (`~516` vs. `1,378` at `30m`). Use `5m` with `--single-pod` for **fast directional A/B screening**, not absolute utilization reporting.
+  - **At `10m` (`36x` on a `6h` trace, `n = 5`):** Reaches **`-2.3%` to `-3.5%`** bias (`0.5%–1.0%` CV) on `sample-scrape` and recovers **`94.1%`** (`+25.97 ± 0.30 pp` SE) of the `30m` A/B delta, while cutting bursty GPU bias to **`-9.3%`** (`4.3%` CV). Suitable for decision-grade A/B comparisons on moderate-duration traces.
+  - **At `30m` (`12x` on a `6h` trace):** Matches untuned `30m` parity within normal replicate variance (`|z| <= 1.1`), confirming the tuning preserves Kueue scheduling semantics (TAS, Fair Sharing, Preemption, webhooks, and all `12` integration frameworks remain unmodified).
 
 ---
 
 ## Recommended Chamber Duration & Speedup Advisory
 
-Size each chamber's compressed wall-clock duration (`--duration = trace_span / --speedup`) and replicate count (`n`) to match your evaluation goal. The table below is calibrated for a **`6h` trace**; scale `--duration` proportionally for longer or shorter traces while keeping `--speedup` within the content limits below:
+Size each chamber's compressed wall-clock duration (`--duration = trace_span / --speedup`) and replicate count (`n`) to match your evaluation goal. The table below is calibrated for a **`6h` trace**; scale `--duration` proportionally for longer or shorter traces while keeping `--speedup` within the trace-content limits below:
 
-| Goal | Recommended Chamber Length (`6h` Trace) | Target `--speedup` | Replicates (`n`) | Expected Fidelity & Trade-Off |
+| Goal | Default Multi-Pod (`6h` Trace) | Opt-In `--single-pod` (`6h` Trace) | Replicates (`n`) | Expected Fidelity & Trade-Off |
 | :--- | :---: | :---: | :---: | :--- |
-| **Smoke / wiring check only** | `<= 5m` | `>= 72x` | `1` | Verifies manifests and replay only; `Sec 5.4` drops `40%–64%` (`20%–45%` CV) and A/B deltas can collapse or invert. |
-| **Coarse directional screening** *(large gains `>= 15 pp`)* | **`10m`** | **`<= 36x`** *(short/bursty jobs: `<= 24x`)* | `3` | Leaves the `5m` collapse regime (`3.8%–9.1%` CV), but under-recovers high-throughput/short-job traces (`-15%` to `-21%` bias; `~69%` of the `+27.2 pp` A/B delta on `sample-scrape`). |
-| **Decision-grade default** *(effective saturation, throughput, A/B deltas)* | **`15m–20m`** | **`18x–24x`** *(short/bursty jobs: `15x–18x`)* | `3` | Best accuracy-per-minute default (`~17m–23m` E2E). `15m (24x)` brings `Sec 5.4` CV to **`0.2%–3.4%`** (`-5%` to `-7%` bias, **`91.5%`** A/B delta recovery); `20m (18x)` reaches full A/B parity (**`101.0%`**, `±0.98 pp` SE; `0.8%–3.6%` CV). |
-| **Tight precision & short-job/bursty validation** *(tight `ALL` wait CIs)* | **`30m`** | **`12x`** | `3` | Adds a small `+1.9` to `+3.2 pp` convergence tail over `20m` (`~33m` E2E), tightening `Sec 5.4` CV to **`0.6%–1.3%`** and `ALL` average wait CV to **`2.0%–5.3%`**. |
+| **Smoke / wiring check only** | `<= 5m` (`>= 72x`) | `<= 5m` (`>= 72x`) | `1` | Verifies manifests, queues, and replay wiring only. |
+| **Fast directional A/B screening** *(large gains `>= 10 pp`)* | **`10m`** (`<= 36x`) | **`5m`** (`<= 72x`) | `3` | `--single-pod` at `5m (72x)` reaches `1.4%–4.3%` CV and `91.5%` A/B delta recovery on `sample-scrape`, with `-11%` to `-27%` absolute saturation bias. |
+| **Decision-grade A/B & macro saturation** | **`15m–20m`** (`18x–24x`) | **`10m–15m`** (`24x–36x`) | `3` | Best accuracy-per-minute default. `--single-pod` at `10m (36x)` achieves `0.5%–1.0%` CV and `-2.3%` to `-3.5%` bias on `sample-scrape` (`94.1%` A/B recovery) and `-9.3%` on bursty GPU traces. |
+| **Tight precision, exact evictions & short-job/bursty validation** | **`30m`** (`12x`) | **`20m–30m`** (`12x–18x`) | `3` | Needed when absolute `Sec 5.4` bias must stay `< 5%` on bursty short-job traces or when comparing exact preemption/eviction counts (`reclaimWithinCohort: Any`). |
 
-### Empirical Convergence & Jitter Profile (`6h` Traces, `n = 3`)
+### Empirical Convergence & Jitter Profile (`6h` Traces, `12` Parallel Chambers)
 
-| Duration (`--speedup`) | `Sec 5.4` Run-to-Run CV | Bias vs. `30m (12x)` | Consecutive `Sec 5.4` Step Gain | `ALL` Avg Wait CV | `sample-scrape` A/B Delta Recovery |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`5m` (`72x`)** | `20.2%–44.7%` | `-40.4%` to `-63.6%` | — | `12.0%–24.4%` | `15.9%` (`+4.3 ± 8.1 pp`) |
-| **`10m` (`36x`)** | `3.8%–9.1%` | `-7.8%` to `-20.8%` | `+12.1` to `+40.0 pp` *(from `5m`)* | `4.9%–15.1%` | `69.0%` (`+18.8 ± 3.8 pp`) |
-| **`15m` (`24x`)** | **`0.2%–3.4%`** | **`-5.0%` to `-7.2%`** | `+1.6` to `+8.4 pp` *(from `10m`)* | `6.6%–8.5%` | **`91.5%`** (`+24.9 ± 1.4 pp`) |
-| **`20m` (`18x`)** | **`0.8%–3.6%`** | **`-2.2%` to `-5.1%`** | `+0.7` to `+3.2 pp` *(from `15m`)* | `7.6%–10.1%` | **`101.0%`** (`+27.5 ± 1.0 pp`) |
-| **`30m` (`12x`, Ref)** | **`0.6%–1.3%`** | `0.0%` | `+1.9` to `+3.2 pp` *(from `20m`)* | **`2.0%–5.3%`** | **`100.0%`** (`+27.2 ± 0.6 pp`) |
+| Duration (`--speedup`) | Baseline Multi-Pod `Sec 5.4` CV (Bias vs. `30m`) | Tuned `--single-pod` `Sec 5.4` CV (Bias vs. `30m`) | `sample-scrape` A/B Delta Recovery (`Base MP → Tuned SP`) |
+| :--- | :---: | :---: | :---: |
+| **`5m` (`72x`)** | `20.2%–44.7%` (`-41.5%` to `-64.0%`) | **`1.4%–4.3%`** (`-11.1%` to `-27.4%`) | `15.7%` (`±8.1 pp`) → **`91.5%`** (`+25.25 ± 0.89 pp`) |
+| **`10m` (`36x`)** | `3.8%–9.1%` (`-8.9%` to `-22.3%`) | **`0.5%–4.3%`** (`-2.3%` to `-9.3%`) | `68.0%` (`±3.8 pp`) → **`94.1%`** (`+25.97 ± 0.30 pp`) |
+| **`15m` (`24x`)** | `0.2%–3.4%` (`-5.0%` to `-7.2%`) | `<= 2%–3%` | `91.5%` (`±1.4 pp`) → `>= 95%` |
+| **`30m` (`12x`, Ref)** | `0.6%–1.3%` (`-1.2%` to `-1.8%`) | **`0.3%–2.6%`** (`-1.7%` to `+1.9%`) | `98.6%` (`±0.6 pp`) → **`96.0%–100.0%`** |
 
-*Note: Even at `30m (12x)`, absolute eviction counts on aggressive preemption policies (`reclaimWithinCohort: Any`) continue drifting slightly upward (`770 -> 873 -> 1,115` across `15m -> 20m -> 30m` on `sample-scrape` baseline) because more real wall-clock scheduling cycles occur per workload duration.*
+*Note: Even at `30m (12x)`, absolute eviction counts on aggressive preemption policies (`reclaimWithinCohort: Any`) continue drifting upward (`~516 → 836 → 1,378` across `5m → 10m → 30m` on `sample-scrape` baseline) because more real wall-clock scheduling cycles occur per workload duration.*
 
 ---
 
-## Adjusting `--speedup` to Your Trace Content & Host Cluster
+## Scaling Chamber CPU & Memory by Test Dimensions
 
-Because control-plane load depends on trace content rather than trace length alone, pick the lowest `--speedup` (`S`) permitted by all four constraints below:
+A chamber's **CPU demand** is governed primarily by the **compressed pod and object churn rate** (`pods/s = raw_pods/s × speedup`), whereas its **memory demand** is governed primarily by **cluster size (`N_nodes`) and cumulative retained objects (`N_workloads`, `N_pods`)** — because `kueue-optimizer testrunner` strips `ttlSecondsAfterFinished` so finished workloads/pods remain queryable for the end-of-run `Section 5.4` saturation snapshot, and both `etcd` (`tmpfs`) and `kube-apiserver` watch caches hold them in RAM.
+
+### Sizing Matrix by Test Dimensions
+
+Use the table below to size host nodes, select `--resource-profile` / per-component overrides, and pick between default multi-pod and opt-in `--single-pod`:
+
+| Scale Tier | Nodes (`N`) | Workloads (Cumulative) | Cumulative Pods | Compressed Creation Rate (`pods/s`) | Recommended Host Budget / Chamber | Recommended CLI Profiles & Topology |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Tiny / CI / Self-Tests** *(e.g. `demo`, `st01–st101`, `kind`)* | `<= 50` | `<= 250` | `<= 1,000` | `<= 5 pods/s` | **`2–4 vCPU`, `4–8 GiB` RAM** *(actual: `0.5–1.5 vCPU`, `1–2.5 GiB`)* | `--resource-profile small` (`0.75 vCPU / 1.19 GiB` multi-pod; `0.85 vCPU / 1.31 GiB` with `--single-pod`) |
+| **Medium Benchmarks** *(e.g. `sample-scrape`: `320` nodes, `4k` WLs)* | `50–500` | `250–5,000` | `1,000–25,000` | `5–30 pods/s` *(burst `<= 120`)* | **`8 vCPU`, `28–32 GiB` RAM** *(actual: `3.5–5.9 vCPU`, `12–18 GiB`)* | Default profile (`--resource-profile default`). Add `--single-pod` on dedicated `8`-vCPU / `32 GiB` nodes (`e2-standard-8`) for highest repeatability |
+| **Large / High-Burst Traces** | `500–2,000` | `5,000–15,000` | `25,000–80,000` | `30–60 pods/s` *(burst `<= 200`)* | **`16 vCPU`, `48–64 GiB` RAM** *(actual: `8–12 vCPU`, `22–36 GiB`)* | `--apiserver-resource-profile large` (`18GiB` `GOMEMLIMIT`), `--etcd-resource-profile large`, `--kueue-resource-profile large`; or halve `--speedup` to stay on `8`-vCPU nodes |
+| **Fleet-Scale Topologies** *(wide queues, multi-level TAS)* | `2,000–7,000+` | `10,000–30,000+` | `80,000–250,000+` | Keep **`<= 40 pods/s`** via lower `--speedup` (`<= 12x–18x`) | **`24–32 vCPU`, `64–128 GiB` RAM** *(or spread across multiple `16`-vCPU nodes)* | **Multi-pod mode** (spreads `apiserver`, `etcd`, and `kueue` across nodes via anti-affinity) + `--apiserver-resource-profile xlarge` (`26GiB` `GOMEMLIMIT`), `--etcd-resource-profile xlarge`, `--kueue-resource-profile xlarge` |
+
+### Quick Sizing Formulas & Memory Accounting
+
+Before launching a new trace (inspect its node, workload, and pod totals first with `./bin/kueue-optimizer testrunner <dir> --dry-run`):
+
+1. **Estimated Peak CPU per Chamber (`vCPU`):**
+   ```text
+   peak_vCPU ≈ max(1.0,  0.8  +  0.12 * avg_pods_per_sec  +  0.04 * peak_pods_per_sec  +  0.0005 * N_nodes)
+   ```
+   - Target **`<= 75%` host-node CPU utilization** (`~6.0 vCPU` on an `8`-vCPU node, `~12 vCPU` on a `16`-vCPU node).
+   - **Fastest lever when CPU-bound:** Halving `--speedup` cuts `pods/s` and peak control-plane CPU roughly in half without changing host infrastructure.
+   - **Per-component CPU split under load:** Typically `kube-apiserver` consumes `~45%–55%`, `kueue` `~15%–25%`, `jobset` `~10%–15%`, `kube-controller-manager` `~6%–10%` (after controller trimming), `etcd` `~5%–8%`, and `kube-scheduler` + `kwok-controller` + `testrunner` + `prometheus` combined `~10%`.
+
+2. **Estimated Peak RAM per Chamber (`GiB`, under default `GOGC=600` + `tmpfs` `etcd`):**
+   ```text
+   peak_RAM_GiB ≈ 2.5  +  0.002 * N_nodes  +  0.0004 * N_retained_pods  +  0.001 * N_workloads
+   ```
+   *(Subject to the default `21.0 GiB` combined `GOMEMLIMIT` soft ceiling across Go containers plus active `etcd` `tmpfs` and Prometheus TSDB; `tmpfs` and `GOGC` allocate memory lazily, so small traces stay at `1–2.5 GiB`.)*
+   - **Per `+1,000` simulated KWOK nodes:** add `~1.5–2.5 GiB` RAM and `~0.5 vCPU` (node leases, apiserver watch cache, and Kueue cluster snapshots).
+   - **Per `+10,000` cumulative retained pods (`Sec 5.4`):** add `~3–5 GiB` RAM across `etcd` `tmpfs` (`~0.3–0.6 GiB` at `10k–25k` pods; increase `etcd-data` `sizeLimit` above `6Gi` and `--quota-backend-bytes` above `8Gi` only when exceeding `~100k` retained objects), `kube-apiserver` watch cache, and controller informer caches.
+   - **Prometheus TSDB (`emptyDir: { medium: Memory, sizeLimit: 2Gi }`):** `~50–150 MiB` for `<= 20` `ClusterQueue`s; budget `~300–800 MiB` for `100+` `ClusterQueue`s with `2s` scraping.
+   - **Per-chamber `kwok-registry` (`tmpfs` `3584Mi` default):** `0 MiB` for remote images; add `~150–300 MiB` per locally built/pushed Kueue image.
+   - **If host nodes have `< 24 GiB` allocatable RAM:** Use `--apiserver-resource-profile small` (drops `apiserver` `GOMEMLIMIT` to `3GiB`), or reduce `GOGC` from `600` to `200–400` in custom overlays; for `kind` / `<= 8 GiB` nodes, pass `--resource-profile small` and keep workloads small.
+
+3. **When to Choose Default Multi-Pod vs. Opt-In `--single-pod`:**
+   - **Use default multi-pod** when: running on smaller/heterogeneous nodes (`< 8` vCPU or `< 28 GiB` RAM per node), running **MultiKueue** federations (required for worker outage tests that scale `kwok-kube-apiserver` independently), hot-swapping local `kwok-registry` images onto a live chamber (`--skip-chamber-deploy`), or running **fleet-scale traces** whose `apiserver` + `etcd` + `kueue` exceed a single host node's CPU/RAM (anti-affinity spreads them across nodes automatically).
+   - **Use opt-in `--single-pod`** when: running high-speedup single-cluster A/B experiments (`5m–15m` / `24x–72x`) on dedicated **`>= 8`-vCPU / `>= 28 GiB`-RAM** host nodes running Kubernetes `>= 1.29` (GA Native Sidecars) and you want guaranteed `1:1` node isolation and minimal run-to-run jitter.
+
+---
+
+## Adjusting `--speedup` to Your Trace Content & Host Hygiene
+
+Pick the lowest `--speedup` (`S`) permitted by all four constraints below:
 
 1. **Job duration (`execution-time.json`):** Keep compressed harmonic-mean job duration `HM_dur / S >= 15s` for screening and **`>= 25s`** for decision-grade runs, and keep the shortest jobs `min_dur / S >= 2.5s–5s` (well above the `0.1s` floor). Short-job traces (harmonic mean `< 5m`) benefit from **`20m–30m` chambers (`12x–18x`)** on a `6h` trace; uniform long-job traces (median `>= 45m`) converge faster (`10m–15m` / `24x–36x`) if arrival bursts stay bounded.
-2. **Workload & pod arrival rate (`workflows.json`):** Keep average compressed creation rates below **`~6.5 WLs/s`** (`<= 4.5 WLs/s` decision-grade) and **`~35 pods/s`** (`<= 20 pods/s` decision-grade), and peak 5-minute burst rates below **`~140 pods/s`** (`<= 90 pods/s` decision-grade). Large-gang workloads (`20–40+` pods per workload) or `4x–5x` burst waves saturate the chamber API server at much lower workload counts.
-3. **Host-cluster parallelism & autoscaler hygiene:** Budget `1` `default`-profile chamber per dedicated `8`-vCPU host node (`7,135m` CPU request per chamber). At `1:1` chamber-to-node isolation (`12` parallel chambers on `12` `8`-vCPU nodes), `45/45` runs completed with `0` retries and `0` silent `20m` saturation dips (`~50%` mean cluster CPU; `>= 95%` single-node spikes in `15.6%` of samples). Avoid co-locating multiple chambers on the same `8`-vCPU node, assign unique `--port` values so ephemeral `kwok-registry` `NodePort`s never collide, and **balance total slot runtimes on autoscaling node pools (placing short `5m` runs last)** so idle nodes are not scaled down underneath long `20m–30m` tail chambers.
+2. **Workload & pod arrival rate (`workflows.json`):** Keep average compressed creation rates below **`~6.5 WLs/s`** (`<= 4.5 WLs/s` decision-grade) and **`~35 pods/s`** (`<= 20 pods/s` decision-grade), and peak 5-minute burst rates below **`~140 pods/s`** (`<= 90 pods/s` decision-grade) on `8`-vCPU nodes. Large-gang workloads (`20–40+` pods per workload) or `4x–5x` burst waves saturate the chamber API server at much lower workload counts — either lower `--speedup` or move up a tier in the sizing matrix above.
+3. **Host-cluster parallelism & autoscaler hygiene:** Budget `1` `default`-profile chamber per dedicated `8`-vCPU / `32 GiB` host node (`6,885m` multi-pod or `6,400m` single-pod CPU request per chamber). Under `1:1` isolation (`12` parallel `--single-pod` chambers on `12` `e2-standard-8` nodes), steady-state cluster load averaged `45.8%` CPU (`0%` `>= 95%` host spikes) and `42.6%` RAM (`55.8%` peak) with zero OOMs or retries. Assign unique `--port` values so ephemeral `kwok-registry` `NodePort`s never collide; all chamber host Pods set `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` to prevent Cluster Autoscaler evictions mid-run.
 4. **Post-run sanity check (`--metrics-json-out`):** Save structured metrics with `--metrics-json-out` and verify:
-   - **`warnings` is empty** (`0` Prometheus scrape or clock anomalies).
+   - **`warnings` is empty** (`0` Prometheus scrape, placement, or clock anomalies).
    - **Lifecycle gap** (`Sec 5.1` average quota utilization minus estimated running pod fraction) stays within **`<= 5–8 pp`** on converged uniform-pod runs (`> 15 pp` indicates compression distortion or host contention; short-job multi-pod traces can legitimately show negative gaps when pod teardown overlaps rapid quota release).
    - **Status poll cadence** stays near the `3.0s` target (`3.0s–3.3s` on healthy `10m–30m` runs; sustained `> 4.5s` indicates API or host saturation).
    - **Eval-window clock overrun** stays **`< 0.5%`** (sustained `> 1%` signals host contention or driver stalls).

@@ -57,8 +57,12 @@ func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
 		t.Fatalf("PatchKWOKConfig: %v", err)
 	}
 	gotCfg, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(gotCfg), "podPlayStageParallelism: 64") || !strings.HasPrefix(string(gotCfg), "# Copyright 2026 Google LLC") {
-		t.Errorf("unexpected kwok.yaml:\n%s", gotCfg)
+	cfgStr := string(gotCfg)
+	if !strings.Contains(cfgStr, "podPlayStageParallelism: 256") ||
+		!strings.Contains(cfgStr, "podsOnNodeSyncParallelism: 64") ||
+		!strings.Contains(cfgStr, "enableDebuggingHandlers: false") ||
+		!strings.HasPrefix(cfgStr, "# Copyright 2026 Google LLC") {
+		t.Errorf("unexpected kwok.yaml:\n%s", cfgStr)
 	}
 
 	// 3. UpdateKWOKHeartbeat preserves custom stages, comments, and literal block scalars.

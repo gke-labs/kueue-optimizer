@@ -83,6 +83,7 @@ type TestrunnerOptions struct {
 	KueueBuildDir            string
 	KueueFeatureGates        string
 	StrictFeatureGates       bool
+	SinglePod                bool
 	SkipChamberDeploy        bool
 	Cleanup                  bool
 	CleanupWorkloads         bool
@@ -239,6 +240,7 @@ func DefaultTestrunnerOptionsWithEnv(lookupEnv func(string) (string, bool)) Test
 		KueueBuildDir:                 envStr("KUEUE_BUILD_DIR", ""),
 		KueueFeatureGates:             envStr("KUEUE_FEATURE_GATES", ""),
 		StrictFeatureGates:            envBool("STRICT_FEATURE_GATES", false),
+		SinglePod:                     envBool("CHAMBER_SINGLE_POD", false),
 		Cleanup:                       envBool("CLEANUP", false),
 		CleanupWorkloads:              envBool("CLEANUP_WORKLOADS", false),
 		DryRun:                        envBool("DRY_RUN", false),

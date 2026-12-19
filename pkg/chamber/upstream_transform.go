@@ -247,7 +247,7 @@ func TransformKueue(opts TransformKueueOptions) error {
 				for _, gk := range []string{"Job.batch", "Pod", "Workload.kueue.x-k8s.io", "JobSet.jobset.x-k8s.io"} {
 					mappingSet(gkConc, gk, scalarIntNode(20))
 				}
-				ccNode, _ := encodeValueToNode(yamlClientConnection{QPS: 1000, Burst: 2000})
+				ccNode, _ := encodeValueToNode(yamlClientConnection{QPS: 5000, Burst: 10000})
 				mappingSet(cfgNode, "clientConnection", ccNode)
 				nsSelNode, _ := encodeValueToNode(yamlLabelSelector{
 					MatchExpressions: []yamlLabelSelectorReq{
@@ -368,7 +368,7 @@ func TransformJobSet(opts TransformJobSetOptions) error {
 				if _, hasRN := mappingGet(leNode, "resourceName"); hasRN < 0 {
 					mappingSet(leNode, "resourceName", scalarStrNode("6d4f6a47.jobset.x-k8s.io"))
 				}
-				ccNode, _ := encodeValueToNode(yamlClientConnection{QPS: 1000, Burst: 2000})
+				ccNode, _ := encodeValueToNode(yamlClientConnection{QPS: 5000, Burst: 10000})
 				mappingSet(cfgNode, "clientConnection", ccNode)
 				mappingSet(mappingEnsureMap(cfgNode, "internalCertManagement"), "enable", scalarBoolNode(false))
 			})

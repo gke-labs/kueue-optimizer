@@ -17,11 +17,13 @@ kind: KwokConfiguration
 options:
   enableProfilingHandler: false
   enableContentionProfiling: false
+  enableDebuggingHandlers: false
   enablePodsOnNodeSyncListPager: false
   enablePodsOnNodeSyncStreamWatch: true
   nodeLeaseParallelism: 32
-  podPlayStageParallelism: 64
+  podPlayStageParallelism: 256
   nodePlayStageParallelism: 32
+  podsOnNodeSyncParallelism: 64
   nodePort: 10247
   cidr: 10.0.0.0/24
   manageAllNodes: false
@@ -31,14 +33,3 @@ options:
   nodeLeaseDurationSeconds: 40
   enableCRDs:
   - Stage
-  - Metric
-  - Attach
-  - ClusterAttach
-  - Exec
-  - ClusterExec
-  - Logs
-  - ClusterLogs
-  - PortForward
-  - ClusterPortForward
-  - ResourceUsage
-  - ClusterResourceUsage

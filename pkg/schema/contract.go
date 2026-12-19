@@ -207,7 +207,7 @@ var (
 			"default": {
 				Requests:   map[string]string{"cpu": "1350m", "memory": "2765Mi"},
 				Limits:     map[string]string{"cpu": "7", "memory": "21Gi"},
-				GoMemLimit: "7GiB",
+				GoMemLimit: "9GiB",
 			},
 			"large": {
 				Requests:   map[string]string{"cpu": "4", "memory": "8Gi"},
@@ -272,6 +272,21 @@ var (
 		"kwok-registry":                {"cpu": "25m", "memory": "64Mi"},
 	}
 
+	// SmallSinglePodChamberContainerRequests defines compact per-container resource requests
+	// for Deployment/kwok-chamber under --single-pod --resource-profile small (850m / 1,344Mi).
+	SmallSinglePodChamberContainerRequests = map[string]map[string]string{
+		"etcd":                    {"cpu": "100m", "memory": "128Mi"},
+		"kube-apiserver":          {"cpu": "150m", "memory": "256Mi"},
+		"kube-controller-manager": {"cpu": "75m", "memory": "128Mi"},
+		"kube-scheduler":          {"cpu": "75m", "memory": "128Mi"},
+		"kwok-controller":         {"cpu": "75m", "memory": "128Mi"},
+		"jobset":                  {"cpu": "100m", "memory": "128Mi"},
+		"manager":                 {"cpu": "100m", "memory": "128Mi"},
+		"prometheus":              {"cpu": "50m", "memory": "128Mi"},
+		"registry":                {"cpu": "25m", "memory": "64Mi"},
+		"testrunner":              {"cpu": "100m", "memory": "128Mi"},
+	}
+
 	DefaultFairSharingPreemptionStrategies = []string{
 		"LessThanOrEqualToFinalShare",
 		"LessThanInitialShare",
@@ -298,6 +313,16 @@ var (
 		"kueue-bootstrap.yaml",
 		"kueue-crds.yaml",
 		"kueue-workloads-crd.json",
+	}
+
+	SinglePodChamberDeploymentName = "kwok-chamber"
+
+	SinglePodChamberDeployments = []string{
+		"deployment/kwok-chamber",
+	}
+
+	SinglePodChamberCoreHealthComponents = map[string]string{
+		"chamber": "kwok-chamber",
 	}
 
 	ChamberDeployments = []string{

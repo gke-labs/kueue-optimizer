@@ -484,6 +484,7 @@ type singleChamberCommonTarget struct {
 	kueueBuildDir            *string
 	kueueFeatureGates        *string
 	strictFeatureGates       *bool
+	singlePod                *bool
 	skipChamberDeploy        *bool
 	cleanup                  *bool
 	cleanupWorkloads         *bool
@@ -527,6 +528,10 @@ func bindSingleChamberCommonFlags(fs *cliFlagSet, t singleChamberCommonTarget) {
 	if t.strictFeatureGates != nil {
 		fs.BoolVar(t.strictFeatureGates, "strict-feature-gates", *t.strictFeatureGates,
 			"Fail fast if any Kueue feature gate is unrecognized, deprecated, conflicting, or rejected by the chamber Kueue image instead of stripping automatically")
+	}
+	if t.singlePod != nil {
+		fs.BoolVar(t.singlePod, "single-pod", *t.singlePod,
+			"Opt-in: co-locate all chamber control-plane components and testrunner into one Pod (Deployment/kwok-chamber, loopback 127.0.0.1; requires K8s >= 1.29 Native Sidecars; or CHAMBER_SINGLE_POD env)")
 	}
 	fs.BoolVar(t.skipChamberDeploy, "skip-chamber-deploy", false,
 		"Reuse an already-running chamber in --namespace instead of deploying (alias: --reuse-chamber)")

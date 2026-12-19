@@ -26,6 +26,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
@@ -402,11 +403,30 @@ func (m *ChamberManager) UpdateKueueImage(
 	if err != nil {
 		return "", err
 	}
-	m.printf("==> Updating deployment/kueue-controller-manager in '%s' -> %s\n", m.ChamberNamespace, resolved)
-	if _, err := host.PatchDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager", types.StrategicMergePatchType, patchBytes); err != nil {
+	targetDep := "kueue-controller-manager"
+	if _, gErr := host.GetDeployment(ctx, m.ChamberNamespace, targetDep); gErr != nil && apierrors.IsNotFound(gErr) {
+		if _, spErr := host.GetDeployment(ctx, m.ChamberNamespace, schema.SinglePodChamberDeploymentName); spErr == nil {
+			targetDep = schema.SinglePodChamberDeploymentName
+			// If the image lives inside the chamber's own localhost NodePort registry and there is no
+			// standalone Deployment/kwok-registry, recreating Deployment/kwok-chamber would wipe the
+			// in-pod tmpfs registry before kubelet can pull the new image.
+			if strings.HasPrefix(resolved, fmt.Sprintf("localhost:%d/", m.EffectiveRegistryPort())) {
+				if _, regErr := host.GetDeployment(ctx, m.ChamberNamespace, "kwok-registry"); regErr != nil && apierrors.IsNotFound(regErr) {
+					return "", fmt.Errorf(
+						"cannot hot-swap local registry image %q into running single-pod deployment/%s in %q "+
+							"because Recreate rollout wipes the in-pod tmpfs registry before image pull; "+
+							"re-run without --skip-chamber-deploy or use default multi-pod mode",
+						resolved, targetDep, m.ChamberNamespace,
+					)
+				}
+			}
+		}
+	}
+	m.printf("==> Updating deployment/%s in '%s' -> %s\n", targetDep, m.ChamberNamespace, resolved)
+	if _, err := host.PatchDeployment(ctx, m.ChamberNamespace, targetDep, types.StrategicMergePatchType, patchBytes); err != nil {
 		return "", err
 	}
-	if err := m.waitForDeploymentReady(ctx, "kueue-controller-manager", timeout); err != nil {
+	if err := m.waitForDeploymentReady(ctx, targetDep, timeout); err != nil {
 		return "", err
 	}
 	return resolved, nil

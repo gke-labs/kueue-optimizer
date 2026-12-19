@@ -87,4 +87,33 @@ func TestCheckChamberPodPlacementDetectsCoLocation(t *testing.T) {
 	if !strings.EqualFold(repClean.KueueNode, "node-a") || !strings.EqualFold(repClean.APIServerNode, "node-b") || !strings.EqualFold(repClean.EtcdNode, "node-c") {
 		t.Errorf("unexpected node map: %+v", repClean)
 	}
+
+	// Case 3: Single-pod chamber on its own node -> zero intra-chamber warnings.
+	csSPClean := fake.NewSimpleClientset(
+		makePod("chamber-sp-a", "kwok-chamber-1", "chamber", "node-a"),
+		makePod("chamber-sp-b", "kwok-chamber-2", "chamber", "node-b"),
+	)
+	repSPClean, err := CheckChamberPodPlacement(context.Background(), k8sclient.NewHostClientFromClients(nil, csSPClean, nil), "chamber-sp-a")
+	if err != nil {
+		t.Fatalf("CheckChamberPodPlacement(single-pod clean): %v", err)
+	}
+	if !repSPClean.SinglePod || repSPClean.CoLocatedWithAPI || repSPClean.CoLocatedWithEtcd || len(repSPClean.Warnings) != 0 {
+		t.Errorf("expected SinglePod=true with 0 warnings, got %+v", repSPClean)
+	}
+	if repSPClean.KueueNode != "node-a" || repSPClean.APIServerNode != "node-a" || repSPClean.EtcdNode != "node-a" {
+		t.Errorf("unexpected single-pod node fields: %+v", repSPClean)
+	}
+
+	// Case 4: Two single-pod chambers sharing the same host node -> cross-chamber warning only.
+	csSPShared := fake.NewSimpleClientset(
+		makePod("chamber-sp-a", "kwok-chamber-1", "chamber", "node-a"),
+		makePod("chamber-sp-b", "kwok-chamber-2", "chamber", "node-a"),
+	)
+	repSPShared, err := CheckChamberPodPlacement(context.Background(), k8sclient.NewHostClientFromClients(nil, csSPShared, nil), "chamber-sp-a")
+	if err != nil {
+		t.Fatalf("CheckChamberPodPlacement(single-pod shared): %v", err)
+	}
+	if !repSPShared.SinglePod || len(repSPShared.CoLocatedOtherChamber) != 1 || repSPShared.CoLocatedOtherChamber[0] != "chamber-sp-b" || len(repSPShared.Warnings) != 1 {
+		t.Errorf("expected 1 cross-chamber warning for shared single-pod node, got %+v", repSPShared)
+	}
 }

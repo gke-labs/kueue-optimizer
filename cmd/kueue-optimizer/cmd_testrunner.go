@@ -88,6 +88,7 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 		kueueBuildDir:            &opts.KueueBuildDir,
 		kueueFeatureGates:        &opts.KueueFeatureGates,
 		strictFeatureGates:       &opts.StrictFeatureGates,
+		singlePod:                &opts.SinglePod,
 		skipChamberDeploy:        &opts.SkipChamberDeploy,
 		cleanup:                  &opts.Cleanup,
 		cleanupWorkloads:         &opts.CleanupWorkloads,

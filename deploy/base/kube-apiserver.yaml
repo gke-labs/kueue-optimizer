@@ -135,9 +135,17 @@ spec:
         - --max-requests-inflight=0
         - --max-mutating-requests-inflight=0
         - --enable-priority-and-fairness=false
+        - --v=0
+        - --http2-max-streams-per-connection=2000
+        - --watch-cache-sizes=pods#10000,jobs.batch#5000,workloads.kueue.x-k8s.io#5000,jobsets.jobset.x-k8s.io#5000,events#1000
+        - --feature-gates=ConcurrentWatchObjectDecode=true
+        - --profiling=false
+        - --event-ttl=10m
         env:
+        - name: GOGC
+          value: "600"
         - name: GOMEMLIMIT
-          value: 7GiB
+          value: 9GiB
         ports:
         - name: https
           containerPort: 6443
@@ -174,7 +182,6 @@ spec:
             cpu: 1350m
             memory: 2765Mi
           limits:
-            cpu: "7"
             memory: 21Gi
         volumeMounts:
         - name: pki

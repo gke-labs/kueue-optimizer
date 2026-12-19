@@ -52,7 +52,7 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 	}
 
 	// Verify kwok-kube-apiserver small requests shrink to 150m/256Mi while GOMEMLIMIT stays
-	// anchored to limits.memory (21Gi * 0.8 > 7GiB, so 7GiB is preserved rather than throttled to 205MiB).
+	// anchored to limits.memory (21Gi * 0.8 > 9GiB, so 9GiB is preserved rather than throttled to 205MiB).
 	apiBytes, err := os.ReadFile(filepath.Join(tmpBase, "kube-apiserver.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -79,8 +79,8 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 				gotGOMEM = schema.FormatScalar(em["value"])
 			}
 		}
-		if gotGOMEM != "7GiB" {
-			t.Errorf("apiserver GOMEMLIMIT = %q, want 7GiB (unchanged by --resource-profile small)", gotGOMEM)
+		if gotGOMEM != "9GiB" {
+			t.Errorf("apiserver GOMEMLIMIT = %q, want 9GiB (unchanged by --resource-profile small)", gotGOMEM)
 		}
 	}
 	if !foundAPI {

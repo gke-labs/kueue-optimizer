@@ -127,7 +127,6 @@ spec:
             cpu: 270m
             memory: 691Mi
           limits:
-            cpu: 2700m
             memory: 4Gi
         volumeMounts:
         - name: storage

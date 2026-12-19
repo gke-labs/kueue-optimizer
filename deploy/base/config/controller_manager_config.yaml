@@ -35,8 +35,8 @@ controller:
     ResourceFlavor.kueue.x-k8s.io: 1
     JobSet.jobset.x-k8s.io: 20
 clientConnection:
-  qps: 1000
-  burst: 2000
+  qps: 5000
+  burst: 10000
 managedJobsNamespaceSelector:
   matchExpressions:
   - key: kubernetes.io/metadata.name

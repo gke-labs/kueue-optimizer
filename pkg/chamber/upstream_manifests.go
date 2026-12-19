@@ -132,14 +132,21 @@ func SetNamespace(deployDir, namespace, scrapeInterval string) error {
 	return nil
 }
 
-// PatchKWOKConfig applies high-throughput KWOK controller parallelism settings in place
-// and prepends ApacheYAMLHeader.
+// PatchKWOKConfig applies high-throughput KWOK controller parallelism and minimal-CRD settings
+// in place and prepends ApacheYAMLHeader.
 func PatchKWOKConfig(configPath string) error {
 	return mutateYAMLMappingFile(configPath, ApacheYAMLHeader, func(root *yaml.Node) error {
 		opts := mappingEnsureMap(root, "options")
+		mappingSet(opts, "enableDebuggingHandlers", scalarBoolNode(false))
 		mappingSet(opts, "nodeLeaseParallelism", scalarIntNode(32))
-		mappingSet(opts, "podPlayStageParallelism", scalarIntNode(64))
+		mappingSet(opts, "podPlayStageParallelism", scalarIntNode(256))
 		mappingSet(opts, "nodePlayStageParallelism", scalarIntNode(32))
+		mappingSet(opts, "podsOnNodeSyncParallelism", scalarIntNode(64))
+		crdsNode, err := encodeValueToNode([]string{"Stage"})
+		if err != nil {
+			return err
+		}
+		mappingSet(opts, "enableCRDs", crdsNode)
 		return nil
 	})
 }

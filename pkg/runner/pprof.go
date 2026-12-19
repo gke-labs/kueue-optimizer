@@ -157,6 +157,9 @@ func resolveTargetPprofBaseURL(ctx context.Context, target PprofCaptureTarget) (
 		return "", func() {}, fmt.Errorf("pprof target manager is nil")
 	}
 	if mgr.InCluster {
+		if strings.HasPrefix(mgr.EffectivePrometheusURL(), "http://127.0.0.1:") {
+			return fmt.Sprintf("http://127.0.0.1:%d", schema.DefaultKueuePprofPort), func() {}, nil
+		}
 		return fmt.Sprintf("http://kwok-kueue.%s.svc:%d", mgr.ChamberNamespace, schema.DefaultKueuePprofPort), func() {}, nil
 	}
 	host, err := mgr.EnsureHostClient()

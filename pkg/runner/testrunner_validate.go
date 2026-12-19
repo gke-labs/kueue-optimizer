@@ -369,6 +369,9 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 		if len(opts.Extensions) > 0 || len(opts.ExtensionImages) > 0 {
 			return errors.New("--extension and --extension-image currently support single-cluster chambers only and cannot be used with a MultiKueue scenario directory.")
 		}
+		if opts.SinglePod {
+			return errors.New("--single-pod currently supports single-cluster chambers only and cannot be used with a MultiKueue scenario directory.")
+		}
 		return nil
 	}
 
@@ -498,6 +501,7 @@ func planSingleChamberRunWithInCluster(opts TestrunnerOptions, workerCfg *InClus
 		EtcdResourceProfile:      opts.EtcdResourceProfile,
 		KueueResourceProfile:     opts.KueueResourceProfile,
 		StrictFeatureGates:       opts.StrictFeatureGates,
+		SinglePod:                opts.SinglePod,
 		EnablePprof:              strings.TrimSpace(opts.PprofDir) != "",
 		KueueImage:               opts.KueueImage,
 		KueueBuildDir:            opts.KueueBuildDir,
@@ -510,6 +514,11 @@ func planSingleChamberRunWithInCluster(opts TestrunnerOptions, workerCfg *InClus
 		chamberOpts.InCluster = true
 		chamberOpts.InClusterPKIDir = "/etc/kubernetes/pki"
 		chamberOpts.KubeconfigOut = chamber.ChamberKubeconfigPath
+		if workerCfg.InSinglePodContainer {
+			chamberOpts.InClusterPrometheusURL = "http://127.0.0.1:9090"
+		} else {
+			chamberOpts.InClusterPrometheusURL = fmt.Sprintf("http://prometheus.%s.svc:9090", opts.Namespace)
+		}
 		if workerCfg.HostRegistryPort > 0 {
 			rp := workerCfg.HostRegistryPort
 			chamberOpts.RegistryPort = &rp

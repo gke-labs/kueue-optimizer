@@ -82,13 +82,16 @@ func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Wr
 	targets := []struct {
 		name             string
 		withSampleQueues bool
+		singlePod        bool
+		minDocs          int
 	}{
-		{name: "build", withSampleQueues: true},
-		{name: "build-base", withSampleQueues: false},
+		{name: "build", withSampleQueues: true, singlePod: false, minDocs: 20},
+		{name: "build-base", withSampleQueues: false, singlePod: false, minDocs: 20},
+		{name: "build-single-pod", withSampleQueues: false, singlePod: true, minDocs: 15},
 	}
 
 	for _, tgt := range targets {
-		if err := verifySingleKustomizeTarget(ctx, absDeploy, tgt.name, tgt.withSampleQueues, stdout); err != nil {
+		if err := verifySingleKustomizeTarget(ctx, absDeploy, tgt.name, tgt.withSampleQueues, tgt.singlePod, tgt.minDocs, stdout); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
@@ -96,10 +99,11 @@ func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Wr
 	return 0
 }
 
-func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName string, withSampleQueues bool, stdout io.Writer) error {
+func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName string, withSampleQueues, singlePod bool, minDocs int, stdout io.Writer) error {
 	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
 		DeployDir: absDeploy,
 		RootDir:   filepath.Dir(absDeploy),
+		SinglePod: singlePod,
 	})
 	if err != nil {
 		return fmt.Errorf("%s: initialize ChamberManager: %w", targetName, err)
@@ -129,8 +133,8 @@ func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName stri
 	if err != nil {
 		return fmt.Errorf("%s: parse rendered YAML: %w", targetName, err)
 	}
-	if len(docs) < 20 {
-		return fmt.Errorf("expected >= 20 rendered YAML docs from %s, got %d", targetName, len(docs))
+	if len(docs) < minDocs {
+		return fmt.Errorf("expected >= %d rendered YAML docs from %s, got %d", minDocs, targetName, len(docs))
 	}
 	for i, doc := range docs {
 		if doc == nil || strings.TrimSpace(doc.GetAPIVersion()) == "" || strings.TrimSpace(doc.GetKind()) == "" {

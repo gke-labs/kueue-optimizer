@@ -62,6 +62,7 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 	kueueProfile := schema.EnvStr("KUEUE_RESOURCE_PROFILE", "")
 	kueueFeatureGatesRaw := schema.EnvStr("KUEUE_FEATURE_GATES", "")
 	strictFeatureGates := schema.EnvBool("STRICT_FEATURE_GATES", false)
+	singlePod := schema.EnvBool("CHAMBER_SINGLE_POD", false)
 	enablePprof := false
 
 	fs := newFlagSet("chamber " + cmd)
@@ -76,6 +77,7 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 	fs.StringVar(&kueueProfile, "kueue-resource-profile", kueueProfile, "Override kueue-controller-manager sizing: 'small', 'default', 'large', or 'xlarge'")
 	fs.StringVar(&kueueFeatureGatesRaw, "kueue-feature-gates", kueueFeatureGatesRaw, "Comma-separated Kueue feature gates (e.g. 'TopologyAwareScheduling=true,AdmissionFairSharing=true')")
 	fs.BoolVar(&strictFeatureGates, "strict-feature-gates", strictFeatureGates, "Fail fast on unsupported/deprecated Kueue feature gates instead of stripping")
+	fs.BoolVar(&singlePod, "single-pod", singlePod, "Opt-in: render/apply single-pod Deployment/kwok-chamber using Native Sidecars and loopback 127.0.0.1 (or CHAMBER_SINGLE_POD env)")
 	fs.BoolVar(&enablePprof, "enable-pprof", false, "Enable Kueue pprofBindAddress (:6060) and expose internal pprof Service port")
 	fs.BoolVar(&withSampleQueues, "with-sample-queues", false, "Include overlays/with-sample-queues + root kustomization.yaml")
 	fs.BoolVar(&adhocOnly, "adhoc-only", false, "Force ad-hoc PKI generation and skip cluster port checks on render")
@@ -105,6 +107,7 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 		opts.KueueFeatureGates = fg
 	}
 	opts.StrictFeatureGates = strictFeatureGates
+	opts.SinglePod = singlePod
 	opts.EnablePprof = enablePprof
 
 	mgr, err := chamber.NewChamberManager(opts)

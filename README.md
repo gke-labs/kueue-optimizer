@@ -62,11 +62,11 @@ Over `20` isolated `kueue-optimizer` chambers — each evaluating the full **`6h
 
 ---
 
-## Choosing Chamber Duration & Speedup (`--duration` / `--speedup`)
+## Choosing Chamber Duration, Speedup & Cluster Sizing (`--duration` / `--speedup` / `--single-pod`)
 
 Time compression (`--speedup`) shrinks simulated job arrivals and durations while Kubernetes, Kueue, JobSet, and KWOK control-plane reconciliation still execute in real wall-clock seconds. Compressing a trace too aggressively adds systematic bias (fixed pod startup/teardown time consumes compressed runtime) and high run-to-run volatility (control-plane API saturation).
 
-For volatility thresholds, recommended chamber durations and `--speedup` targets, trace-content sizing rules, host-cluster concurrency limits, and post-run sanity checks, see [`SPEEDUP.md`](SPEEDUP.md).
+For volatility thresholds, recommended chamber durations and `--speedup` targets, opt-in `--single-pod` guidance, **chamber CPU/RAM scaling guidelines by test dimensions (nodes, workloads, pods, and arrival rate)**, and post-run sanity checks, see [`SPEEDUP.md`](SPEEDUP.md).
 
 ---
 
@@ -121,7 +121,7 @@ tail -f /tmp/cluster-scraper.log
 Create or select a **separate, CPU-only host Kubernetes cluster** (do not run chambers on your production cluster; no real GPUs or TPUs are needed) and switch your `kubectl` context to it:
 
 - Ensure your user/context can create and delete namespaces and workloads on the host cluster.
-- Size the host cluster for the number of chambers you want to run in parallel — budget **`~8 vCPU` and `~12 GiB` RAM per concurrent chamber** (up to `8` concurrent chambers; exact `deploy/base/*.yaml` requests are listed in [`DETAILS.md#prerequisites`](DETAILS.md#prerequisites)). For example, running 4 parallel chambers works well on a `32+ vCPU / 48+ GiB` cluster (or an autoscaling node pool).
+- Size the host cluster for your trace scale and concurrency — budget **`~8 vCPU` and `~28–32 GiB` RAM per concurrent medium-scale chamber** (`<= 500` nodes / `5,000` workloads under default memory-only `etcd` + `GOGC=600` tuning; pass `--resource-profile small` for smaller/CI hosts, or add `--single-pod` on dedicated `>= 8`-vCPU / `>= 28 GiB` nodes for `1:1` node isolation and minimal high-speedup jitter). See [`SPEEDUP.md#scaling-chamber-cpu--memory-by-test-dimensions`](SPEEDUP.md#scaling-chamber-cpu--memory-by-test-dimensions) and [`DETAILS.md#prerequisites`](DETAILS.md#prerequisites) for exact sizing formulas across trace sizes.
 
 ### 4. Launch Your Agent & Prompt It
 
@@ -169,7 +169,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | :--- | :--- |
 | [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
 | [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `kueue-optimizer testrunner` & `metrics` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
-| [`SPEEDUP.md`](SPEEDUP.md) | Volatility thresholds, recommended chamber durations and `--speedup` targets, trace-content sizing rules, host-cluster concurrency limits, and post-run sanity checks |
+| [`SPEEDUP.md`](SPEEDUP.md) | Volatility thresholds, recommended chamber durations and `--speedup` targets, opt-in `--single-pod` trade-offs, chamber CPU/RAM scaling guidelines by test dimensions (nodes, workloads, pods, rate), and post-run sanity checks |
 | [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
 | [`scraper/deploy/README.md`](scraper/deploy/README.md) | Deploying `cluster-scraper` inside a running Kubernetes cluster writing to a persistent disk (`Job`, `Deployment`, `--full-anonymization`, `copy-pod.yaml`, and chamber verification) |
 | [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |

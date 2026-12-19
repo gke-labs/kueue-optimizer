@@ -85,6 +85,11 @@ spec:
         - --storage.tsdb.path=/prometheus
         - --storage.tsdb.retention.time=24h
         - --web.listen-address=0.0.0.0:9090
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 512MiB
         ports:
         - name: http
           containerPort: 9090
@@ -114,7 +119,6 @@ spec:
             cpu: 270m
             memory: 691Mi
           limits:
-            cpu: 2700m
             memory: 4Gi
         volumeMounts:
         - name: config

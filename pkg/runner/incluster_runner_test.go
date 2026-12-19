@@ -83,6 +83,16 @@ func TestBuildInClusterTestrunnerPodSpec(t *testing.T) {
 	if mc.SecurityContext == nil || mc.SecurityContext.AllowPrivilegeEscalation == nil || *mc.SecurityContext.AllowPrivilegeEscalation {
 		t.Fatalf("main container must enforce allowPrivilegeEscalation=false")
 	}
+	envMap := make(map[string]string, len(mc.Env))
+	for _, ev := range mc.Env {
+		envMap[ev.Name] = ev.Value
+	}
+	if envMap["GOGC"] != "600" || envMap["GOMEMLIMIT"] != "768MiB" {
+		t.Fatalf("unexpected small testrunner GC env: GOGC=%q GOMEMLIMIT=%q", envMap["GOGC"], envMap["GOMEMLIMIT"])
+	}
+	if _, hasCPULim := mc.Resources.Limits[corev1.ResourceCPU]; hasCPULim {
+		t.Fatalf("main testrunner container should omit limits.cpu to prevent CFS burst throttling")
+	}
 }
 
 func TestWriteTarEntriesAndExtractDownloadedArtifacts(t *testing.T) {
@@ -182,6 +192,8 @@ func TestArtifactSentinelWriterStripsSentinelAcrossChunks(t *testing.T) {
 		"__KUEUE_OPTIMIZER_",
 		"ARTIFACTS_READY__\n",
 		"trailing line\n",
+		"__KUEUE_OPTIMIZER_WORKER_",
+		"EXITED__:0\n",
 	}
 	for _, c := range chunks {
 		if _, err := w.Write([]byte(c)); err != nil {
@@ -198,20 +210,39 @@ func TestArtifactSentinelWriterStripsSentinelAcrossChunks(t *testing.T) {
 	default:
 		t.Fatalf("expected Ready() channel to be closed")
 	}
+	select {
+	case <-w.Exited():
+	default:
+		t.Fatalf("expected Exited() channel to be closed")
+	}
+	if code, ok := w.ExitCode(); !ok || code != 0 {
+		t.Fatalf("ExitCode() = (%d, %v), want (0, true)", code, ok)
+	}
 	want := "line 1\nline 2 without newline continued\ntrailing line\n"
 	if out.String() != want {
 		t.Fatalf("filtered stdout mismatch:\ngot:  %q\nwant: %q", out.String(), want)
 	}
 }
 
-func TestValidateExecutionModeFlag(t *testing.T) {
+func TestValidateExecutionModeAndSinglePodFlag(t *testing.T) {
 	opts := DefaultTestrunnerOptionsWithEnv(nil)
 	if opts.ExecutionMode != ExecutionModeInCluster {
 		t.Fatalf("default ExecutionMode = %q, want %q", opts.ExecutionMode, ExecutionModeInCluster)
 	}
+	if opts.SinglePod {
+		t.Fatalf("SinglePod must default to false (opt-in)")
+	}
 	if err := ValidateTestrunnerFlags(opts, false); err != nil {
 		t.Fatalf("default options should validate cleanly: %v", err)
 	}
+	opts.SinglePod = true
+	if err := ValidateTestrunnerFlags(opts, false); err != nil {
+		t.Fatalf("--single-pod on single-cluster should validate cleanly: %v", err)
+	}
+	if err := ValidateTestrunnerFlags(opts, true); err == nil {
+		t.Fatalf("expected error for --single-pod on MultiKueue scenario")
+	}
+	opts.SinglePod = false
 	opts.ExecutionMode = ExecutionModeLocal
 	if err := ValidateTestrunnerFlags(opts, false); err != nil {
 		t.Fatalf("local mode should validate cleanly: %v", err)

@@ -52,11 +52,19 @@ func (m *ChamberManager) effectivePollInterval(fallback time.Duration) time.Dura
 	return fallback
 }
 
+func (m *ChamberManager) kueueTargetDeploymentAndSelector() (depName, podLabelSelector string) {
+	if m.SinglePod {
+		return schema.SinglePodChamberDeploymentName, "app.kubernetes.io/component=chamber"
+	}
+	return "kueue-controller-manager", "app.kubernetes.io/component=kueue-controller-manager"
+}
+
 func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, baseDst string, fgState map[string]bool) error {
 	host, err := m.EnsureHostClient()
 	if err != nil {
 		return fmt.Errorf("ensure host client for feature-gate recovery: %w", err)
 	}
+	kueueDep, kueueSelector := m.kueueTargetDeploymentAndSelector()
 	// If a previous recovery patched ConfigMap/kueue-manager-config but RestartDeployment failed
 	// transiently, retry the restart immediately (controller_manager_config.yaml uses a subPath
 	// mount so kubelet does not live-reload it into the crashing pod).
@@ -64,8 +72,8 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	retryRestart := m.pendingKueueRestart
 	m.mu.Unlock()
 	if retryRestart {
-		if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager"); restartErr != nil {
-			return fmt.Errorf("retry restart deployment/kueue-controller-manager after ConfigMap patch: %w", restartErr)
+		if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, kueueDep); restartErr != nil {
+			return fmt.Errorf("retry restart deployment/%s after ConfigMap patch: %w", kueueDep, restartErr)
 		}
 		m.mu.Lock()
 		m.pendingKueueRestart = false
@@ -76,9 +84,9 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	if len(fgState) == 0 {
 		return nil
 	}
-	podList, err := host.ListPods(ctx, m.ChamberNamespace, "app.kubernetes.io/component=kueue-controller-manager")
+	podList, err := host.ListPods(ctx, m.ChamberNamespace, kueueSelector)
 	if err != nil {
-		return fmt.Errorf("list kueue-controller-manager pods for feature-gate recovery: %w", err)
+		return fmt.Errorf("list %s pods for feature-gate recovery: %w", kueueDep, err)
 	}
 	if podList == nil {
 		return nil
@@ -163,8 +171,8 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 		delete(nextFG, g)
 	}
 	m.printf(
-		"WARN: Chamber Kueue image rejected featureGate(s) [%s]; stripping from kueue-manager-config and restarting kueue-controller-manager...\n",
-		strings.Join(dropped, ", "),
+		"WARN: Chamber Kueue image rejected featureGate(s) [%s]; stripping from kueue-manager-config and restarting %s...\n",
+		strings.Join(dropped, ", "), kueueDep,
 	)
 
 	allowUnknown := m.effectiveKueueImage() != "" && m.KueueBuildDir == ""
@@ -214,8 +222,8 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	clear(fgState)
 	maps.Copy(fgState, sanitizedFG)
 
-	if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, "kueue-controller-manager"); restartErr != nil {
-		return fmt.Errorf("restart deployment/kueue-controller-manager after dropping featureGate(s) [%s]: %w", strings.Join(dropped, ", "), restartErr)
+	if _, restartErr := host.RestartDeployment(ctx, m.ChamberNamespace, kueueDep); restartErr != nil {
+		return fmt.Errorf("restart deployment/%s after dropping featureGate(s) [%s]: %w", kueueDep, strings.Join(dropped, ", "), restartErr)
 	}
 	m.mu.Lock()
 	m.pendingKueueRestart = false
@@ -243,15 +251,26 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 	if err != nil {
 		return err
 	}
-	expected := make([]string, 0, len(schema.ChamberDeployments)+len(m.Extensions))
-	for _, dep := range schema.ChamberDeployments {
+	baseDeps := schema.ChamberDeployments
+	if m.SinglePod {
+		baseDeps = schema.SinglePodChamberDeployments
+	}
+	expected := make([]string, 0, len(baseDeps)+len(m.Extensions)+1)
+	for _, dep := range baseDeps {
 		if _, name, ok := strings.Cut(dep, "/"); ok {
 			expected = append(expected, name)
 		} else {
 			expected = append(expected, dep)
 		}
 	}
+	m.mu.Lock()
+	hasStandaloneReg := m.standaloneRegistryStaged
+	m.mu.Unlock()
+	if m.SinglePod && hasStandaloneReg {
+		expected = append(expected, "kwok-registry")
+	}
 	expected = append(expected, m.ExtensionDeploymentNames()...)
+	kueueDep, _ := m.kueueTargetDeploymentAndSelector()
 
 	fgState := maps.Clone(activeFG)
 	if fgState == nil {
@@ -309,7 +328,7 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 			m.mu.Lock()
 			needKueueRestart := m.pendingKueueRestart
 			m.mu.Unlock()
-			if slices.Contains(unready, "kueue-controller-manager") && (len(fgState) > 0 || needKueueRestart) {
+			if slices.Contains(unready, kueueDep) && (len(fgState) > 0 || needKueueRestart) {
 				if err := m.checkCancelled(ctx, "during Kueue rollout wait"); err != nil {
 					return err
 				}

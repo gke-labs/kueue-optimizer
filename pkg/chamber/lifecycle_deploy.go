@@ -112,6 +112,15 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 		return "", err
 	}
 
+	if m.SinglePod {
+		m.mu.Lock()
+		keepReg := m.standaloneRegistryStaged
+		m.mu.Unlock()
+		if err := prepareSinglePodDeployDir(baseDst, deployDir, keepReg); err != nil {
+			return "", err
+		}
+	}
+
 	effWFPR, effFG, err := ReconcileWaitForPodsReadyFeatureGates(m.WaitForPodsReady, m.KueueFeatureGates, nil, nil)
 	if err != nil {
 		return "", err

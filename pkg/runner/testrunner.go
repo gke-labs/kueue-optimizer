@@ -160,10 +160,12 @@ func resolveEffectiveKueueImage(ctx context.Context, mgr *chamber.ChamberManager
 	}
 	if strings.TrimSpace(mgr.KueueBuildDir) != "" {
 		if host, err := mgr.EnsureHostClient(); err == nil {
-			if dep, err := host.GetDeployment(ctx, mgr.ChamberNamespace, "kueue-controller-manager"); err == nil && dep != nil {
-				for _, c := range dep.Spec.Template.Spec.Containers {
-					if c.Name == "manager" && c.Image != "" {
-						return c.Image
+			for _, depName := range []string{"kueue-controller-manager", schema.SinglePodChamberDeploymentName} {
+				if dep, err := host.GetDeployment(ctx, mgr.ChamberNamespace, depName); err == nil && dep != nil {
+					for _, c := range dep.Spec.Template.Spec.Containers {
+						if c.Name == "manager" && c.Image != "" {
+							return c.Image
+						}
 					}
 				}
 			}
@@ -249,6 +251,17 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			cleanupChamberBounded("at exit")
 		}
 	}()
+
+	if workerCfg == nil && opts.SkipChamberDeploy && !mgr.SinglePod {
+		if host, hErr := mgr.EnsureHostClient(); hErr == nil {
+			detectCtx, detectCancel := context.WithTimeout(ctx, 10*time.Second)
+			if dep, gErr := host.GetDeployment(detectCtx, mgr.ChamberNamespace, schema.SinglePodChamberDeploymentName); gErr == nil && dep != nil {
+				mgr.SinglePod = true
+				opts.SinglePod = true
+			}
+			detectCancel()
+		}
+	}
 
 	// Collect host-node placement warnings and stripped feature gates on the host (which has
 	// cluster-wide pod visibility) and forward them into in-cluster workers & report headers.
@@ -583,6 +596,9 @@ func printSingleChamberExecutionSummary(
 	fmt.Fprintln(out, "  KUEUE-OPTIMIZER TESTRUNNER — EXECUTION SUMMARY")
 	fmt.Fprintln(out, "================================================================================")
 	fmt.Fprintf(out, "  Scenario Directory      : %s\n", bundle.ScenarioDir)
+	if mgr.SinglePod {
+		fmt.Fprintln(out, "  Chamber Topology        : single-pod (Deployment/kwok-chamber, loopback 127.0.0.1)")
+	}
 	fmt.Fprintf(out, "  Chamber Registry        : localhost:%d (in-memory tmpfs %s)\n", mgr.RegistryPort, mgr.RegistryMemoryLimit)
 	if effectiveKueueImg != "" {
 		fmt.Fprintf(out, "  Kueue Image             : %s\n", effectiveKueueImg)
