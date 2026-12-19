@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sschema "k8s.io/apimachinery/pkg/runtime/schema"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
@@ -325,15 +326,53 @@ func (c *ChamberClient) ClearWorkloadNamespace(ctx context.Context, workloadNS s
 	return nil
 }
 
+// ScaleQueueReadinessTimeout scales queue readiness wait deadlines proportionally with the
+// number of active LocalQueues (`max(base, 60s + 50ms * lqCount)`) so wide clusters with
+// thousands of queues do not time out prematurely while preserving explicit short timeouts
+// on small scenarios (e.g. unit tests).
+func ScaleQueueReadinessTimeout(base time.Duration, lqCount int) time.Duration {
+	if base <= 0 {
+		base = 60 * time.Second
+	}
+	if lqCount <= 0 {
+		return base
+	}
+	scaled := 60*time.Second + time.Duration(lqCount)*50*time.Millisecond
+	if base >= 60*time.Second || lqCount > 100 {
+		if scaled > base {
+			return scaled
+		}
+	}
+	return base
+}
+
+// ExtractLocalQueueClusterQueue returns the spec.clusterQueue name from a typed or unstructured
+// LocalQueue object, or "" if absent/unreadable.
+func ExtractLocalQueueClusterQueue(doc runtime.Object) string {
+	switch obj := doc.(type) {
+	case *kueuev1beta2.LocalQueue:
+		if obj != nil {
+			return strings.TrimSpace(string(obj.Spec.ClusterQueue))
+		}
+	case *unstructured.Unstructured:
+		if obj != nil {
+			if val, ok, _ := unstructured.NestedString(obj.Object, "spec", "clusterQueue"); ok {
+				return strings.TrimSpace(val)
+			}
+		}
+	}
+	return ""
+}
+
 // ApplyAndWaitQueues applies queue manifests in 3 dependency waves (Namespace ->
-// prerequisites -> ClusterQueue/LocalQueue) and waits until all CQs and LQs report Active=True.
+// prerequisites -> ClusterQueue/LocalQueue) and waits until all CQs and non-dangling LQs report Active=True.
 func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runtime.Object, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
 	defaultNS := c.WorkloadNamespace()
 	cqNames := make(map[string]struct{})
-	lqKeys := make(map[[2]string]struct{})
+	lqTargets := make(map[[2]string]string)
 
 	var nsDocs, prereqDocs, cqLQDocs []runtime.Object
 	for _, doc := range queueDocs {
@@ -361,12 +400,25 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runt
 				if ns == "" {
 					ns = defaultNS
 				}
-				lqKeys[[2]string{ns, name}] = struct{}{}
+				lqTargets[[2]string{ns, name}] = ExtractLocalQueueClusterQueue(doc)
 			}
 		default:
 			prereqDocs = append(prereqDocs, doc)
 		}
 	}
+
+	// Scope readiness wait to LocalQueues referencing an existing ClusterQueue in this manifest set
+	// (skipping dangling optional LocalQueues that reference non-existent ClusterQueues).
+	lqKeys := make(map[[2]string]struct{}, len(lqTargets))
+	for key, targetCQ := range lqTargets {
+		if len(cqNames) > 0 && targetCQ != "" {
+			if _, exists := cqNames[targetCQ]; !exists {
+				continue
+			}
+		}
+		lqKeys[key] = struct{}{}
+	}
+	timeout = ScaleQueueReadinessTimeout(timeout, len(lqKeys))
 
 	if err := ApplySliceParallel(ctx, c, nsDocs, 16, ""); err != nil {
 		return err
@@ -442,22 +494,34 @@ func (c *ChamberClient) ApplyAndWaitQueues(ctx context.Context, queueDocs []runt
 		}
 	}
 
+	const maxDiagEntries = 10
 	var diagParts []string
+	omittedDiag := 0
+	appendDiag := func(msg string) {
+		if len(diagParts) < maxDiagEntries {
+			diagParts = append(diagParts, msg)
+		} else {
+			omittedDiag++
+		}
+	}
 	for _, name := range schema.SortedKeys(cqNames) {
 		obj := lastCQs[name]
 		if obj == nil {
-			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: missing", name))
+			appendDiag(fmt.Sprintf("ClusterQueue/%s: missing", name))
 		} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
-			diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", name, schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
+			appendDiag(fmt.Sprintf("ClusterQueue/%s: %s", name, schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
 		}
 	}
 	for _, key := range sortedPairKeysMap(lqKeys) {
 		obj := lastLQs[key]
 		if obj == nil {
-			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: missing", key[0], key[1]))
+			appendDiag(fmt.Sprintf("LocalQueue/%s/%s: missing", key[0], key[1]))
 		} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
-			diagParts = append(diagParts, fmt.Sprintf("LocalQueue/%s/%s: %s", key[0], key[1], schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
+			appendDiag(fmt.Sprintf("LocalQueue/%s/%s: %s", key[0], key[1], schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
 		}
+	}
+	if omittedDiag > 0 {
+		diagParts = append(diagParts, fmt.Sprintf("... +%d more", omittedDiag))
 	}
 	suffix := ""
 	if len(diagParts) > 0 {

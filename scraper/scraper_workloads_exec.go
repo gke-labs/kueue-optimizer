@@ -90,7 +90,7 @@ func (s *Scraper) buildExecTimeEventLocked(p execTimeEventParams) ExecutionTimeE
 			MultiKueueOriginUID:       s.hasher.HashName(st.rawMultiKueueOriginUID),
 			PrebuiltWorkloadName:      s.hasher.HashName(st.rawPrebuiltWorkloadName),
 			AdmissionChecks:           admissionChecks,
-			PriorityClassName:         st.priorityClassName,
+			PriorityClassName:         hashKindName(s.hasher, "PriorityClass", st.priorityClassName),
 			Priority:                  st.priority,
 			PodSetAssignments:         podSetAssignments,
 			UnhealthyNodes:            unhealthyNodes,

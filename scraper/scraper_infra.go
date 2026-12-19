@@ -124,8 +124,24 @@ func (s *Scraper) scrapeInitialInfraAt(ctx context.Context, now time.Time, snap 
 	} else {
 		out["Namespace"], _ = s.scrapeNamespaces(ctx, now)
 	}
-	s.scrapeRuntimeClasses(ctx, now)
-	s.scrapePriorityClasses(ctx, now)
+	if snap.runtimeClasses.present {
+		startAt := snap.runtimeClasses.startAt
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		s.reconcileRuntimeClassesList(snap.runtimeClasses.items, now, startAt, snap.runtimeClasses.rv)
+	} else {
+		s.scrapeRuntimeClasses(ctx, now)
+	}
+	if snap.priorityClasses.present {
+		startAt := snap.priorityClasses.startAt
+		if startAt.IsZero() {
+			startAt = snapshotStartTime(now)
+		}
+		s.reconcilePriorityClassesList(snap.priorityClasses.items, now, startAt, snap.priorityClasses.rv)
+	} else {
+		s.scrapePriorityClasses(ctx, now)
+	}
 	out = mergeInfraRVs(out, s.scrapeKueueInfraAt(ctx, now, &snap))
 	// Sanitize and emit Kueue Configuration AFTER Nodes, Namespaces, and Kueue infra (including
 	// any Phase B live-scrape fallbacks when Phase A missed a list) have registered all protected names.

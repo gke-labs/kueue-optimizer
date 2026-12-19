@@ -49,6 +49,7 @@ spec:
   template:
     metadata:
       annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
         kubectl.kubernetes.io/default-container: manager
       labels:
         app.kubernetes.io/component: jobset-controller-manager

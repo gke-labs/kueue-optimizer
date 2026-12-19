@@ -657,3 +657,76 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 		}
 	})
 }
+
+func TestNewScaleDiagnosticsAndStrictFlags(t *testing.T) {
+	opts, _, _, err := parseTestrunnerArgs([]string{
+		"testscenarios/demo",
+		"--apiserver-resource-profile", "xlarge",
+		"--etcd-resource-profile", "large",
+		"--kueue-resource-profile", "small",
+		"--strict-feature-gates",
+		"--pprof-dir", "/tmp/pprof-out",
+		"--pprof-duration", "45s",
+		"--pprof-delay", "10s",
+		"--scrape-output-dir", "/tmp/scrape-out",
+		"--scrape-strict-anonymization",
+		"--scrape-leak-report-file", "/tmp/leak.txt",
+	})
+	if err != nil {
+		t.Fatalf("parseTestrunnerArgs: %v", err)
+	}
+	if opts.APIServerResourceProfile != "xlarge" || opts.EtcdResourceProfile != "large" || opts.KueueResourceProfile != "small" {
+		t.Fatalf("unexpected component resource profiles: api=%q etcd=%q kueue=%q",
+			opts.APIServerResourceProfile, opts.EtcdResourceProfile, opts.KueueResourceProfile)
+	}
+	if !opts.StrictFeatureGates {
+		t.Fatal("expected StrictFeatureGates=true")
+	}
+	if opts.PprofDir != "/tmp/pprof-out" || opts.PprofDuration != "45s" || opts.PprofDelay != "10s" {
+		t.Fatalf("unexpected pprof opts: dir=%q dur=%q delay=%q", opts.PprofDir, opts.PprofDuration, opts.PprofDelay)
+	}
+	if !opts.ScrapeStrictAnonymization || opts.ScrapeLeakReportFile != "/tmp/leak.txt" {
+		t.Fatalf("unexpected scrape strict opts: strict=%v leak=%q", opts.ScrapeStrictAnonymization, opts.ScrapeLeakReportFile)
+	}
+
+	// Verify chamber render wires component resource profiles, pprof, autoscaler eviction protection, and strict feature gates.
+	code, out, errOut := runCLI(t, "chamber", "render",
+		"--adhoc-only",
+		"--namespace", "test-render-ns",
+		"--apiserver-resource-profile", "large",
+		"--etcd-resource-profile", "xlarge",
+		"--kueue-resource-profile", "small",
+		"--enable-pprof",
+		"--strict-feature-gates",
+	)
+	if code != 0 {
+		t.Fatalf("chamber render failed: code=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{
+		"name: pprof",
+		"containerPort: 6060",
+		"port: 6060",
+		"pprofBindAddress: :6060",
+		"podAntiAffinity:",
+		"kube-apiserver-metrics",
+		`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("chamber render output missing %q", want)
+		}
+	}
+	if gotCount := strings.Count(out, `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`); gotCount != 9 {
+		t.Errorf("expected all 9 chamber base Deployments to carry cluster-autoscaler.kubernetes.io/safe-to-evict=false, got %d", gotCount)
+	}
+
+	// Verify chamber render --strict-feature-gates fails fast on an unrecognized feature gate.
+	code, _, errOut = runCLI(t, "chamber", "render",
+		"--adhoc-only",
+		"--namespace", "test-render-ns",
+		"--kueue-feature-gates", "NonExistentTestGate=true",
+		"--strict-feature-gates",
+	)
+	if code == 0 || !strings.Contains(errOut, "strict feature gate") {
+		t.Fatalf("expected chamber render --strict-feature-gates to fail on unknown gate, got code=%d stderr=%q", code, errOut)
+	}
+}

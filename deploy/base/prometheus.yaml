@@ -61,6 +61,8 @@ spec:
       app.kubernetes.io/component: prometheus
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: prometheus
         app.kubernetes.io/name: prometheus

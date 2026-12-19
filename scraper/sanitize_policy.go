@@ -352,9 +352,10 @@ var hashedLabelKeys = map[string]bool{
 // Node labels, ResourceFlavor nodeLabels, Pod nodeSelector/nodeAffinity, taints/tolerations,
 // TopologyAssignment level values, and unhealthyNodes consistent across scraped files.
 var fullAnonymizationHashedLabelKeys = map[string]bool{
-	"kubernetes.io/hostname":            true,
-	"cloud.google.com/gke-nodepool":     true,
-	"cloud.google.com/reservation-name": true,
+	"kubernetes.io/hostname":                 true,
+	"cloud.google.com/gke-nodepool":          true,
+	"cloud.google.com/gke-np-default-subnet": true,
+	"cloud.google.com/reservation-name":      true,
 }
 
 // workflowHashedLabelKeys lists exact application/service/ML metadata label keys (all lowercase)
@@ -483,6 +484,25 @@ func isBuiltInPlainKeyLower(lowerKey string) bool {
 		builtInSystemPlainKeyLabels[lowerKey] ||
 		controllerWorkloadNameLabelKeys[lowerKey] ||
 		labelKeysHoldingPodSetNames[lowerKey]
+}
+
+// isStandardK8sOrKueueKeyLower reports whether lowerKey belongs to kubernetes.io (or a subdomain)
+// or kueue.x-k8s.io (or a subdomain). Under --strict-anonymization (without --hash-label-keys),
+// these standard upstream API keys stay readable while their values remain default-deny hashed,
+// whereas all custom/cloud/unprefixed keys outside kubernetes.io/ and kueue.x-k8s.io/ are hashed.
+func isStandardK8sOrKueueKeyLower(lowerKey string) bool {
+	domain, name, hasSlash := strings.Cut(lowerKey, "/")
+	if !hasSlash || domain == "" || name == "" {
+		return false
+	}
+	return domain == "kubernetes.io" ||
+		strings.HasSuffix(domain, ".kubernetes.io") ||
+		domain == "kueue.x-k8s.io" ||
+		strings.HasSuffix(domain, ".kueue.x-k8s.io")
+}
+
+func isBuiltInSystemPriorityClass(name string) bool {
+	return name == "system-cluster-critical" || name == "system-node-critical"
 }
 
 func exactDomainMatches(lowerKey, domain string) bool {

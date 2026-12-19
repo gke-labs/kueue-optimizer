@@ -250,6 +250,23 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		}
 	}()
 
+	// Collect host-node placement warnings and stripped feature gates on the host (which has
+	// cluster-wide pod visibility) and forward them into in-cluster workers & report headers.
+	placementWarnings := append([]string(nil), opts.PlacementWarnings...)
+	strippedGates := append([]string(nil), opts.StrippedFeatureGates...)
+	if workerCfg == nil {
+		if sg := mgr.StrippedFeatureGates(); len(sg) > 0 {
+			strippedGates = append(strippedGates, sg...)
+			fmt.Fprintf(errOut, "WARNING: Chamber '%s' stripped Kueue feature gate(s): %s\n", mgr.ChamberNamespace, strings.Join(sg, "; "))
+		}
+		if pRep, pErr := mgr.CheckPodPlacement(ctx); pErr == nil && pRep != nil && len(pRep.Warnings) > 0 {
+			placementWarnings = append(placementWarnings, pRep.Warnings...)
+			for _, w := range pRep.Warnings {
+				fmt.Fprintf(errOut, "WARNING: %s\n", w)
+			}
+		}
+	}
+
 	updatedKueueImage := opts.EffectiveKueueImage
 	if workerCfg == nil && opts.SkipChamberDeploy && (strings.TrimSpace(opts.KueueBuildDir) != "" || strings.TrimSpace(opts.KueueImage) != "") {
 		if strings.TrimSpace(opts.KueueBuildDir) != "" {
@@ -279,7 +296,10 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 		imgCtx, imgCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		effImg := resolveEffectiveKueueImage(imgCtx, mgr, updatedKueueImage)
 		imgCancel()
-		exitCode, runErr := runSingleChamberInClusterHost(ctx, opts, plan, effImg, out, errOut)
+		hostOpts := opts
+		hostOpts.PlacementWarnings = placementWarnings
+		hostOpts.StrippedFeatureGates = strippedGates
+		exitCode, runErr := runSingleChamberInClusterHost(ctx, hostOpts, plan, effImg, out, errOut)
 		if runErr != nil {
 			return 1, runErr
 		}
@@ -381,12 +401,16 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 
 	holdState := &T0HoldState{}
 	var scrapers []*ScraperProcessHandle
+	var pprofHandle *PprofCaptureHandle
 	replayStarted := false
 	replayCompletedCleanly := false
 	var replayResult ReplayResult
 
 	runErr := func() error {
 		defer func() {
+			if pprofHandle != nil {
+				pprofHandle.Finish(5 * time.Second)
+			}
 			holdState.mu.Lock()
 			hasHolds := len(holdState.HeldPods) > 0 || holdState.HoldPodCompletionHeld
 			holdState.mu.Unlock()
@@ -450,6 +474,24 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 			}
 		}
 
+		if pprofOutRaw := strings.TrimSpace(opts.PprofDir); pprofOutRaw != "" {
+			pprofOutDir, absErr := filepath.Abs(pprofOutRaw)
+			if absErr != nil {
+				return absErr
+			}
+			plannedWall := PlannedReplaySeconds(bundle, opts.Speedup, plan.MaxRunSeconds)
+			delay, cpuDur, pErr := ResolvePprofTiming(opts.PprofDuration, opts.PprofDelay, plannedWall, plan.MaxRunSeconds)
+			if pErr != nil {
+				return pErr
+			}
+			pprofHandle = StartPprofCapture(ctx, []PprofCaptureTarget{
+				{
+					Manager: mgr,
+					OutDir:  pprofOutDir,
+				},
+			}, delay, cpuDur, out, errOut)
+		}
+
 		replayStarted = true
 		replayResult, err = RunScenarioReplay(ctx, mgr, bundle, ReplayOptions{
 			Speedup:                 opts.Speedup,
@@ -496,10 +538,10 @@ func executeSingleChamberRun(ctx context.Context, opts TestrunnerOptions, plan *
 	imgCtx, imgCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	effectiveKueueImg := resolveEffectiveKueueImage(imgCtx, mgr, updatedKueueImage)
 	imgCancel()
-	printSingleChamberExecutionSummary(out, mgr, bundle, replayResult, finalSnap, totalPods, effectiveKueueImg)
+	printSingleChamberExecutionSummary(out, mgr, bundle, replayResult, finalSnap, totalPods, effectiveKueueImg, placementWarnings, strippedGates)
 
 	if opts.MetricsReport && !replayResult.Interrupted() && !replayResult.ControlPlaneUnhealthy() {
-		if err := runSingleChamberMetricsReport(ctx, opts, mgr, bundle, replayResult, totalPods, out, errOut); err != nil {
+		if err := runSingleChamberMetricsReport(ctx, opts, mgr, bundle, replayResult, totalPods, placementWarnings, strippedGates, out, errOut); err != nil {
 			return 1, err
 		}
 	}
@@ -532,6 +574,8 @@ func printSingleChamberExecutionSummary(
 	finalSnap chamber.ClusterStatusSnapshot,
 	totalPods int,
 	effectiveKueueImg string,
+	placementWarnings []string,
+	strippedGates []string,
 ) {
 	dur := replayResult.EndEpoch - replayResult.StartEpoch
 	fmt.Fprintln(out, "")
@@ -600,6 +644,12 @@ func printSingleChamberExecutionSummary(
 	if len(replayResult.HealthIssues) > 0 {
 		fmt.Fprintf(out, "  Control Plane Health    : %s\n", strings.Join(replayResult.HealthIssues, "; "))
 	}
+	if len(strippedGates) > 0 {
+		fmt.Fprintf(out, "  WARNING Stripped Gates  : %s\n", strings.Join(strippedGates, "; "))
+	}
+	for _, w := range placementWarnings {
+		fmt.Fprintf(out, "  WARNING Placement       : %s\n", w)
+	}
 	fmt.Fprintln(out, "================================================================================")
 }
 
@@ -610,6 +660,8 @@ func runSingleChamberMetricsReport(
 	bundle *ScenarioBundle,
 	replayResult ReplayResult,
 	totalPods int,
+	placementWarnings []string,
+	strippedGates []string,
 	out io.Writer,
 	errOut io.Writer,
 ) error {
@@ -643,6 +695,13 @@ func runSingleChamberMetricsReport(
 	repOpts.QueryEndEpoch = queryEnd
 	repOpts.JobSetCount = replayResult.SubmittedCount
 	repOpts.TotalPods = totalPods
+	repOpts.Speedup = opts.Speedup
+	repOpts.ScrapedAdmissions = len(bundle.ScheduledWorkflows)
+	if bundle.TEndEpoch > bundle.EffectiveStartEpoch {
+		repOpts.ScrapedSpanSec = bundle.TEndEpoch - bundle.EffectiveStartEpoch
+	}
+	repOpts.PlacementWarnings = placementWarnings
+	repOpts.StrippedFeatureGates = strippedGates
 	repOpts.Kubeconfig = mgr.KubeconfigPath
 	repOpts.RootDir = opts.RootDir
 	repOpts.HostClient = hostClient

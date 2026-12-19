@@ -48,11 +48,40 @@ spec:
       app.kubernetes.io/component: etcd
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: etcd
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              namespaceSelector: {}
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: kueue-controller-manager
+                  app.kubernetes.io/part-of: kueue-optimizer
+          - weight: 80
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              namespaceSelector: {}
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: kube-apiserver
+                  app.kubernetes.io/part-of: kueue-optimizer
+          - weight: 70
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              namespaceSelector: {}
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: etcd
+                  app.kubernetes.io/part-of: kueue-optimizer
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

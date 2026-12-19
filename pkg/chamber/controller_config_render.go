@@ -307,7 +307,10 @@ type RenderKueueControllerConfigOptions struct {
 	FeatureGates                    map[string]bool
 	KueueBuildDir                   string
 	AllowUnknownFeatureGates        bool
+	StrictFeatureGates              bool
 	EmitFeatureGateWarnings         bool
+	SetPprofBindAddress             bool
+	PprofBindAddress                string
 	SetResources                    bool
 	ResourcesBlock                  map[string]any
 	SetManageJobsWithoutQueue       bool
@@ -346,13 +349,32 @@ func RenderKueueControllerConfig(
 	baseDst string,
 	opts RenderKueueControllerConfigOptions,
 ) (rendered string, sanitizedFG map[string]bool, warnings []string, err error) {
+	rendered, sanitizedFG, warnings, _, err = RenderKueueControllerConfigDetailed(baseDst, opts)
+	return rendered, sanitizedFG, warnings, err
+}
+
+// RenderKueueControllerConfigDetailed behaves like RenderKueueControllerConfig and also
+// returns concise stripped feature-gate descriptions for report headers.
+func RenderKueueControllerConfigDetailed(
+	baseDst string,
+	opts RenderKueueControllerConfigOptions,
+) (rendered string, sanitizedFG map[string]bool, warnings []string, stripped []string, err error) {
 	sanitizedFG = map[string]bool{}
 	if opts.SetFeatureGates {
-		sanitizedFG, warnings = SanitizeKueueFeatureGates(
+		fgRes := SanitizeKueueFeatureGatesDetailed(
 			opts.FeatureGates,
 			opts.KueueBuildDir,
 			opts.AllowUnknownFeatureGates,
 		)
+		sanitizedFG = fgRes.Cleaned
+		warnings = fgRes.Warnings
+		stripped = fgRes.Stripped
+		if opts.StrictFeatureGates && len(fgRes.StrictViolations) > 0 {
+			return "", nil, warnings, stripped, fmt.Errorf(
+				"%w: %s (re-run without --strict-feature-gates to strip incompatible gates automatically)",
+				ErrStrictFeatureGateRejected, strings.Join(fgRes.StrictViolations, "; "),
+			)
+		}
 		if opts.EmitFeatureGateWarnings {
 			for _, w := range warnings {
 				chamberPrintf(nil, "WARN: %s\n", w)
@@ -414,6 +436,12 @@ func RenderKueueControllerConfig(
 				return nil, false, err
 			}
 		}
+		if opts.SetPprofBindAddress {
+			mappingDelete(cfgNode, "pprofBindAddress")
+			if addr := strings.TrimSpace(opts.PprofBindAddress); addr != "" {
+				mappingSet(cfgNode, "pprofBindAddress", scalarStrNode(addr))
+			}
+		}
 		if opts.SetFeatureGates {
 			mappingDelete(cfgNode, "featureGates")
 			if len(sanitizedFG) > 0 {
@@ -466,7 +494,7 @@ func RenderKueueControllerConfig(
 		return docs, true, nil
 	})
 	if err != nil {
-		return "", nil, warnings, err
+		return "", nil, warnings, stripped, err
 	}
-	return rendered, sanitizedFG, warnings, nil
+	return rendered, sanitizedFG, warnings, stripped, nil
 }

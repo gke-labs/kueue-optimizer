@@ -190,6 +190,10 @@ func FilterAnnotations(annotations map[string]string, hasher SensitiveDataHasher
 				v = hashKindName(hasher, "LocalQueue", v)
 			case "kueue.x-k8s.io/cluster-queue-name":
 				v = hashKindName(hasher, "ClusterQueue", v)
+			case KueuePriorityClassLabel:
+				if isStrictAnonymization(hasher) {
+					v = hashKindName(hasher, "WorkloadPriorityClass", v)
+				}
 			case "kueue.x-k8s.io/workload-allowed-resource-flavors":
 				parts := strings.Split(v, ",")
 				outParts := make([]string, 0, len(parts))
@@ -249,6 +253,10 @@ func sanitizeEntityRefLabelValue(hasher SensitiveDataHasher, lowerKey, val strin
 		return hashKindName(hasher, "LocalQueue", val), true
 	case "kueue.x-k8s.io/cluster-queue-name":
 		return hashKindName(hasher, "ClusterQueue", val), true
+	case KueuePriorityClassLabel:
+		if isStrictAnonymization(hasher) {
+			return hashKindName(hasher, "WorkloadPriorityClass", val), true
+		}
 	case "kubernetes.io/metadata.name":
 		return hashKindName(hasher, "Namespace", val), true
 	case "kustomize.toolkit.fluxcd.io/namespace":

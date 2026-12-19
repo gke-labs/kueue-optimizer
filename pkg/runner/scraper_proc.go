@@ -76,18 +76,20 @@ func (s *ScraperProcessHandle) Done() <-chan struct{} {
 
 // StartScraperOptions configures StartClusterScraper.
 type StartScraperOptions struct {
-	ScraperBin        string
-	KubeconfigPath    string
-	OutputDir         string
-	IntervalSec       string
-	HashNames         bool
-	FullAnonymization bool
-	HashAllLabels     bool
-	HashLabelKeys     bool
-	AllowPlainLabels  []string
-	DictionaryFile    string
-	ClusterName       string
-	Env               map[string]string
+	ScraperBin          string
+	KubeconfigPath      string
+	OutputDir           string
+	IntervalSec         string
+	HashNames           bool
+	FullAnonymization   bool
+	StrictAnonymization bool
+	HashAllLabels       bool
+	HashLabelKeys       bool
+	AllowPlainLabels    []string
+	DictionaryFile      string
+	LeakReportFile      string
+	ClusterName         string
+	Env                 map[string]string
 }
 
 // ResolveScraperBinary returns the absolute path to cluster-scraper, failing with build instructions if missing.
@@ -216,16 +218,17 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 		}
 	}
 	allowlistRequested := opts.HashAllLabels || opts.HashLabelKeys || len(opts.AllowPlainLabels) > 0
-	if allowlistRequested && !(opts.HashNames || opts.FullAnonymization) {
+	hashAny := opts.HashNames || opts.FullAnonymization || opts.StrictAnonymization
+	if allowlistRequested && !hashAny {
 		return nil, errors.New(
 			"--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys " +
-				"require --scrape-hash-names or --scrape-full-anonymization",
+				"require --scrape-hash-names, --scrape-full-anonymization, or --scrape-strict-anonymization",
 		)
 	}
 	dictPath := ""
 	if strings.TrimSpace(opts.DictionaryFile) != "" {
-		if !(opts.HashNames || opts.FullAnonymization) {
-			return nil, errors.New("--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization")
+		if !hashAny {
+			return nil, errors.New("--scrape-dictionary-file requires --scrape-hash-names, --scrape-full-anonymization, or --scrape-strict-anonymization")
 		}
 		var err error
 		dictPath, err = ResolveAndValidateDictionaryPath(opts.DictionaryFile, opts.OutputDir)
@@ -257,7 +260,9 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 	if opts.ClusterName != "" {
 		args = append(args, "--cluster-name", opts.ClusterName)
 	}
-	if opts.FullAnonymization {
+	if opts.StrictAnonymization {
+		args = append(args, "--strict-anonymization")
+	} else if opts.FullAnonymization {
 		args = append(args, "--full-anonymization")
 	} else if opts.HashNames {
 		args = append(args, "--hash-names")
@@ -273,6 +278,9 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 	}
 	if dictPath != "" {
 		args = append(args, "--dictionary-file", dictPath)
+	}
+	if lr := strings.TrimSpace(opts.LeakReportFile); lr != "" {
+		args = append(args, "--leak-report-file", lr)
 	}
 
 	readyTmp, err := os.CreateTemp("", "kueue-optimizer-scraper-ready-*.ready")
@@ -297,7 +305,7 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 	if rawSalt, exists := childEnvMap[HashSaltEnv]; exists {
 		stripped := strings.TrimSpace(rawSalt)
 		if stripped != "" {
-			if (opts.HashNames || opts.FullAnonymization) && len(stripped) < MinHashSaltLen {
+			if hashAny && len(stripped) < MinHashSaltLen {
 				_ = os.Remove(readyFile)
 				return nil, fmt.Errorf(
 					"%s must be at least %d non-whitespace characters (got %d; e.g. openssl rand -hex 32)",

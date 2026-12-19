@@ -254,7 +254,14 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 			}),
 			watch:    kc.WorkloadPriorityClasses().Watch,
 			sanitize: SanitizeWorkloadPriorityClass,
-		}, nil),
+			preRegister: func(b *protectedNameBatch, wpc *kueuev1beta2.WorkloadPriorityClass) {
+				if wpc != nil && isStrictAnonymization(s.hasher) {
+					b.add("WorkloadPriorityClass", wpc.Name)
+				}
+			},
+		}, func(snap *initialStartupSnapshot) startupInfraSlice[kueuev1beta2.WorkloadPriorityClass] {
+			return snap.workloadPriorityClasses
+		}),
 		newKueueInfraBinding(s, kueueInfraSpec[kueuev1beta2.AdmissionCheck, *kueuev1beta2.AdmissionCheck]{
 			kind: "AdmissionCheck",
 			list: adaptList(kc.AdmissionChecks().List, func(l *kueuev1beta2.AdmissionCheckList) ([]kueuev1beta2.AdmissionCheck, string) {
@@ -282,6 +289,21 @@ func (s *Scraper) kueueInfraBindings() []kueueInfraBinding {
 	}
 }
 
+func (s *Scraper) reconcileRuntimeClassesList(items []nodev1.RuntimeClass, now, listStartedAt time.Time, rv string) {
+	reconcileInfraItems(
+		s,
+		"RuntimeClass",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		nil,
+		func(rc *nodev1.RuntimeClass) (string, string, string, string, map[string]any, bool) {
+			return rc.Name, rc.Name, "", rc.ResourceVersion, SanitizeRuntimeClass(rc, s.hasher), true
+		},
+	)
+}
+
 func (s *Scraper) scrapeRuntimeClasses(ctx context.Context, now time.Time) {
 	if s.kubeClient == nil {
 		return
@@ -294,6 +316,24 @@ func (s *Scraper) scrapeRuntimeClasses(ctx context.Context, now time.Time) {
 		adaptList(s.kubeClient.NodeV1().RuntimeClasses().List, func(l *nodev1.RuntimeClassList) ([]nodev1.RuntimeClass, string) { return l.Items, l.ResourceVersion }),
 		func(rc *nodev1.RuntimeClass) (string, string, string, string, map[string]any, bool) {
 			return rc.Name, rc.Name, "", rc.ResourceVersion, SanitizeRuntimeClass(rc, s.hasher), true
+		},
+	)
+}
+
+func (s *Scraper) reconcilePriorityClassesList(items []schedulingv1.PriorityClass, now, listStartedAt time.Time, rv string) {
+	reconcileInfraItems(
+		s,
+		"PriorityClass",
+		now,
+		listStartedAt,
+		rv,
+		items,
+		nil,
+		func(pc *schedulingv1.PriorityClass) (string, string, string, string, map[string]any, bool) {
+			if pc.Name == "system-cluster-critical" || pc.Name == "system-node-critical" {
+				return "", "", "", "", nil, false
+			}
+			return pc.Name, pc.Name, "", pc.ResourceVersion, SanitizePriorityClass(pc, s.hasher), true
 		},
 	)
 }

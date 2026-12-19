@@ -177,18 +177,20 @@ func buildStartScraperOptions(
 	env map[string]string,
 ) StartScraperOptions {
 	return StartScraperOptions{
-		ScraperBin:        scraperBin,
-		KubeconfigPath:    kubeconfigPath,
-		OutputDir:         outputDir,
-		IntervalSec:       opts.ScrapeIntervalSec,
-		HashNames:         opts.ScrapeHashNames,
-		FullAnonymization: opts.ScrapeFullAnonymization,
-		HashAllLabels:     opts.ScrapeHashAllLabels,
-		HashLabelKeys:     opts.ScrapeHashLabelKeys,
-		AllowPlainLabels:  opts.ScrapeAllowPlainLabels,
-		DictionaryFile:    dictFile,
-		ClusterName:       clusterName,
-		Env:               env,
+		ScraperBin:          scraperBin,
+		KubeconfigPath:      kubeconfigPath,
+		OutputDir:           outputDir,
+		IntervalSec:         opts.ScrapeIntervalSec,
+		HashNames:           opts.ScrapeHashNames,
+		FullAnonymization:   opts.ScrapeFullAnonymization,
+		StrictAnonymization: opts.ScrapeStrictAnonymization,
+		HashAllLabels:       opts.ScrapeHashAllLabels,
+		HashLabelKeys:       opts.ScrapeHashLabelKeys,
+		AllowPlainLabels:    opts.ScrapeAllowPlainLabels,
+		DictionaryFile:      dictFile,
+		LeakReportFile:      opts.ScrapeLeakReportFile,
+		ClusterName:         clusterName,
+		Env:                 env,
 	}
 }
 
@@ -299,8 +301,27 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 			return err
 		}
 	}
+	if _, err := schema.NormalizeComponentResourceProfile(opts.APIServerResourceProfile, "--apiserver-resource-profile"); err != nil {
+		return err
+	}
+	if _, err := schema.NormalizeComponentResourceProfile(opts.EtcdResourceProfile, "--etcd-resource-profile"); err != nil {
+		return err
+	}
+	if _, err := schema.NormalizeComponentResourceProfile(opts.KueueResourceProfile, "--kueue-resource-profile"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(opts.PprofDuration) != "" {
+		if _, err := parseDurationFlag(opts.PprofDuration, "--pprof-duration", DefaultPprofDurationSec, false); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(opts.PprofDelay) != "" {
+		if _, err := parseDurationFlag(opts.PprofDelay, "--pprof-delay", 0, true); err != nil {
+			return err
+		}
+	}
 	scrapeOutRaw := strings.TrimSpace(opts.ScrapeOutputDir)
-	scrapeHashEnabled := opts.ScrapeHashNames || opts.ScrapeFullAnonymization
+	scrapeHashEnabled := opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization
 	if !vopts.SkipHashSaltEnvCheck && !opts.Cleanup && !opts.CleanupWorkloads && scrapeOutRaw != "" && scrapeHashEnabled {
 		if _, err := ValidateHashSaltEnv(nil); err != nil {
 			return err
@@ -329,6 +350,12 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 		)
 	}
 
+	if opts.ScrapeStrictAnonymization && scrapeOutRaw == "" {
+		return errors.New("--scrape-strict-anonymization requires --scrape-output-dir to be set.")
+	}
+	if strings.TrimSpace(opts.ScrapeLeakReportFile) != "" && scrapeOutRaw == "" {
+		return errors.New("--scrape-leak-report-file requires --scrape-output-dir to be set.")
+	}
 	if opts.ScrapeHashAllLabels || opts.ScrapeHashLabelKeys || len(opts.ScrapeAllowPlainLabels) > 0 {
 		if scrapeOutRaw == "" {
 			return errors.New("--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys require --scrape-output-dir to be set.")
@@ -459,20 +486,25 @@ func planSingleChamberRunWithInCluster(opts TestrunnerOptions, workerCfg *InClus
 	}
 
 	chamberOpts := chamber.ChamberOptions{
-		ChamberNamespace:    opts.Namespace,
-		WorkloadNamespace:   bundle.PrimaryWorkloadNamespace,
-		APIServerPort:       opts.Port,
-		PrometheusPort:      opts.PrometheusPort,
-		ScrapeInterval:      scrapeInterval,
-		RegistryPort:        opts.RegistryPort,
-		RegistryMemoryLimit: opts.RegistryMemoryLimit,
-		ResourceProfile:     opts.ResourceProfile,
-		KueueImage:          opts.KueueImage,
-		KueueBuildDir:       opts.KueueBuildDir,
-		Extensions:          extensions,
-		DeployDir:           opts.DeployDir,
-		RootDir:             opts.RootDir,
-		HostKubeconfigPath:  opts.HostKubeconfigPath,
+		ChamberNamespace:         opts.Namespace,
+		WorkloadNamespace:        bundle.PrimaryWorkloadNamespace,
+		APIServerPort:            opts.Port,
+		PrometheusPort:           opts.PrometheusPort,
+		ScrapeInterval:           scrapeInterval,
+		RegistryPort:             opts.RegistryPort,
+		RegistryMemoryLimit:      opts.RegistryMemoryLimit,
+		ResourceProfile:          opts.ResourceProfile,
+		APIServerResourceProfile: opts.APIServerResourceProfile,
+		EtcdResourceProfile:      opts.EtcdResourceProfile,
+		KueueResourceProfile:     opts.KueueResourceProfile,
+		StrictFeatureGates:       opts.StrictFeatureGates,
+		EnablePprof:              strings.TrimSpace(opts.PprofDir) != "",
+		KueueImage:               opts.KueueImage,
+		KueueBuildDir:            opts.KueueBuildDir,
+		Extensions:               extensions,
+		DeployDir:                opts.DeployDir,
+		RootDir:                  opts.RootDir,
+		HostKubeconfigPath:       opts.HostKubeconfigPath,
 	}
 	if workerCfg != nil {
 		chamberOpts.InCluster = true

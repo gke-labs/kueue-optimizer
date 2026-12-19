@@ -174,6 +174,13 @@ func wireExtensionDeployment(
 	dep.Labels["app.kubernetes.io/part-of"] = schema.ChamberPartOfLabelValue
 	dep.Labels["kueue-optimizer.gke.io/extension"] = ext.Name
 
+	if dep.Spec.Template.Annotations == nil {
+		dep.Spec.Template.Annotations = map[string]string{}
+	}
+	if _, exists := dep.Spec.Template.Annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; !exists {
+		dep.Spec.Template.Annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] = "false"
+	}
+
 	if dep.Spec.Template.Labels == nil {
 		dep.Spec.Template.Labels = map[string]string{}
 	}

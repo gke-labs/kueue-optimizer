@@ -71,6 +71,11 @@ type ChamberOptions struct {
 	RegistryPortSet              bool
 	RegistryMemoryLimit          string
 	ResourceProfile              string
+	APIServerResourceProfile     string
+	EtcdResourceProfile          string
+	KueueResourceProfile         string
+	StrictFeatureGates           bool
+	EnablePprof                  bool
 	KueueImage                   string
 	KueueBuildDir                string
 	EnableFairSharing            *bool
@@ -107,6 +112,11 @@ type ChamberManager struct {
 	RegistryPort                 int
 	RegistryMemoryLimit          string
 	ResourceProfile              string
+	APIServerResourceProfile     string
+	EtcdResourceProfile          string
+	KueueResourceProfile         string
+	StrictFeatureGates           bool
+	EnablePprof                  bool
 	KueueImage                   string
 	KueueBuildDir                string
 	EnableFairSharing            bool
@@ -160,6 +170,7 @@ type ChamberManager struct {
 	renderedControllerManagerConfigYAML string
 	effectiveWFPRConfig                 *WaitForPodsReadyConfig
 	effectiveFeatureGates               map[string]bool
+	strippedFeatureGates                []string
 	pendingKueueRestart                 bool
 	createdNamespaceInThisRun           bool
 	tmpDeployDir                        string
@@ -302,6 +313,18 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	apiProfile, err := schema.NormalizeComponentResourceProfile(opts.APIServerResourceProfile, "--apiserver-resource-profile")
+	if err != nil {
+		return nil, err
+	}
+	etcdProfile, err := schema.NormalizeComponentResourceProfile(opts.EtcdResourceProfile, "--etcd-resource-profile")
+	if err != nil {
+		return nil, err
+	}
+	kueueProfile, err := schema.NormalizeComponentResourceProfile(opts.KueueResourceProfile, "--kueue-resource-profile")
+	if err != nil {
+		return nil, err
+	}
 
 	enableFS := true
 	if opts.EnableFairSharing != nil {
@@ -405,6 +428,11 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		RegistryPort:                 regPort,
 		RegistryMemoryLimit:          regMemLimit,
 		ResourceProfile:              profile,
+		APIServerResourceProfile:     apiProfile,
+		EtcdResourceProfile:          etcdProfile,
+		KueueResourceProfile:         kueueProfile,
+		StrictFeatureGates:           opts.StrictFeatureGates,
+		EnablePprof:                  opts.EnablePprof,
 		KueueImage:                   strings.TrimSpace(opts.KueueImage),
 		KueueBuildDir:                buildDir,
 		EnableFairSharing:            enableFS,
@@ -440,6 +468,17 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		mgr.chamberClient.SetWorkloadNamespace(workloadNS)
 	}
 	return mgr, nil
+}
+
+// StrippedFeatureGates returns a copy of all Kueue feature gates stripped or omitted during
+// pre-deploy config rendering or startup crash recovery.
+func (m *ChamberManager) StrippedFeatureGates() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.strippedFeatureGates)
 }
 
 func (m *ChamberManager) printf(format string, args ...any) {

@@ -253,6 +253,10 @@ func prepareKueueOrNSDoc(
 	doc = ensureUnstructuredObject(doc)
 	delete(doc.Object, "status")
 	cleanUnstructuredMetadata(doc, true)
+	// Upgrade legacy Kueue v1beta1 / v1alpha1 API versions from older scrapes to v1beta2.
+	if apiVer := doc.GetAPIVersion(); apiVer == "kueue.x-k8s.io/v1beta1" || apiVer == "kueue.x-k8s.io/v1alpha1" {
+		doc.SetAPIVersion(kueuev1beta2.SchemeGroupVersion.String())
+	}
 	kind := doc.GetKind()
 	if overrideNamespace != "" && kind == "LocalQueue" {
 		doc.SetNamespace(overrideNamespace)

@@ -196,6 +196,222 @@ func PatchChamberResourceProfile(baseDst, resourceProfile string) error {
 	return nil
 }
 
+// PatchComponentResourceProfiles applies optional per-component sizing profile overrides
+// ("small", "default", "large", "xlarge") for kwok-kube-apiserver, kwok-etcd, and
+// kueue-controller-manager independently of the chamber-wide --resource-profile baseline.
+func PatchComponentResourceProfiles(baseDst, apiServerProfile, etcdProfile, kueueProfile string) error {
+	overrides := []struct {
+		file       string
+		deployment string
+		container  string
+		profile    string
+		flagName   string
+	}{
+		{file: "kube-apiserver.yaml", deployment: "kwok-kube-apiserver", container: "kube-apiserver", profile: apiServerProfile, flagName: "--apiserver-resource-profile"},
+		{file: "etcd.yaml", deployment: "kwok-etcd", container: "etcd", profile: etcdProfile, flagName: "--etcd-resource-profile"},
+		{file: "kueue.yaml", deployment: "kueue-controller-manager", container: "manager", profile: kueueProfile, flagName: "--kueue-resource-profile"},
+	}
+
+	for _, ov := range overrides {
+		norm, err := schema.NormalizeComponentResourceProfile(ov.profile, ov.flagName)
+		if err != nil {
+			return err
+		}
+		if norm == "" {
+			continue
+		}
+		spec, ok := schema.ComponentResourceProfiles[ov.deployment][norm]
+		if !ok {
+			return fmt.Errorf("no resource profile %q defined for %s", norm, ov.deployment)
+		}
+		yamlPath := filepath.Join(baseDst, ov.file)
+		_, err = mutateYAMLFile(yamlPath, true, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+			changed := false
+			for _, doc := range docs {
+				root := unwrapDocNode(doc)
+				if root == nil || root.Kind != yaml.MappingNode {
+					continue
+				}
+				kNode, kIdx := mappingGet(root, "kind")
+				if kIdx < 0 || kNode.Value != "Deployment" {
+					continue
+				}
+				metaNode, mIdx := mappingGet(root, "metadata")
+				if mIdx < 0 || metaNode.Kind != yaml.MappingNode {
+					continue
+				}
+				nameNode, nIdx := mappingGet(metaNode, "name")
+				if nIdx < 0 || nameNode.Value != ov.deployment {
+					continue
+				}
+				podSpec := yamlDeploymentPodSpec(root)
+				if podSpec == nil {
+					continue
+				}
+				ctrs, cIdx := mappingGet(podSpec, "containers")
+				if cIdx < 0 || ctrs.Kind != yaml.SequenceNode {
+					continue
+				}
+				for _, ctr := range ctrs.Content {
+					if ctr.Kind != yaml.MappingNode {
+						continue
+					}
+					if cn, cnIdx := mappingGet(ctr, "name"); cnIdx >= 0 && ov.container != "" && cn.Value != ov.container {
+						continue
+					}
+					resNode := mappingEnsureMap(ctr, "resources")
+					if len(spec.Requests) > 0 {
+						reqNode := mappingEnsureMap(resNode, "requests")
+						for _, rk := range schema.SortedKeys(spec.Requests) {
+							mappingSet(reqNode, rk, scalarStrNode(spec.Requests[rk]))
+						}
+					}
+					if len(spec.Limits) > 0 {
+						limNode := mappingEnsureMap(resNode, "limits")
+						for _, rk := range schema.SortedKeys(spec.Limits) {
+							mappingSet(limNode, rk, scalarStrNode(spec.Limits[rk]))
+						}
+					}
+					if spec.GoMemLimit != "" {
+						envNode, eIdx := mappingGet(ctr, "env")
+						if eIdx < 0 || envNode.Kind != yaml.SequenceNode {
+							envNode = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+							mappingSet(ctr, "env", envNode)
+						}
+						updatedEnv := false
+						for _, item := range envNode.Content {
+							if item.Kind != yaml.MappingNode {
+								continue
+							}
+							if en, enIdx := mappingGet(item, "name"); enIdx >= 0 && en.Value == "GOMEMLIMIT" {
+								mappingSet(item, "value", scalarStrNode(spec.GoMemLimit))
+								updatedEnv = true
+								break
+							}
+						}
+						if !updatedEnv {
+							envEntry := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+							mappingSet(envEntry, "name", scalarStrNode("GOMEMLIMIT"))
+							mappingSet(envEntry, "value", scalarStrNode(spec.GoMemLimit))
+							envNode.Content = append(envNode.Content, envEntry)
+						}
+					}
+					changed = true
+				}
+			}
+			return docs, changed, nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// PatchKueuePprofManifest exposes the internal pprof TCP port (default 6060) on Service/kwok-kueue
+// and Deployment/kueue-controller-manager when per-arm pprof capture is enabled.
+func PatchKueuePprofManifest(baseDst string, port int) error {
+	if port <= 0 {
+		port = schema.DefaultKueuePprofPort
+	}
+	_, err := mutateYAMLFile(filepath.Join(baseDst, "kueue.yaml"), true, "", func(docs []*yaml.Node) ([]*yaml.Node, bool, error) {
+		changed := false
+		for _, doc := range docs {
+			root := unwrapDocNode(doc)
+			if root == nil || root.Kind != yaml.MappingNode {
+				continue
+			}
+			kNode, kIdx := mappingGet(root, "kind")
+			if kIdx < 0 {
+				continue
+			}
+			metaNode, _ := mappingGet(root, "metadata")
+			name := ""
+			if metaNode != nil {
+				if nNode, nIdx := mappingGet(metaNode, "name"); nIdx >= 0 {
+					name = nNode.Value
+				}
+			}
+			switch {
+			case kNode.Value == "Service" && name == "kwok-kueue":
+				specNode, sIdx := mappingGet(root, "spec")
+				if sIdx < 0 || specNode.Kind != yaml.MappingNode {
+					continue
+				}
+				portsNode, pIdx := mappingGet(specNode, "ports")
+				if pIdx < 0 || portsNode.Kind != yaml.SequenceNode {
+					portsNode = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+					mappingSet(specNode, "ports", portsNode)
+				}
+				exists := false
+				for _, pe := range portsNode.Content {
+					if pe.Kind == yaml.MappingNode {
+						if pn, pnIdx := mappingGet(pe, "name"); pnIdx >= 0 && pn.Value == "pprof" {
+							mappingSet(pe, "port", scalarIntNode(port))
+							mappingSet(pe, "targetPort", scalarIntNode(port))
+							exists = true
+							changed = true
+							break
+						}
+					}
+				}
+				if !exists {
+					entry := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+					mappingSet(entry, "name", scalarStrNode("pprof"))
+					mappingSet(entry, "port", scalarIntNode(port))
+					mappingSet(entry, "targetPort", scalarIntNode(port))
+					mappingSet(entry, "protocol", scalarStrNode("TCP"))
+					portsNode.Content = append(portsNode.Content, entry)
+					changed = true
+				}
+			case kNode.Value == "Deployment" && name == "kueue-controller-manager":
+				podSpec := yamlDeploymentPodSpec(root)
+				if podSpec == nil {
+					continue
+				}
+				ctrs, cIdx := mappingGet(podSpec, "containers")
+				if cIdx < 0 || ctrs.Kind != yaml.SequenceNode {
+					continue
+				}
+				for _, ctr := range ctrs.Content {
+					if ctr.Kind != yaml.MappingNode {
+						continue
+					}
+					if cn, cnIdx := mappingGet(ctr, "name"); cnIdx < 0 || cn.Value != "manager" {
+						continue
+					}
+					portsNode, pIdx := mappingGet(ctr, "ports")
+					if pIdx < 0 || portsNode.Kind != yaml.SequenceNode {
+						portsNode = &yaml.Node{Kind: yaml.SequenceNode, Tag: "!!seq"}
+						mappingSet(ctr, "ports", portsNode)
+					}
+					exists := false
+					for _, pe := range portsNode.Content {
+						if pe.Kind == yaml.MappingNode {
+							if pn, pnIdx := mappingGet(pe, "name"); pnIdx >= 0 && pn.Value == "pprof" {
+								mappingSet(pe, "containerPort", scalarIntNode(port))
+								exists = true
+								changed = true
+								break
+							}
+						}
+					}
+					if !exists {
+						entry := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+						mappingSet(entry, "name", scalarStrNode("pprof"))
+						mappingSet(entry, "containerPort", scalarIntNode(port))
+						mappingSet(entry, "protocol", scalarStrNode("TCP"))
+						portsNode.Content = append(portsNode.Content, entry)
+						changed = true
+					}
+				}
+			}
+		}
+		return docs, changed, nil
+	})
+	return err
+}
+
 // registryTmpfsSizeLimit computes an emptyDir(medium: Memory) sizeLimit strictly below the
 // container memory limit so the registry binary retains headroom (512Mi, or 25% for small limits)
 // and hits ENOSPC cleanly rather than OOMKill. Returns an error if memLim is invalid or < 2Ki.

@@ -73,10 +73,12 @@ type Config struct {
 	Duration            time.Duration
 	HashNames           bool
 	FullAnonymization   bool
+	StrictAnonymization bool
 	HashAllLabels       bool
 	HashLabelKeys       bool
 	AllowPlainLabels    []string
 	DictionaryFile      string
+	LeakReportFile      string
 	PauseImage          string
 	ExtraHashLabels     []string
 	HashSalt            []byte

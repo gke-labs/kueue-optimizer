@@ -189,29 +189,31 @@ func isPathInsideDir(targetPath, dirPath string) bool {
 
 func parseFlags(progName string, args []string, errOut io.Writer) (Config, float64, int, error) {
 	var (
-		kubeconfig        string
-		clusterName       string
-		intervalStr       string
-		duration          time.Duration
-		hashNames         bool
-		sha256Names       bool
-		fullAnonymization bool
-		hashAllLabels     bool
-		hashLabelKeys     bool
-		allowPlainLabels  allowPlainLabelsFlag
-		dictionaryFile    string
-		pauseImage        string
-		extraHashLabels   csvLabelsFlag
-		outputDir         string
-		sessionSubdir     bool
-		checkReadyFile    string
-		infraFile         string
-		workflowsFile     string
-		executionTimeFile string
-		kueueNamespace    string
-		kueueConfigMap    string
-		qps               float64
-		burst             int
+		kubeconfig          string
+		clusterName         string
+		intervalStr         string
+		duration            time.Duration
+		hashNames           bool
+		sha256Names         bool
+		fullAnonymization   bool
+		strictAnonymization bool
+		hashAllLabels       bool
+		hashLabelKeys       bool
+		allowPlainLabels    allowPlainLabelsFlag
+		dictionaryFile      string
+		leakReportFile      string
+		pauseImage          string
+		extraHashLabels     csvLabelsFlag
+		outputDir           string
+		sessionSubdir       bool
+		checkReadyFile      string
+		infraFile           string
+		workflowsFile       string
+		executionTimeFile   string
+		kueueNamespace      string
+		kueueConfigMap      string
+		qps                 float64
+		burst               int
 	)
 
 	// Use a dedicated FlagSet instead of flag.CommandLine because transitive Kubernetes
@@ -228,11 +230,13 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	fs.DurationVar(&duration, "duration", 0, "Optional total run duration (e.g. 5m; 0 runs until interrupted)")
 	fs.BoolVar(&hashNames, "hash-names", false, "Replace names of workloads, pods, jobs, jobsets, etc. and sensitive/workload label values with HMAC-SHA256 hashes (ephemeral per-run key or shared KUEUE_OPTIMIZER_HASH_SALT)")
 	fs.BoolVar(&sha256Names, "sha256-names", false, "Alias for --hash-names")
-	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, non-system Namespaces, and node hostname/nodepool/reservation-name label values (updating all workload/queue/node/topology/selector references)")
+	fs.BoolVar(&fullAnonymization, "full-anonymization", false, "Implies --hash-names and also anonymizes ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, non-system Namespaces, and node hostname/nodepool/subnet/reservation-name label values (updating all workload/queue/node/topology/selector references)")
+	fs.BoolVar(&strictAnonymization, "strict-anonymization", false, "Default-deny anonymization mode for external trace sharing: implies --full-anonymization and --hash-all-labels, hashes all non-allowlisted label values (including cloud.google.com/gke-np-default-subnet and Cohort names), hashes custom label/taint/toleration keys outside kubernetes.io/ and kueue.x-k8s.io/, hashes WorkloadPriorityClass/PriorityClass/RuntimeClass names, and emits a post-scrape leak report listing every remaining unhashed string outside standard Kubernetes/Kueue prefixes (incompatible with --extra-hash-labels)")
 	fs.BoolVar(&hashAllLabels, "hash-all-labels", false, "Switch label anonymization to allowlist mode: anonymize values of all labels across every domain (including kubernetes.io, k8s.io, x-k8s.io) except minimal built-in control labels and --allow-plain-labels; fails the scrape if nodeAffinity Gt/Lt references a non-allowlisted key (requires --hash-names or --full-anonymization; incompatible with --extra-hash-labels)")
 	fs.Var(&allowPlainLabels, "allow-plain-labels", "Comma-separated allowlist of label keys/patterns to keep plain in allowlist mode (implies --hash-all-labels; may be repeated). Entries must be an exact key ('pool', 'topology.kubernetes.io/zone'), an exact-domain wildcard ('<domain>/*', NO subdomains), or an explicit subdomain wildcard ('*.<domain>/*' or '*.<domain>/<name>')")
 	fs.BoolVar(&hashLabelKeys, "hash-label-keys", false, "Implies --hash-all-labels and anonymizes both label keys ('k-<32-hex>') and values for every non-allowlisted label consistently across labels, selectors, affinities, taints, tolerations, ResourceFlavors, Topologies, TopologyAssignments, topologyKey, matchLabelKeys/mismatchLabelKeys, and label-key annotations (requires --hash-names or --full-anonymization; incompatible with --extra-hash-labels)")
 	fs.StringVar(&dictionaryFile, "dictionary-file", "", "Optional output path writing '<anonymized> <original>' mappings for later deanonymization; resolved relative to the current working directory and must not reside inside --output-dir (requires --hash-names or --full-anonymization)")
+	fs.StringVar(&leakReportFile, "leak-report-file", "", "Optional output path writing the post-scrape anonymization leak report (automatically generated and printed to stdout whenever --strict-anonymization is enabled)")
 	fs.StringVar(&pauseImage, "pause-image", DefaultPauseImage, "Pause container image used to replace container command lines")
 	fs.Var(&extraHashLabels, "extra-hash-labels", "Comma-separated additional list of label keys or <domain>/* patterns to hash in denylist mode when --hash-names or --full-anonymization is enabled (may be repeated; incompatible with --hash-all-labels/--allow-plain-labels/--hash-label-keys)")
 	fs.StringVar(&outputDir, "output-dir", ".", "Directory where infra.json, workflows.json, and execution-time.json are created")
@@ -282,8 +286,9 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 		return Config{}, 0, 0, fmt.Errorf("invalid --burst %d: must be > 0", burst)
 	}
 
-	hashEnabled := hashNames || sha256Names || fullAnonymization
-	allowlistEnabled := hashAllLabels || hashLabelKeys || allowPlainLabels.set
+	fullAnonEnabled := fullAnonymization || strictAnonymization
+	hashEnabled := hashNames || sha256Names || fullAnonEnabled
+	allowlistEnabled := hashAllLabels || hashLabelKeys || strictAnonymization || allowPlainLabels.set
 	if len(extraHashLabels) > 0 && !hashEnabled {
 		if errOut != nil {
 			_, _ = fmt.Fprintln(errOut, "--extra-hash-labels requires --hash-names (or --full-anonymization) to be enabled")
@@ -298,9 +303,9 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	}
 	if len(extraHashLabels) > 0 && allowlistEnabled {
 		if errOut != nil {
-			_, _ = fmt.Fprintln(errOut, "--extra-hash-labels cannot be combined with --hash-all-labels, --allow-plain-labels, or --hash-label-keys (choose either denylist or allowlist mode)")
+			_, _ = fmt.Fprintln(errOut, "--extra-hash-labels cannot be combined with --hash-all-labels, --allow-plain-labels, --hash-label-keys, or --strict-anonymization (choose either denylist or allowlist mode)")
 		}
-		return Config{}, 0, 0, fmt.Errorf("--extra-hash-labels cannot be combined with --hash-all-labels, --allow-plain-labels, or --hash-label-keys")
+		return Config{}, 0, 0, fmt.Errorf("--extra-hash-labels cannot be combined with --hash-all-labels, --allow-plain-labels, --hash-label-keys, or --strict-anonymization")
 	}
 
 	trimmedDict := strings.TrimSpace(dictionaryFile)
@@ -360,26 +365,28 @@ func parseFlags(progName string, args []string, errOut io.Writer) (Config, float
 	disableKueueConfig := trimmedKueueNS == "" || trimmedKueueCM == ""
 
 	cfg := Config{
-		Kubeconfig:         kubeconfig,
-		ClusterName:        strings.TrimSpace(clusterName),
-		Interval:           interval,
-		Duration:           duration,
-		HashNames:          hashEnabled,
-		FullAnonymization:  fullAnonymization,
-		HashAllLabels:      allowlistEnabled,
-		HashLabelKeys:      hashLabelKeys,
-		AllowPlainLabels:   slices.Clone(allowPlainLabels.values),
-		DictionaryFile:     resolvedDict,
-		PauseImage:         pauseImage,
-		ExtraHashLabels:    []string(extraHashLabels),
-		OutputDir:          effectiveOutputDir,
-		SessionSubdir:      sessionSubdir,
-		InfraFile:          infraPath,
-		WorkflowsFile:      workflowsPath,
-		ExecutionTimeFile:  execTimePath,
-		KueueNamespace:     trimmedKueueNS,
-		KueueConfigMapName: trimmedKueueCM,
-		DisableKueueConfig: disableKueueConfig,
+		Kubeconfig:          kubeconfig,
+		ClusterName:         strings.TrimSpace(clusterName),
+		Interval:            interval,
+		Duration:            duration,
+		HashNames:           hashEnabled,
+		FullAnonymization:   fullAnonEnabled,
+		StrictAnonymization: strictAnonymization,
+		HashAllLabels:       allowlistEnabled,
+		HashLabelKeys:       hashLabelKeys,
+		AllowPlainLabels:    slices.Clone(allowPlainLabels.values),
+		DictionaryFile:      resolvedDict,
+		LeakReportFile:      strings.TrimSpace(leakReportFile),
+		PauseImage:          pauseImage,
+		ExtraHashLabels:     []string(extraHashLabels),
+		OutputDir:           effectiveOutputDir,
+		SessionSubdir:       sessionSubdir,
+		InfraFile:           infraPath,
+		WorkflowsFile:       workflowsPath,
+		ExecutionTimeFile:   execTimePath,
+		KueueNamespace:      trimmedKueueNS,
+		KueueConfigMapName:  trimmedKueueCM,
+		DisableKueueConfig:  disableKueueConfig,
 	}
 	return cfg, qps, burst, nil
 }
@@ -564,7 +571,7 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 		return nil
 	}
 	if rawSalt := getenv(EnvHashSalt); rawSalt != "" {
-		if !cfg.HashNames && !cfg.FullAnonymization {
+		if !cfg.HashNames && !cfg.FullAnonymization && !cfg.StrictAnonymization {
 			if errOut != nil {
 				_, _ = fmt.Fprintf(errOut, "WARN %s is set while --hash-names/--full-anonymization is disabled; ignoring shared salt\n", EnvHashSalt)
 			}
@@ -589,12 +596,13 @@ func applyEnvConfig(cfg *Config, getenv func(string) string, errOut io.Writer) e
 
 func newBannerPolicyProbeHasher(cfg Config) SensitiveDataHasher {
 	return NewSensitiveDataHasherWithOptions(HasherOptions{
-		Salt:               []byte("banner-policy-probe-salt-0000000"),
-		FullAnonymization:  cfg.FullAnonymization,
-		ExtraLabels:        cfg.ExtraHashLabels,
-		LabelAllowlistMode: cfg.HashAllLabels || len(cfg.AllowPlainLabels) > 0 || cfg.HashLabelKeys,
-		AllowPlainLabels:   cfg.AllowPlainLabels,
-		HashLabelKeys:      cfg.HashLabelKeys,
+		Salt:                []byte("banner-policy-probe-salt-0000000"),
+		FullAnonymization:   cfg.FullAnonymization || cfg.StrictAnonymization,
+		StrictAnonymization: cfg.StrictAnonymization,
+		ExtraLabels:         cfg.ExtraHashLabels,
+		LabelAllowlistMode:  cfg.HashAllLabels || len(cfg.AllowPlainLabels) > 0 || cfg.HashLabelKeys || cfg.StrictAnonymization,
+		AllowPlainLabels:    cfg.AllowPlainLabels,
+		HashLabelKeys:       cfg.HashLabelKeys,
 	})
 }
 
@@ -687,7 +695,7 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	if len(cfg.ExtraHashLabels) > 0 {
 		b.WriteString(fmt.Sprintf("Extra Hashed Labels      : %s\n", strings.Join(cfg.ExtraHashLabels, ", ")))
 	}
-	allowlistMode := cfg.HashAllLabels || cfg.HashLabelKeys || len(cfg.AllowPlainLabels) > 0
+	allowlistMode := cfg.HashAllLabels || cfg.HashLabelKeys || cfg.StrictAnonymization || len(cfg.AllowPlainLabels) > 0
 	if allowlistMode {
 		if len(cfg.AllowPlainLabels) > 0 {
 			b.WriteString(fmt.Sprintf("Allow Plain Labels       : %s\n", strings.Join(cfg.AllowPlainLabels, ", ")))
@@ -748,12 +756,21 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	b.WriteString("      * Status & managedFields         : Omitted (stored as submitted to the cluster)\n")
 	b.WriteString("\n")
 	b.WriteString("SHA-256 Name Replacement & Label Hashing (HMAC-SHA256):\n")
-	hashEnabled := cfg.HashNames || cfg.FullAnonymization
+	hashEnabled := cfg.HashNames || cfg.FullAnonymization || cfg.StrictAnonymization
 	b.WriteString(fmt.Sprintf("  - Enabled                            : %t\n", hashEnabled))
-	b.WriteString(fmt.Sprintf("  - Full Anonymization                 : %t\n", cfg.FullAnonymization))
+	b.WriteString(fmt.Sprintf("  - Full Anonymization                 : %t\n", cfg.FullAnonymization || cfg.StrictAnonymization))
+	if cfg.StrictAnonymization {
+		b.WriteString("  - Strict Anonymization               : true (default-deny label values; custom label/taint/toleration keys outside kubernetes.io/ and kueue.x-k8s.io/ hashed; WorkloadPriorityClass/PriorityClass/RuntimeClass hashed; post-scrape leak report enabled)\n")
+	}
 	if allowlistMode {
 		b.WriteString("  - Label Anonymization Mode           : allowlist (--hash-all-labels; all non-allowlisted labels across every domain hashed; nodeAffinity Gt/Lt requires allowlist)\n")
-		b.WriteString(fmt.Sprintf("  - Hash Label Keys                    : %t\n", cfg.HashLabelKeys))
+		if cfg.HashLabelKeys {
+			b.WriteString("  - Hash Label Keys                    : true\n")
+		} else if cfg.StrictAnonymization {
+			b.WriteString("  - Hash Label Keys                    : custom keys outside kubernetes.io/ and kueue.x-k8s.io/\n")
+		} else {
+			b.WriteString("  - Hash Label Keys                    : false\n")
+		}
 	}
 	if hashEnabled {
 		if cfg.UsingSharedHashSalt {
@@ -770,7 +787,11 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 		b.WriteString("  - Plaintext topology/infra fields    : All topology and infra fields stay plaintext (hashing disabled)\n")
 	} else {
 		probeHasher := newBannerPolicyProbeHasher(cfg)
-		if cfg.FullAnonymization {
+		if cfg.StrictAnonymization {
+			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, non-system Namespaces, WorkloadPriorityClasses, non-system PriorityClasses, and RuntimeClasses\n")
+			b.WriteString("  - Objects NEVER hashed (plain names) : AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, built-in system PriorityClasses (system-cluster-critical, system-node-critical), and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
+			b.WriteString("  - Plaintext topology/infra fields    : Only minimal built-in control labels and --allow-plain-labels stay plaintext (Node names, kubernetes.io/hostname, and cloud.google.com/gke-np-default-subnet are always hashed)\n")
+		} else if cfg.FullAnonymization {
 			b.WriteString("  - Objects with SHA-256 hashed names  : Workloads, Pods, Jobs, JobSets, LeaderWorkerSets, Deployments, RayJobs, RayClusters, ClusterQueues, Cohorts, LocalQueues, ResourceFlavors, Nodes, Topologies, and non-system Namespaces (plus queue/namespace/node/topology labels & selectors)\n")
 			b.WriteString("  - Objects NEVER hashed (plain names) : WorkloadPriorityClasses, RuntimeClasses, PriorityClasses, AdmissionChecks, MultiKueueConfigs, MultiKueueClusters, and built-in system Namespaces (default, kube-system, kube-public, kube-node-lease, kueue-system, jobset-system, infra-pods)\n")
 			if allowlistMode {
@@ -802,6 +823,8 @@ func PrintStartupBanner(w io.Writer, cfg Config) {
 	if allowlistMode {
 		if cfg.HashLabelKeys {
 			b.WriteString("  - Hashed labels (when enabled)       : Both keys ('k-<32-hex>') and values ('h-<32-hex>') of every label not on the built-in control list or --allow-plain-labels\n")
+		} else if cfg.StrictAnonymization {
+			b.WriteString("  - Hashed labels (when enabled)       : Values ('h-<32-hex>') of every non-allowlisted label, plus keys ('k-<32-hex>') of all custom labels/taints/tolerations outside kubernetes.io/ and kueue.x-k8s.io/\n")
 		} else {
 			b.WriteString("  - Hashed label values (when enabled) : Values ('h-<32-hex>') of every label not on the built-in control list or --allow-plain-labels\n")
 		}
@@ -924,6 +947,26 @@ func runMain(args []string, stdout, stderr io.Writer, getenv func(string) string
 	if err := errors.Join(infraLog.Close(), workflowsLog.Close(), execTimeLog.Close()); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Failed to flush and close output event logs: %v\n", err)
 		return 1
+	}
+
+	if cfg.StrictAnonymization || cfg.LeakReportFile != "" {
+		leakRep, err := GenerateLeakReport(
+			[]string{cfg.InfraFile, cfg.WorkflowsFile, cfg.ExecutionTimeFile},
+			cfg.PauseImage,
+		)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "Failed to generate post-scrape leak report: %v\n", err)
+			return 1
+		}
+		formatted := FormatLeakReport(leakRep)
+		_, _ = io.WriteString(stdout, "\n"+formatted)
+		if cfg.LeakReportFile != "" {
+			if err := writeFileAtomic(cfg.LeakReportFile, []byte(formatted), 0o600); err != nil {
+				_, _ = fmt.Fprintf(stderr, "Failed to write leak report %s: %v\n", cfg.LeakReportFile, err)
+				return 1
+			}
+			_, _ = fmt.Fprintf(stdout, "Leak report saved to: %s\n", cfg.LeakReportFile)
+		}
 	}
 
 	if cfg.DictionaryFile != "" {

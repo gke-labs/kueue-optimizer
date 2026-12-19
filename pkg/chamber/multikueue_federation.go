@@ -123,6 +123,11 @@ type CreateMultiKueueFederationOptions struct {
 	ScrapeInterval              string
 	RegistryMemoryLimit         string
 	ResourceProfile             string
+	APIServerResourceProfile    string
+	EtcdResourceProfile         string
+	KueueResourceProfile        string
+	StrictFeatureGates          bool
+	EnablePprof                 bool
 	KueueImage                  string
 	KueueBuildDir               string
 	ManagerKueueImage           string
@@ -200,6 +205,11 @@ func CreateMultiKueueFederation(topology *MultiKueueTopology, opts CreateMultiKu
 			RegistryPort:                &rPort,
 			RegistryMemoryLimit:         opts.RegistryMemoryLimit,
 			ResourceProfile:             opts.ResourceProfile,
+			APIServerResourceProfile:    opts.APIServerResourceProfile,
+			EtcdResourceProfile:         opts.EtcdResourceProfile,
+			KueueResourceProfile:        opts.KueueResourceProfile,
+			StrictFeatureGates:          opts.StrictFeatureGates,
+			EnablePprof:                 opts.EnablePprof,
 			KueueImage:                  img,
 			KueueBuildDir:               bdir,
 			EnableFairSharing:           opts.EnableFairSharing,

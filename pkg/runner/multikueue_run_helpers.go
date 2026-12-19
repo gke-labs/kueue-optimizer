@@ -193,7 +193,7 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 		return nil, err
 	}
 	var env map[string]string
-	if opts.ScrapeHashNames || opts.ScrapeFullAnonymization {
+	if opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization {
 		env, err = SharedHashSaltEnv(nil, false)
 		if err != nil {
 			return nil, err
@@ -313,6 +313,8 @@ func reportMultiKueueMetrics(
 	workerOutageEpochs map[string]float64,
 	workerOutageIntervals map[string][]metrics.OutageInterval,
 	t0WorkloadCount int,
+	placementWarnings []string,
+	strippedGates []string,
 	out, errOut io.Writer,
 ) error {
 	out, errOut = schema.NewSyncWriterPair(out, errOut)
@@ -382,6 +384,8 @@ func reportMultiKueueMetrics(
 	reportOpts.JobSetCount = replayResult.SubmittedCount + t0WorkloadCount
 	reportOpts.TotalPods = replayResult.TotalPods
 	reportOpts.JSONOutPath = strings.TrimSpace(opts.MetricsJSONOut)
+	reportOpts.PlacementWarnings = placementWarnings
+	reportOpts.StrippedFeatureGates = strippedGates
 
 	_, err := metrics.RunMultiKueueReport(ctx, metrics.MultiKueueCollectOptions{
 		WorkerTargets:         workerTargets,

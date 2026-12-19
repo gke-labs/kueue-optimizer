@@ -35,9 +35,167 @@ import (
 const (
 	DefaultMaxQueryRangePoints = 10000
 
+	// DefaultQueryRangeSampleBackoffRetries and DefaultQueryRangeSampleBackoffFactor control
+	// automatic step backoff when Prometheus returns HTTP 422 (too many samples).
+	DefaultQueryRangeSampleBackoffRetries = 4
+	DefaultQueryRangeSampleBackoffFactor  = 5.0
+
 	defaultDirectRequestTimeout = 15 * time.Second
 	defaultProxyRequestTimeout  = 20 * time.Second
 )
+
+// PromHTTPError represents a non-2xx HTTP response returned by Prometheus.
+type PromHTTPError struct {
+	StatusCode int
+	Path       string
+	ErrorType  string
+	ErrorMsg   string
+}
+
+func (e *PromHTTPError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.ErrorType != "" {
+		return fmt.Sprintf("Prometheus HTTP %d on %s (%s): %s", e.StatusCode, e.Path, e.ErrorType, e.ErrorMsg)
+	}
+	return fmt.Sprintf("Prometheus HTTP %d on %s: %s", e.StatusCode, e.Path, e.ErrorMsg)
+}
+
+// IsPromTooManySamplesError reports whether err indicates a Prometheus HTTP 422 sample-cap
+// or maximum-resolution rejection that can be mitigated by increasing query_range step or
+// chunking the selector into smaller metric groups.
+func IsPromTooManySamplesError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *PromHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusUnprocessableEntity {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "prometheus http 422") ||
+		strings.Contains(lower, "too many samples") ||
+		strings.Contains(lower, "exceeded maximum resolution") ||
+		strings.Contains(lower, "unprocessable entity")
+}
+
+// QueryRangeWithBackoff executes client.QueryRange and automatically retries with
+// step *= DefaultQueryRangeSampleBackoffFactor (up to DefaultQueryRangeSampleBackoffRetries
+// additional attempts) whenever Prometheus rejects the query with HTTP 422 / too-many-samples.
+// Returns the series, the effective step that succeeded, and any diagnostic note.
+func QueryRangeWithBackoff(
+	ctx context.Context,
+	client PromQuerier,
+	expr string,
+	start, end, step float64,
+	warnOut io.Writer,
+) ([]Series, float64, string, error) {
+	if step <= 0 || math.IsNaN(step) || math.IsInf(step, 0) {
+		step = 1.0
+	}
+	curStep := step
+	var lastErr error
+	for attempt := 0; attempt <= DefaultQueryRangeSampleBackoffRetries; attempt++ {
+		series, err := client.QueryRange(ctx, expr, start, end, curStep)
+		if err == nil {
+			note := ""
+			if attempt > 0 {
+				note = fmt.Sprintf(
+					"Prometheus query_range hit HTTP 422 sample cap at step=%gs; succeeded after %d backoff step(s) at step=%gs.",
+					step, attempt, curStep,
+				)
+				if warnOut != nil {
+					_, _ = fmt.Fprintf(warnOut, "  Note: %s\n", note)
+				}
+			}
+			return series, curStep, note, nil
+		}
+		lastErr = err
+		if !IsPromTooManySamplesError(err) || attempt == DefaultQueryRangeSampleBackoffRetries {
+			break
+		}
+		nextStep := curStep * DefaultQueryRangeSampleBackoffFactor
+		if warnOut != nil {
+			_, _ = fmt.Fprintf(
+				warnOut,
+				"  Note: Prometheus sample-cap error on query_range (step=%gs, attempt %d/%d); retrying with step=%gs...\n",
+				curStep, attempt+1, DefaultQueryRangeSampleBackoffRetries+1, nextStep,
+			)
+		}
+		curStep = nextStep
+	}
+	return nil, curStep, "", lastErr
+}
+
+// QueryCatalogRangeWithFallback fetches all catalog Gauge & Counter range series, starting with
+// the single batch selector + HTTP 422 step backoff and falling back to per-section (and
+// per-metric) chunking if the wide batch selector still exceeds Prometheus's sample cap.
+func QueryCatalogRangeWithFallback(
+	ctx context.Context,
+	client PromQuerier,
+	catalog []MetricSpec,
+	rangeExpr string,
+	start, end, step float64,
+	warnOut io.Writer,
+) ([]Series, float64, []string, error) {
+	series, effStep, note, err := QueryRangeWithBackoff(ctx, client, rangeExpr, start, end, step, warnOut)
+	if err == nil {
+		var notes []string
+		if note != "" {
+			notes = append(notes, note)
+		}
+		return series, effStep, notes, nil
+	}
+	if !IsPromTooManySamplesError(err) {
+		return nil, effStep, nil, err
+	}
+
+	if warnOut != nil {
+		_, _ = fmt.Fprintln(warnOut, "  Note: Batch query_range still hit Prometheus sample cap after step backoff; falling back to metric-group chunking...")
+	}
+	chunks := BuildCatalogRangeChunkSelectors(catalog)
+	var merged []Series
+	maxStep := step
+	var notes []string
+	chunkedBackoff := false
+	for _, ch := range chunks {
+		chSeries, chStep, _, chErr := QueryRangeWithBackoff(ctx, client, ch.Expr, start, end, step, nil)
+		if chErr == nil {
+			merged = append(merged, chSeries...)
+			if chStep > maxStep {
+				maxStep = chStep
+				chunkedBackoff = true
+			}
+			continue
+		}
+		if !IsPromTooManySamplesError(chErr) {
+			return nil, maxStep, notes, fmt.Errorf("chunk %q: %w", ch.Section, chErr)
+		}
+		// Section itself still hit the sample cap (e.g., thousands of LocalQueues): query individual metrics.
+		for _, mName := range ch.Metrics {
+			mSeries, mStep, _, mErr := QueryRangeWithBackoff(ctx, client, mName, start, end, step, nil)
+			if mErr != nil {
+				return nil, maxStep, notes, fmt.Errorf("metric %q in chunk %q: %w", mName, ch.Section, mErr)
+			}
+			merged = append(merged, mSeries...)
+			if mStep > maxStep {
+				maxStep = mStep
+				chunkedBackoff = true
+			}
+		}
+	}
+	chunkNote := fmt.Sprintf("Prometheus batch query_range exceeded sample cap; recovered via metric-group chunking (%d sections, max step=%gs).", len(chunks), maxStep)
+	if chunkedBackoff {
+		notes = append(notes, chunkNote)
+	} else {
+		notes = append(notes, fmt.Sprintf("Prometheus batch query_range exceeded sample cap; recovered via metric-group chunking (%d sections at step=%gs).", len(chunks), maxStep))
+	}
+	if warnOut != nil {
+		_, _ = fmt.Fprintf(warnOut, "  Note: %s\n", notes[len(notes)-1])
+	}
+	return merged, maxStep, notes, nil
+}
 
 // SamplePair represents a single Prometheus [timestamp, "value"] sample.
 type SamplePair struct {
@@ -600,9 +758,18 @@ func (c *PrometheusClient) getJSON(ctx context.Context, path string, params map[
 			if readErr == nil {
 				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 					if errType, errMsg, ok := parsePromErrorBody(body); ok {
-						return nil, fmt.Errorf("Prometheus HTTP %d on %s (%s): %s", resp.StatusCode, fullPath, errType, errMsg)
+						return nil, &PromHTTPError{
+							StatusCode: resp.StatusCode,
+							Path:       fullPath,
+							ErrorType:  errType,
+							ErrorMsg:   errMsg,
+						}
 					}
-					return nil, fmt.Errorf("Prometheus HTTP %d on %s: %s", resp.StatusCode, fullPath, strings.TrimSpace(string(body)))
+					return nil, &PromHTTPError{
+						StatusCode: resp.StatusCode,
+						Path:       fullPath,
+						ErrorMsg:   strings.TrimSpace(string(body)),
+					}
 				}
 				var parsed promAPIResponse
 				if err := json.Unmarshal(body, &parsed); err != nil {

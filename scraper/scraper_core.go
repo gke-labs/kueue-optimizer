@@ -60,15 +60,16 @@ func NewScraper(
 		}
 	}
 	var hasher SensitiveDataHasher = NoopHasher{}
-	if cfg.HashNames || cfg.FullAnonymization {
+	if cfg.HashNames || cfg.FullAnonymization || cfg.StrictAnonymization {
 		hasher = NewSensitiveDataHasherWithOptions(HasherOptions{
-			ExtraLabels:        cfg.ExtraHashLabels,
-			AllowPlainLabels:   cfg.AllowPlainLabels,
-			LabelAllowlistMode: cfg.HashAllLabels,
-			HashLabelKeys:      cfg.HashLabelKeys,
-			Salt:               cfg.HashSalt,
-			FullAnonymization:  cfg.FullAnonymization,
-			RecordDictionary:   cfg.DictionaryFile != "",
+			ExtraLabels:         cfg.ExtraHashLabels,
+			AllowPlainLabels:    cfg.AllowPlainLabels,
+			LabelAllowlistMode:  cfg.HashAllLabels,
+			HashLabelKeys:       cfg.HashLabelKeys,
+			Salt:                cfg.HashSalt,
+			FullAnonymization:   cfg.FullAnonymization,
+			StrictAnonymization: cfg.StrictAnonymization,
+			RecordDictionary:    cfg.DictionaryFile != "",
 		})
 	}
 	kueueNS := cfg.KueueNamespace

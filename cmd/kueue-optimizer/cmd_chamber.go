@@ -57,6 +57,12 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 	withSampleQueues := false
 	adhocOnly := false
 	fairSharing := schema.EnvBool("FAIR_SHARING", true)
+	apiServerProfile := schema.EnvStr("APISERVER_RESOURCE_PROFILE", "")
+	etcdProfile := schema.EnvStr("ETCD_RESOURCE_PROFILE", "")
+	kueueProfile := schema.EnvStr("KUEUE_RESOURCE_PROFILE", "")
+	kueueFeatureGatesRaw := schema.EnvStr("KUEUE_FEATURE_GATES", "")
+	strictFeatureGates := schema.EnvBool("STRICT_FEATURE_GATES", false)
+	enablePprof := false
 
 	fs := newFlagSet("chamber " + cmd)
 	target, err := bindRegistryTargetFlags(fs, "")
@@ -65,6 +71,12 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 		return 2
 	}
 	fs.StringVar(&scrapeInterval, "scrape-interval", scrapeInterval, "Prometheus scrape interval (e.g. '10s', '2s')")
+	fs.StringVar(&apiServerProfile, "apiserver-resource-profile", apiServerProfile, "Override kwok-kube-apiserver sizing: 'small', 'default', 'large', or 'xlarge'")
+	fs.StringVar(&etcdProfile, "etcd-resource-profile", etcdProfile, "Override kwok-etcd sizing: 'small', 'default', 'large', or 'xlarge'")
+	fs.StringVar(&kueueProfile, "kueue-resource-profile", kueueProfile, "Override kueue-controller-manager sizing: 'small', 'default', 'large', or 'xlarge'")
+	fs.StringVar(&kueueFeatureGatesRaw, "kueue-feature-gates", kueueFeatureGatesRaw, "Comma-separated Kueue feature gates (e.g. 'TopologyAwareScheduling=true,AdmissionFairSharing=true')")
+	fs.BoolVar(&strictFeatureGates, "strict-feature-gates", strictFeatureGates, "Fail fast on unsupported/deprecated Kueue feature gates instead of stripping")
+	fs.BoolVar(&enablePprof, "enable-pprof", false, "Enable Kueue pprofBindAddress (:6060) and expose internal pprof Service port")
 	fs.BoolVar(&withSampleQueues, "with-sample-queues", false, "Include overlays/with-sample-queues + root kustomization.yaml")
 	fs.BoolVar(&adhocOnly, "adhoc-only", false, "Force ad-hoc PKI generation and skip cluster port checks on render")
 	addBoolPairFlag(fs, &fairSharing, "fair-sharing", fairSharing, "Enable Preemption-Based Fair Sharing in Kueue config")
@@ -81,6 +93,19 @@ func runChamberRenderOrApply(ctx context.Context, cmd string, args []string, std
 	}
 	opts.ScrapeInterval = scrapeInterval
 	opts.EnableFairSharing = &fairSharing
+	opts.APIServerResourceProfile = apiServerProfile
+	opts.EtcdResourceProfile = etcdProfile
+	opts.KueueResourceProfile = kueueProfile
+	if kueueFeatureGatesRaw != "" {
+		fg, err := chamber.ParseFeatureGatesArg(kueueFeatureGatesRaw)
+		if err != nil {
+			fmt.Fprintf(stderr, "ERROR: %v\n", err)
+			return 2
+		}
+		opts.KueueFeatureGates = fg
+	}
+	opts.StrictFeatureGates = strictFeatureGates
+	opts.EnablePprof = enablePprof
 
 	mgr, err := chamber.NewChamberManager(opts)
 	if err != nil {

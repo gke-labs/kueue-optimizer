@@ -103,7 +103,9 @@ type tarStagingEntry struct {
 type artifactDownloadSpec struct {
 	ScrapeOutputDir      string
 	ScrapeDictionaryFile string
+	ScrapeLeakReportFile string
 	MetricsJSONOut       string
+	PprofDir             string
 	IsMultiKueue         bool
 }
 
@@ -140,6 +142,9 @@ func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile strin
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      podName,
 			Namespace: ns,
+			Annotations: map[string]string{
+				"cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+			},
 			Labels: map[string]string{
 				"app.kubernetes.io/name":          inClusterServiceAccountName,
 				"app.kubernetes.io/part-of":       schema.ChamberPartOfLabelValue,
@@ -151,6 +156,25 @@ func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile strin
 			ServiceAccountName:            inClusterServiceAccountName,
 			AutomountServiceAccountToken:  ptr.To(true),
 			TerminationGracePeriodSeconds: ptr.To(int64(20)),
+			Affinity: &corev1.Affinity{
+				PodAntiAffinity: &corev1.PodAntiAffinity{
+					PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
+						{
+							Weight: 80,
+							PodAffinityTerm: corev1.PodAffinityTerm{
+								TopologyKey:       "kubernetes.io/hostname",
+								NamespaceSelector: &metav1.LabelSelector{},
+								LabelSelector: &metav1.LabelSelector{
+									MatchLabels: map[string]string{
+										"app.kubernetes.io/component": "kueue-controller-manager",
+										"app.kubernetes.io/part-of":   schema.ChamberPartOfLabelValue,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot: ptr.To(true),
 				RunAsUser:    ptr.To(int64(65532)),
@@ -466,6 +490,22 @@ func extractDownloadedArtifacts(tarStream io.Reader, gzipped bool, spec artifact
 				return err
 			}
 			dstPath = filepath.Join(absRoot, filepath.FromSlash(rel))
+		case strings.HasPrefix(clean, "pprof/") && strings.TrimSpace(spec.PprofDir) != "":
+			rel := strings.TrimPrefix(clean, "pprof/")
+			if rel == "" || strings.HasPrefix(rel, "..") {
+				continue
+			}
+			absRoot, err := filepath.Abs(spec.PprofDir)
+			if err != nil {
+				return err
+			}
+			dstPath = filepath.Join(absRoot, filepath.FromSlash(rel))
+		case clean == "leak-report.txt" && strings.TrimSpace(spec.ScrapeLeakReportFile) != "":
+			absPath, err := filepath.Abs(spec.ScrapeLeakReportFile)
+			if err != nil {
+				return err
+			}
+			dstPath = absPath
 		case strings.HasPrefix(clean, "dict/") && strings.TrimSpace(spec.ScrapeDictionaryFile) != "":
 			base := path.Base(clean)
 			fileMode = 0o600
@@ -994,11 +1034,19 @@ func runSingleChamberInClusterHost(
 			workerOpts.ScrapeDictionaryFile = inClusterWorkspaceDir + "/out/dict/dictionary"
 			extraDirs = append(extraDirs, "out/dict")
 		}
-		if opts.ScrapeHashNames || opts.ScrapeFullAnonymization {
+		if opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization {
 			if salt := strings.TrimSpace(os.Getenv(HashSaltEnv)); salt != "" {
 				workerOpts.HashSaltOverride = salt
 			}
 		}
+		if strings.TrimSpace(opts.ScrapeLeakReportFile) != "" {
+			workerOpts.ScrapeLeakReportFile = inClusterWorkspaceDir + "/out/leak-report.txt"
+		}
+	}
+	if strings.TrimSpace(opts.PprofDir) != "" {
+		waitForDownload = true
+		workerOpts.PprofDir = inClusterWorkspaceDir + "/out/pprof"
+		extraDirs = append(extraDirs, "out/pprof")
 	}
 	if strings.TrimSpace(opts.MetricsJSONOut) != "" {
 		waitForDownload = true
@@ -1026,7 +1074,9 @@ func runSingleChamberInClusterHost(
 	downloadSpec := artifactDownloadSpec{
 		ScrapeOutputDir:      opts.ScrapeOutputDir,
 		ScrapeDictionaryFile: opts.ScrapeDictionaryFile,
+		ScrapeLeakReportFile: opts.ScrapeLeakReportFile,
 		MetricsJSONOut:       opts.MetricsJSONOut,
+		PprofDir:             opts.PprofDir,
 		IsMultiKueue:         false,
 	}
 	return runInClusterTestrunnerPod(
@@ -1147,11 +1197,16 @@ func runMultiKueueInClusterHost(
 			workerOpts.ScrapeDictionaryFile = inClusterWorkspaceDir + "/out/dict/dictionary"
 			extraDirs = append(extraDirs, "out/dict")
 		}
-		if opts.ScrapeHashNames || opts.ScrapeFullAnonymization {
+		if opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization {
 			if salt := strings.TrimSpace(os.Getenv(HashSaltEnv)); salt != "" {
 				workerOpts.HashSaltOverride = salt
 			}
 		}
+	}
+	if strings.TrimSpace(opts.PprofDir) != "" {
+		waitForDownload = true
+		workerOpts.PprofDir = inClusterWorkspaceDir + "/out/pprof"
+		extraDirs = append(extraDirs, "out/pprof")
 	}
 	if strings.TrimSpace(opts.MetricsJSONOut) != "" {
 		waitForDownload = true
@@ -1181,6 +1236,7 @@ func runMultiKueueInClusterHost(
 		ScrapeOutputDir:      opts.ScrapeOutputDir,
 		ScrapeDictionaryFile: opts.ScrapeDictionaryFile,
 		MetricsJSONOut:       opts.MetricsJSONOut,
+		PprofDir:             opts.PprofDir,
 		IsMultiKueue:         true,
 	}
 	return runInClusterTestrunnerPod(

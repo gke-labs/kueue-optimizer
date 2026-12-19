@@ -207,6 +207,11 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 				delete(podSpec, "schedulingGates")
 			}
 		}
+		delete(podSpec, "evictionResponders")
+		delete(podSpec, "resourceClaims")
+		if podRes := schema.AsMap(podSpec["resources"]); podRes != nil {
+			delete(podRes, "claims")
+		}
 		if overheadBlk := schema.AsMap(podSpec["overhead"]); len(overheadBlk) > 0 && schema.FormatScalar(podSpec["runtimeClassName"]) == "" {
 			podSpec["runtimeClassName"] = overheadRuntimeClassName(overheadBlk)
 		}
@@ -243,6 +248,7 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 				if resBlk == nil {
 					continue
 				}
+				delete(resBlk, "claims")
 				reqsBlk := schema.AsMap(resBlk["requests"])
 				if reqsBlk == nil {
 					continue
@@ -420,6 +426,15 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 	case "JobSet":
 		spec["suspend"] = true
 		delete(spec, "ttlSecondsAfterFinished")
+		if sched := schema.AsMap(spec["scheduling"]); sched != nil {
+			for _, srj := range schema.AsSlice(sched["replicatedJobs"]) {
+				if srjMap := schema.AsMap(srj); srjMap != nil {
+					if jobMap := schema.AsMap(srjMap["job"]); jobMap != nil {
+						delete(jobMap, "resourceClaims")
+					}
+				}
+			}
+		}
 		maxJSRawDur := opts.RawDurationSec
 		maxJSCompDur := opts.CompressedDurationSec
 		rjs := schema.AsSlice(spec["replicatedJobs"])
@@ -463,6 +478,9 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		delete(spec, "selector")
 		delete(spec, "manualSelector")
 		delete(spec, "ttlSecondsAfterFinished")
+		if sched := schema.AsMap(spec["scheduling"]); sched != nil {
+			delete(sched, "resourceClaims")
+		}
 		parallelism, waves, jobExecStr, jobRawDur, jobCompDur, podRawDur, podCompDur := computeWaveTiming(spec)
 		if parallelism == 0 {
 			explicitZeroReplicas = true

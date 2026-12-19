@@ -152,6 +152,12 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 		}
 	}
 	dropped := schema.SortedKeys(rejected)
+	if m.StrictFeatureGates {
+		return fmt.Errorf(
+			"%w: chamber Kueue image in %q rejected featureGate(s) [%s] at startup (re-run without --strict-feature-gates to strip automatically)",
+			ErrStrictFeatureGateRejected, m.ChamberNamespace, strings.Join(dropped, ", "),
+		)
+	}
 	nextFG := maps.Clone(fgState)
 	for _, g := range dropped {
 		delete(nextFG, g)
@@ -197,6 +203,12 @@ func (m *ChamberManager) maybeRecoverKueueFeatureGates(ctx context.Context, base
 	m.mu.Lock()
 	m.renderedControllerManagerConfigYAML = updatedCfg
 	m.effectiveFeatureGates = maps.Clone(sanitizedFG)
+	for _, g := range dropped {
+		entry := fmt.Sprintf("%s (rejected by Kueue image at startup)", g)
+		if !slices.Contains(m.strippedFeatureGates, entry) {
+			m.strippedFeatureGates = append(m.strippedFeatureGates, entry)
+		}
+	}
 	m.pendingKueueRestart = true
 	m.mu.Unlock()
 	clear(fgState)
@@ -306,6 +318,9 @@ func (m *ChamberManager) waitForAllChamberDeployments(
 					recCtx, recCancel := context.WithTimeout(ctx, min(30*time.Second, recRem))
 					recErr := m.maybeRecoverKueueFeatureGates(recCtx, baseDst, fgState)
 					recCancel()
+					if errors.Is(recErr, ErrStrictFeatureGateRejected) {
+						return recErr
+					}
 					if recErr != nil && (lastRecoveryErr == nil || !isDeadlineOrRateLimitTimeout(recErr)) {
 						lastRecoveryErr = recErr
 					}

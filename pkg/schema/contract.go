@@ -159,6 +159,7 @@ const (
 	DefaultRegistryMemoryLimit = "4Gi"
 
 	DefaultResourceProfile               = "default"
+	DefaultKueuePprofPort                = 6060
 	DefaultScrapeInterval                = "10s"
 	DefaultFallbackExecSec               = 10.0
 	DefaultInterruptedDurationMultiplier = 1.5
@@ -180,9 +181,82 @@ const (
 	PKISecretName   = "kwok-pki"
 )
 
+// ComponentResourceSpec defines container requests, limits, and optional GOMEMLIMIT
+// for a single chamber control-plane Deployment profile override.
+type ComponentResourceSpec struct {
+	Requests   map[string]string
+	Limits     map[string]string
+	GoMemLimit string
+}
+
 // Shared chamber profile, manifest, CRD, integration, and label collections.
 var (
-	ValidResourceProfiles = []string{"default", "small"}
+	ValidResourceProfiles          = []string{"default", "small"}
+	ValidComponentResourceProfiles = []string{"small", "default", "large", "xlarge"}
+
+	// ComponentResourceProfiles defines independent sizing profiles for kwok-kube-apiserver,
+	// kwok-etcd, and kueue-controller-manager so operators can size control-plane components
+	// separately from the Kueue controller under evaluation.
+	ComponentResourceProfiles = map[string]map[string]ComponentResourceSpec{
+		"kwok-kube-apiserver": {
+			"small": {
+				Requests:   map[string]string{"cpu": "150m", "memory": "256Mi"},
+				Limits:     map[string]string{"cpu": "2", "memory": "4Gi"},
+				GoMemLimit: "3GiB",
+			},
+			"default": {
+				Requests:   map[string]string{"cpu": "1350m", "memory": "2765Mi"},
+				Limits:     map[string]string{"cpu": "7", "memory": "21Gi"},
+				GoMemLimit: "7GiB",
+			},
+			"large": {
+				Requests:   map[string]string{"cpu": "4", "memory": "8Gi"},
+				Limits:     map[string]string{"cpu": "8", "memory": "24Gi"},
+				GoMemLimit: "18GiB",
+			},
+			"xlarge": {
+				Requests:   map[string]string{"cpu": "8", "memory": "16Gi"},
+				Limits:     map[string]string{"cpu": "14", "memory": "32Gi"},
+				GoMemLimit: "26GiB",
+			},
+		},
+		"kwok-etcd": {
+			"small": {
+				Requests: map[string]string{"cpu": "100m", "memory": "128Mi"},
+				Limits:   map[string]string{"cpu": "1", "memory": "2Gi"},
+			},
+			"default": {
+				Requests: map[string]string{"cpu": "675m", "memory": "1382Mi"},
+				Limits:   map[string]string{"cpu": "5400m", "memory": "11059Mi"},
+			},
+			"large": {
+				Requests: map[string]string{"cpu": "2", "memory": "4Gi"},
+				Limits:   map[string]string{"cpu": "6", "memory": "16Gi"},
+			},
+			"xlarge": {
+				Requests: map[string]string{"cpu": "4", "memory": "8Gi"},
+				Limits:   map[string]string{"cpu": "8", "memory": "24Gi"},
+			},
+		},
+		"kueue-controller-manager": {
+			"small": {
+				Requests: map[string]string{"cpu": "100m", "memory": "128Mi"},
+				Limits:   map[string]string{"cpu": "2", "memory": "4Gi"},
+			},
+			"default": {
+				Requests: map[string]string{"cpu": "1350m", "memory": "1382Mi"},
+				Limits:   map[string]string{"cpu": "5400m", "memory": "11059Mi"},
+			},
+			"large": {
+				Requests: map[string]string{"cpu": "4", "memory": "4Gi"},
+				Limits:   map[string]string{"cpu": "8", "memory": "16Gi"},
+			},
+			"xlarge": {
+				Requests: map[string]string{"cpu": "8", "memory": "8Gi"},
+				Limits:   map[string]string{"cpu": "12", "memory": "24Gi"},
+			},
+		},
+	}
 
 	// SmallChamberResourceRequests defines compact per-deployment container resource
 	// requests for constrained host clusters (750m CPU / 1,216Mi RAM per chamber).

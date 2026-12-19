@@ -8,19 +8,19 @@ This document is the canonical reference for `kueue-optimizer`'s chamber archite
 
 ## Architecture
 
-Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster control plane inside a single host Kubernetes namespace (default: `kueue-optimizer-chamber-01`):
+Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster control plane inside a single host Kubernetes namespace (default: `kueue-optimizer-chamber-01`). All chamber host Pods (all 9 base Deployments, the sample-queues bootstrap Job, the ephemeral in-cluster testrunner Pod, and any `--extension` Deployments) set `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` so Cluster Autoscaler scale-down never evicts active control-plane or runner pods mid-experiment:
 
 | Host Cluster Resource | Image | Role |
 | :--- | :--- | :--- |
 | `Deployment/kwok-registry` & `Service/kwok-registry` (`Service/registry`) | `mirror.gcr.io/library/registry:2@sha256:a3d8aaa...` | Ephemeral per-chamber OCI Distribution v2 registry backed by kernel `tmpfs` RAM (`emptyDir: { medium: Memory, sizeLimit: 4Gi }`) on `NodePort 30500 + (port - 16443)` for isolated ad-hoc Kueue builds |
-| `Deployment/kwok-etcd` & `Service/kwok-etcd` | `registry.k8s.io/etcd:3.6.10-0` | Backing datastore for `kwok-kube-apiserver` |
-| `Deployment/kwok-kube-apiserver` & `Service/kwok-kube-apiserver` | `registry.k8s.io/kube-apiserver:v1.36.4` | Virtual cluster API server (`:6443`) |
+| `Deployment/kwok-etcd` & `Service/kwok-etcd` | `registry.k8s.io/etcd:3.6.10-0` | Backing datastore for `kwok-kube-apiserver` (preferred `podAntiAffinity` separates it from `kueue-controller-manager` and `kwok-kube-apiserver` within and across chambers; independently tunable via `--etcd-resource-profile`) |
+| `Deployment/kwok-kube-apiserver` & `Service/kwok-kube-apiserver` | `registry.k8s.io/kube-apiserver:v1.36.4` | Virtual cluster API server (`:6443`; preferred `podAntiAffinity` separates it from `kueue-controller-manager` and `kwok-etcd`; independently tunable via `--apiserver-resource-profile`) |
 | `Deployment/kwok-kube-controller-manager` | `registry.k8s.io/kube-controller-manager:v1.36.4` | Reconciles Deployments, ReplicaSets, Jobs, Pods, Namespaces, ServiceAccounts, and garbage collection inside the chamber |
 | `Deployment/kwok-kube-scheduler` | `registry.k8s.io/kube-scheduler:v1.36.4` | Schedules Pods onto simulated KWOK `Node`s inside the chamber |
 | `Deployment/kwok-controller` & `Service/kwok-controller` | `registry.k8s.io/kwok/kwok:v0.8.0` | Bootstraps KWOK CRDs, Node/Pod `Stage` rules (finite pods run for `kueue-optimizer.gke.io/pod-execution-time-seconds` and exit with code `0`; pods that fail first, for example on a failed node, stay `Failed`; finite `t0` pods start their countdown when the replay clock starts; serving pods carrying `kueue-optimizer.gke.io/long-running-pod: "true"` stay running until scaled down, upgraded, preempted, or deleted), and simulated `Node`s |
 | `Deployment/jobset-controller-manager` & `Service/kwok-jobset` | `us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main@sha256:92fdd95...` | Bootstraps JobSet CRDs and webhooks into `kwok-kube-apiserver`, then runs JobSet `/manager` |
-| `Deployment/kueue-controller-manager` & `Service/kwok-kueue` | `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main@sha256:689c862...` | Bootstraps Kueue CRDs, visibility `APIService` (CA-verified via `caBundle`), and webhooks into `kwok-kube-apiserver`, then runs Kueue `/manager` with Preemption-Based Fair Sharing enabled by default (`--no-fair-sharing` to switch to Classical Preemption, or any custom image pushed into the chamber's `kwok-registry`) |
-| `Deployment/prometheus` & `Service/prometheus` (`Service/kwok-prometheus`) | `quay.io/prometheus/prometheus:v3.15.1` | Scrapes Kueue metrics (`https://kwok-kueue:8443/metrics`, authenticated via per-chamber random `metrics-reader-token` mounted at `0440`) and any configured `--extension` metrics targets every `10s` by default into an in-memory TSDB and exposes an HTTP query API (`:9090`). `kueue-optimizer testrunner` auto-selects `2s` for planned replays `<= 120s` on both single-chamber and MultiKueue scenario directories when neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is set and `--skip-chamber-deploy` is not used (reused chambers keep their deployed interval; longer replays keep `10s`; see [`TESTRUNNER.md`](TESTRUNNER.md)) |
+| `Deployment/kueue-controller-manager` & `Service/kwok-kueue` | `us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main@sha256:689c862...` | Bootstraps Kueue CRDs, visibility `APIService` (CA-verified via `caBundle`), and webhooks into `kwok-kube-apiserver`, then runs Kueue `/manager` with Preemption-Based Fair Sharing enabled by default (`--no-fair-sharing` to switch to Classical Preemption, or any custom image pushed into the chamber's `kwok-registry`; preferred `podAntiAffinity` spreads it away from `kwok-kube-apiserver`, `kwok-etcd`, and other chambers' `kueue-controller-manager` pods; optional `:6060` internal `pprof` via `--pprof-dir` / `chamber --enable-pprof`; independently tunable via `--kueue-resource-profile`) |
+| `Deployment/prometheus` & `Service/prometheus` (`Service/kwok-prometheus`) | `quay.io/prometheus/prometheus:v3.15.1` | Scrapes Kueue metrics (`https://kwok-kueue:8443/metrics`), `kwok-kube-apiserver` mutating write-latency/inflight metrics (`https://kwok-kube-apiserver:6443/metrics`, relabel-filtered for low cardinality), and any configured `--extension` metrics targets (all authenticated via per-chamber random `metrics-reader-token` mounted at `0440`) every `10s` by default into an in-memory TSDB and exposes an HTTP query API (`:9090`). `kueue-optimizer testrunner` auto-selects `2s` for planned replays `<= 120s` on both single-chamber and MultiKueue scenario directories when neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is set and `--skip-chamber-deploy` is not used (reused chambers keep their deployed interval; longer replays keep `10s`; see [`TESTRUNNER.md`](TESTRUNNER.md)) |
 | Extension Deployments (`--extension`) | User-supplied (`kwok-registry` if local) | Optional single-cluster `ChamberExtension` controller Deployment(s) and Service(s) injected with `Secret/kwok-pki` (`KUBECONFIG=/etc/kubernetes/pki/kubeconfig`, `automountServiceAccountToken: false`), TLS certs, and CRD initContainers against `kwok-kube-apiserver` |
 
 ---
@@ -69,10 +69,10 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 ├── pkg/                                           # Core Go packages for chamber orchestration, scenario replay & metrics
 │   ├── schema/                                    # Shared schema contract (contract.json, contract.go), typed event decoders/loaders (events.go), unstructured conversion, condition & YAML helpers (unstructured.go), parsers, YAML/JSON utils, PodSpec resources, execution-time & initial-pod models
 │   ├── k8sclient/                                 # Host & chamber Kubernetes clients (client-go typed/dynamic + SharedInformer watch cache), port-forwarding, snapshot capture, redaction & cluster sync helpers
-│   ├── chamber/                                   # Pure-Go TLS PKI & per-chamber metrics token (zero openssl), Kustomize manifest staging, controller config & AST feature gates, ChamberExtension injection, per-chamber kwok-registry, lifecycle, upstream transforms & MultiKueue wiring
-│   ├── metrics/                                   # Prometheus client, 68-metric KueueMetricsCatalog, formatting, Sections 5.1–5.3 aggregations, exact wait-time/starvation/fairness & typed Section 5.4 saturation + MultiKueue fleet aggregation
+│   ├── chamber/                                   # Pure-Go TLS PKI & per-chamber metrics token (zero openssl), Kustomize manifest staging, independent component resource profiles, host-node placement checks (placement.go), controller config & strict/AST feature gates, pprof enablement, ChamberExtension injection, per-chamber kwok-registry, lifecycle, upstream transforms & MultiKueue wiring
+│   ├── metrics/                                   # Prometheus client (with HTTP 422 step-backoff & chunking fallback), 68-metric KueueMetricsCatalog, control-plane fidelity & GC STW diagnostics (diagnostics.go), formatting, Sections 5.1–5.3 aggregations, exact wait-time/starvation/fairness & typed Section 5.4 saturation + MultiKueue fleet aggregation
 │   ├── scenarioreadme/                            # Scenario analysis, histograms & auto-generated Markdown README.md renderers
-│   └── runner/                                    # Scenario validation, single/MultiKueue loaders, t0 bootstrap, controller config, cluster-scraper control, terminal outlines & SharedInformer-backed timed replay engines
+│   └── runner/                                    # Scenario validation, single/MultiKueue loaders, t0 bootstrap (with wide-cluster scaled timeouts & dangling-LQ tolerance), controller config, steady-state pprof capture (pprof.go), cluster-scraper control, terminal outlines & SharedInformer-backed timed replay engines
 ├── internal/
 │   └── scenariogen/                               # Deterministic Go scenario suite generators (invoked via kueue-optimizer gen-scenarios)
 │       ├── common/                                # Shared deterministic node, configuration, timestamp & JSONL builders
@@ -111,7 +111,8 @@ Every **`kueue-optimizer` chamber** runs a complete, isolated virtual cluster co
 │   ├── contract.go                                # Embedded contract.json loader for the Go scraper & sanitizer
 │   ├── scraper_*.go                               # Modular scraper implementation (core, types, startup barrier, watch engine/loops, infra/Kueue config, nodes/namespaces, pods, workflows & workloads/exec-time)
 │   ├── sanitize_*.go                              # Modular sanitization & anonymization implementation (policy, HMAC-SHA256 hasher, dictionary, labels, infra, workflows, PodSpec & pod payloads)
-│   ├── *_test.go                                  # Unit tests covering contract parity, CLI flags, startup barrier, t0 pods, watch relists, infra/config/deployments/workflows/workloads, namespace scoping, MultiKueue linkage/failover & sanitization/anonymization
+│   ├── leak_report.go                             # Streaming post-scrape anonymization leak scanner & report formatter (--strict-anonymization / --leak-report-file)
+│   ├── *_test.go                                  # Unit tests covering contract parity, CLI flags, startup barrier, t0 pods, watch relists, infra/config/deployments/workflows/workloads, namespace scoping, MultiKueue linkage/failover & sanitization/anonymization/leak-report
 │   ├── deploy/                                    # In-cluster Kubernetes deployment manifests (Kustomize + PVC + least-privilege RBAC)
 │   │   ├── README.md                              # In-cluster deployment, PVC export, anonymization & chamber verification guide
 │   │   ├── kustomization.yaml                     # Default entrypoint (bounded Job + PVC + RBAC + Namespace)
@@ -178,12 +179,15 @@ make build-cli
   --port 16450 \
   --speedup 2
 
-# Compare StrictFIFO (Arm A) vs. BestEffortFIFO (Arm B) in separate isolated chambers:
+# Compare StrictFIFO (Arm A) vs. BestEffortFIFO (Arm B) in separate isolated chambers
+# (optionally capture steady-state Kueue Go pprof profiles and fail fast on unexpected feature gates):
 ./bin/kueue-optimizer testrunner testscenarios/demo \
-  --namespace kueue-optimizer-chamber-arm-a --port 16451 --speedup 2 --strict-fifo
+  --namespace kueue-optimizer-chamber-arm-a --port 16451 --speedup 2 --strict-fifo \
+  --strict-feature-gates --pprof-dir /tmp/pprof-arm-a
 
 ./bin/kueue-optimizer testrunner testscenarios/demo \
-  --namespace kueue-optimizer-chamber-arm-b --port 16452 --speedup 2 --best-effort-fifo
+  --namespace kueue-optimizer-chamber-arm-b --port 16452 --speedup 2 --best-effort-fifo \
+  --strict-feature-gates --pprof-dir /tmp/pprof-arm-b
 ```
 
 ### 2. Evaluate Custom or Patched Kueue Builds via Per-Chamber In-Memory Registry

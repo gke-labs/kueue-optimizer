@@ -122,7 +122,11 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	}
 
 	enableFS := m.EnableFairSharing
-	renderedCfg, sanitizedFG, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
+	pprofAddr := ""
+	if m.EnablePprof {
+		pprofAddr = fmt.Sprintf(":%d", schema.DefaultKueuePprofPort)
+	}
+	renderedCfg, sanitizedFG, _, strippedFG, err := RenderKueueControllerConfigDetailed(baseDst, RenderKueueControllerConfigOptions{
 		EnableFairSharing:               &enableFS,
 		FairSharingStrategies:           m.FairSharingStrategies,
 		SetAFS:                          true,
@@ -135,7 +139,10 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 		FeatureGates:                    effFG,
 		KueueBuildDir:                   m.KueueBuildDir,
 		AllowUnknownFeatureGates:        allowUnknownFG,
+		StrictFeatureGates:              m.StrictFeatureGates,
 		EmitFeatureGateWarnings:         true,
+		SetPprofBindAddress:             m.EnablePprof,
+		PprofBindAddress:                pprofAddr,
 		SetResources:                    true,
 		ResourcesBlock:                  m.KueueResourcesConfig,
 		SetManageJobsWithoutQueue:       true,
@@ -151,6 +158,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	m.mu.Lock()
 	m.effectiveWFPRConfig = effWFPR
 	m.effectiveFeatureGates = sanitizedFG
+	m.strippedFeatureGates = slices.Clone(strippedFG)
 	if renderedCfg != "" {
 		m.renderedControllerManagerConfigYAML = renderedCfg
 	}
@@ -168,6 +176,14 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	}
 	if err := PatchChamberResourceProfile(baseDst, m.ResourceProfile); err != nil {
 		return "", err
+	}
+	if err := PatchComponentResourceProfiles(baseDst, m.APIServerResourceProfile, m.EtcdResourceProfile, m.KueueResourceProfile); err != nil {
+		return "", err
+	}
+	if m.EnablePprof {
+		if err := PatchKueuePprofManifest(baseDst, schema.DefaultKueuePprofPort); err != nil {
+			return "", err
+		}
 	}
 
 	if len(m.Extensions) > 0 {

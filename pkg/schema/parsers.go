@@ -344,6 +344,22 @@ func NormalizeResourceProfile(value string) (string, error) {
 	return "", fmt.Errorf("invalid chamber resource profile %q: expected one of 'default', 'small'.", value)
 }
 
+// NormalizeComponentResourceProfile validates an optional per-component sizing profile
+// ("", "small", "default", "large", "xlarge"). Empty string means inherit --resource-profile.
+func NormalizeComponentResourceProfile(value, flagDesc string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(value))
+	if norm == "" {
+		return "", nil
+	}
+	if slices.Contains(ValidComponentResourceProfiles, norm) {
+		return norm, nil
+	}
+	if strings.TrimSpace(flagDesc) == "" {
+		flagDesc = "component resource profile"
+	}
+	return "", fmt.Errorf("invalid %s %q: expected one of 'small', 'default', 'large', 'xlarge'.", flagDesc, value)
+}
+
 // ParseImageRef parses an OCI/Docker image reference into (registryHost, repoPath, tagOrDigest).
 func ParseImageRef(imageRef string) (string, string, string, error) {
 	ref := strings.TrimSpace(imageRef)

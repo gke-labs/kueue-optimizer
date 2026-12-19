@@ -66,6 +66,7 @@ spec:
   template:
     metadata:
       annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
         kubectl.kubernetes.io/default-container: registry
       labels:
         app.kubernetes.io/component: registry

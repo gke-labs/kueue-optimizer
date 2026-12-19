@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -280,14 +281,19 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 	}
 	mgrCfg := plan.ControllerConfigs[ManagementClusterKey]
 	federation, err := chamber.CreateMultiKueueFederation(mkBundle.Topology, chamber.CreateMultiKueueFederationOptions{
-		ScrapeInterval:      plan.ScrapeInterval,
-		RegistryMemoryLimit: opts.RegistryMemoryLimit,
-		ResourceProfile:     opts.ResourceProfile,
-		KueueImage:          opts.KueueImage,
-		KueueBuildDir:       opts.KueueBuildDir,
-		DeployDir:           opts.DeployDir,
-		RootDir:             opts.RootDir,
-		HostKubeconfigPath:  opts.HostKubeconfigPath,
+		ScrapeInterval:           plan.ScrapeInterval,
+		RegistryMemoryLimit:      opts.RegistryMemoryLimit,
+		ResourceProfile:          opts.ResourceProfile,
+		APIServerResourceProfile: opts.APIServerResourceProfile,
+		EtcdResourceProfile:      opts.EtcdResourceProfile,
+		KueueResourceProfile:     opts.KueueResourceProfile,
+		StrictFeatureGates:       opts.StrictFeatureGates,
+		EnablePprof:              strings.TrimSpace(opts.PprofDir) != "",
+		KueueImage:               opts.KueueImage,
+		KueueBuildDir:            opts.KueueBuildDir,
+		DeployDir:                opts.DeployDir,
+		RootDir:                  opts.RootDir,
+		HostKubeconfigPath:       opts.HostKubeconfigPath,
 		ManagerOverrides: func(co *chamber.ChamberOptions) {
 			mgrCfg.ApplyToChamberOptions(co)
 			if workerCfg != nil {
@@ -350,8 +356,29 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 		}
 	}
 
+	placementWarnings := append([]string(nil), opts.PlacementWarnings...)
+	strippedGates := append([]string(nil), opts.StrippedFeatureGates...)
+	if workerCfg == nil {
+		for _, m := range federation.AllManagers() {
+			if sg := m.StrippedFeatureGates(); len(sg) > 0 {
+				prefixed := fmt.Sprintf("%s: %s", m.ChamberNamespace, strings.Join(sg, ", "))
+				strippedGates = append(strippedGates, prefixed)
+				fmt.Fprintf(errOut, "WARNING: Chamber '%s' stripped Kueue feature gate(s): %s\n", m.ChamberNamespace, strings.Join(sg, "; "))
+			}
+			if pRep, pErr := m.CheckPodPlacement(ctx); pErr == nil && pRep != nil && len(pRep.Warnings) > 0 {
+				placementWarnings = append(placementWarnings, pRep.Warnings...)
+				for _, w := range pRep.Warnings {
+					fmt.Fprintf(errOut, "WARNING: %s\n", w)
+				}
+			}
+		}
+	}
+
 	if delegateInCluster {
-		exitCode, runErr := runMultiKueueInClusterHost(ctx, opts, plan, federation, out, errOut)
+		hostOpts := opts
+		hostOpts.PlacementWarnings = placementWarnings
+		hostOpts.StrippedFeatureGates = strippedGates
+		exitCode, runErr := runMultiKueueInClusterHost(ctx, hostOpts, plan, federation, out, errOut)
 		if runErr != nil {
 			return 1, nil, runErr
 		}
@@ -368,6 +395,7 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 
 	var t0State *FederationT0State
 	var scrapers []*ScraperProcessHandle
+	var pprofHandle *PprofCaptureHandle
 	replayCompletedCleanly := false
 	var replayResult ReplayResult
 	var nodeTimelines map[string][]k8sclient.NodeCapacityPoint
@@ -375,6 +403,9 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 
 	runErr := func() error {
 		defer func() {
+			if pprofHandle != nil {
+				pprofHandle.Finish(5 * time.Second)
+			}
 			if t0State != nil {
 				relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				rErr := ReleaseT0PodCompletionHold(relCtx, federation, t0State)
@@ -408,6 +439,35 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 		}
 		if err := ReleaseT0PodCompletionHold(ctx, federation, t0State); err != nil {
 			return err
+		}
+		if pprofRootRaw := strings.TrimSpace(opts.PprofDir); pprofRootRaw != "" {
+			pprofRoot, absErr := filepath.Abs(pprofRootRaw)
+			if absErr != nil {
+				return absErr
+			}
+			var allBundles []*ScenarioBundle
+			for _, nb := range mkBundle.ClusterBundles() {
+				allBundles = append(allBundles, nb.Bundle)
+			}
+			plannedWall := PlannedMultiKueueReplaySeconds(allBundles, opts.Speedup, plan.MaxRunSeconds)
+			delay, cpuDur, pErr := ResolvePprofTiming(opts.PprofDuration, opts.PprofDelay, plannedWall, plan.MaxRunSeconds)
+			if pErr != nil {
+				return pErr
+			}
+			var targets []PprofCaptureTarget
+			targets = append(targets, PprofCaptureTarget{
+				ClusterName: ManagementClusterKey,
+				Manager:     federation.Manager,
+				OutDir:      filepath.Join(pprofRoot, ManagementClusterKey),
+			})
+			for _, ow := range federation.OrderedWorkers() {
+				targets = append(targets, PprofCaptureTarget{
+					ClusterName: ow.Spec.ClusterName,
+					Manager:     ow.Manager,
+					OutDir:      filepath.Join(pprofRoot, ow.Spec.ClusterName),
+				})
+			}
+			pprofHandle = StartPprofCapture(ctx, targets, delay, cpuDur, out, errOut)
 		}
 		replayResult, nodeTimelines, err = RunMultiKueueScenarioReplay(ctx, federation, mkBundle, MultiKueueReplayOptions{
 			MaxRunSeconds:             plan.MaxRunSeconds,
@@ -457,7 +517,7 @@ func executeMultiKueueRun(ctx context.Context, opts TestrunnerOptions, workerCfg
 			outageReport.CachedSnapshots, endSnapshots,
 			outageReport.OfflineWorkers, outageReport.UnreachableWorkers,
 			outageReport.WorkerOutageEpochs, outageReport.WorkerOutageIntervals,
-			t0WLs, out, errOut,
+			t0WLs, placementWarnings, strippedGates, out, errOut,
 		); err != nil {
 			return 1, nil, err
 		}

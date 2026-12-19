@@ -108,6 +108,33 @@ func buildSinglePodDeploymentWorkloadStatus(idep InitialDeploymentBootstrap, wl 
 	)
 }
 
+// InitialDeploymentBootstrapTimeout scales the t0 Deployment Workload creation wait deadline
+// with total desired replicas (`max(120s, 30s + 50ms * totalDesiredReplicas)`) so wide clusters
+// with hundreds of t0 Deployments and thousands of replicas do not time out at 30s.
+func InitialDeploymentBootstrapTimeout(totalDesiredReplicas int) time.Duration {
+	if totalDesiredReplicas < 0 {
+		totalDesiredReplicas = 0
+	}
+	scaled := 30*time.Second + time.Duration(totalDesiredReplicas)*50*time.Millisecond
+	if scaled < 120*time.Second {
+		return 120 * time.Second
+	}
+	return scaled
+}
+
+// InitialPodsRunningTimeout scales the t0 WaitForPodsRunning deadline with total pod count
+// (`max(120s, 60s + 50ms * podCount)`) so wide clusters with thousands of t0 pods finish cleanly.
+func InitialPodsRunningTimeout(podCount int) time.Duration {
+	if podCount < 0 {
+		podCount = 0
+	}
+	scaled := 60*time.Second + time.Duration(podCount)*50*time.Millisecond
+	if scaled < 120*time.Second {
+		return 120 * time.Second
+	}
+	return scaled
+}
+
 // BootstrapInitialDeployments bootstraps t0 apps/v1 Deployments (including paused unpause->ready->backdate->re-pause).
 func BootstrapInitialDeployments(
 	ctx context.Context,
@@ -193,6 +220,10 @@ func BootstrapInitialDeployments(
 	}
 
 	namespaces := schema.SortedKeys(nsSet)
+	listScopeNS := metav1.NamespaceAll
+	if len(namespaces) == 1 {
+		listScopeNS = namespaces[0]
+	}
 	type podWLPair struct {
 		podName string
 		wl      *kueuev1beta2.Workload
@@ -200,7 +231,7 @@ func BootstrapInitialDeployments(
 	matchedByIdx := make(map[int][]podWLPair)
 	baseCtx := ensureContext(ctx)
 	waitStart := time.Now()
-	waitDeadline := waitStart.Add(30 * time.Second)
+	waitDeadline := waitStart.Add(InitialDeploymentBootstrapTimeout(totalDesired))
 	deadlineCtx, deadlineCancel := context.WithDeadline(baseCtx, waitDeadline)
 	defer deadlineCancel()
 
@@ -217,52 +248,67 @@ func BootstrapInitialDeployments(
 		podsByRS := make(map[[2]string][]string)
 		wlByPod := make(map[[2]string]*kueuev1beta2.Workload)
 
-		for _, nsQ := range namespaces {
-			if client != nil && client.Clientset() != nil {
-				rsList, err := client.Clientset().AppsV1().ReplicaSets(nsQ).List(reqCtx, metav1.ListOptions{})
-				if err == nil && rsList != nil {
-					for i := range rsList.Items {
-						rsIt := &rsList.Items[i]
-						if rsIt.Name == "" {
+		// Use a single cluster-wide list when multiple namespaces own t0 Deployments
+		// instead of O(3 * namespaces) sequential per-namespace LIST requests.
+		if client != nil && client.Clientset() != nil {
+			rsList, err := client.Clientset().AppsV1().ReplicaSets(listScopeNS).List(reqCtx, metav1.ListOptions{})
+			if err == nil && rsList != nil {
+				for i := range rsList.Items {
+					rsIt := &rsList.Items[i]
+					nsQ := rsIt.Namespace
+					if nsQ == "" {
+						nsQ = schema.DefaultNamespace
+					}
+					if !nsSet[nsQ] || rsIt.Name == "" {
+						continue
+					}
+					for _, ref := range rsIt.OwnerReferences {
+						if ref.Kind != "Deployment" || ref.Name == "" {
 							continue
 						}
-						for _, ref := range rsIt.OwnerReferences {
-							if ref.Kind != "Deployment" || ref.Name == "" {
-								continue
-							}
-							k := [2]string{nsQ, ref.Name}
-							if rsByDep[k] == nil {
-								rsByDep[k] = make(map[string]bool)
-							}
-							rsByDep[k][rsIt.Name] = true
+						k := [2]string{nsQ, ref.Name}
+						if rsByDep[k] == nil {
+							rsByDep[k] = make(map[string]bool)
 						}
+						rsByDep[k][rsIt.Name] = true
 					}
 				}
-				podList, err := client.Clientset().CoreV1().Pods(nsQ).List(reqCtx, metav1.ListOptions{})
-				if err == nil && podList != nil {
-					for i := range podList.Items {
-						pIt := &podList.Items[i]
-						if pIt.Name == "" {
-							continue
-						}
-						for _, ref := range pIt.OwnerReferences {
-							if ref.Kind == "ReplicaSet" && ref.Name != "" {
-								podsByRS[[2]string{nsQ, ref.Name}] = append(podsByRS[[2]string{nsQ, ref.Name}], pIt.Name)
-							}
+			}
+			podList, err := client.Clientset().CoreV1().Pods(listScopeNS).List(reqCtx, metav1.ListOptions{})
+			if err == nil && podList != nil {
+				for i := range podList.Items {
+					pIt := &podList.Items[i]
+					nsQ := pIt.Namespace
+					if nsQ == "" {
+						nsQ = schema.DefaultNamespace
+					}
+					if !nsSet[nsQ] || pIt.Name == "" {
+						continue
+					}
+					for _, ref := range pIt.OwnerReferences {
+						if ref.Kind == "ReplicaSet" && ref.Name != "" {
+							podsByRS[[2]string{nsQ, ref.Name}] = append(podsByRS[[2]string{nsQ, ref.Name}], pIt.Name)
 						}
 					}
 				}
 			}
-			if client != nil && client.Kueue() != nil {
-				wlList, err := client.Kueue().KueueV1beta2().Workloads(nsQ).List(reqCtx, metav1.ListOptions{})
-				if err == nil && wlList != nil {
-					for i := range wlList.Items {
-						wlIt := &wlList.Items[i]
-						for _, ref := range wlIt.OwnerReferences {
-							if ref.Kind == "Pod" && ref.Name != "" {
-								wlByPod[[2]string{nsQ, ref.Name}] = wlIt
-								break
-							}
+		}
+		if client != nil && client.Kueue() != nil {
+			wlList, err := client.Kueue().KueueV1beta2().Workloads(listScopeNS).List(reqCtx, metav1.ListOptions{})
+			if err == nil && wlList != nil {
+				for i := range wlList.Items {
+					wlIt := &wlList.Items[i]
+					nsQ := wlIt.Namespace
+					if nsQ == "" {
+						nsQ = schema.DefaultNamespace
+					}
+					if !nsSet[nsQ] {
+						continue
+					}
+					for _, ref := range wlIt.OwnerReferences {
+						if ref.Kind == "Pod" && ref.Name != "" {
+							wlByPod[[2]string{nsQ, ref.Name}] = wlIt
+							break
 						}
 					}
 				}
@@ -379,7 +425,7 @@ func BootstrapInitialDeployments(
 	if err := patchBatch(initialTasks); err != nil {
 		return err
 	}
-	if err := client.WaitForPodsRunning(ctx, admittedPodKeys, 120*time.Second, true); err != nil {
+	if err := client.WaitForPodsRunning(ctx, admittedPodKeys, InitialPodsRunningTimeout(len(admittedPodKeys)), true); err != nil {
 		return err
 	}
 	if err := patchBatch(finalTasks); err != nil {

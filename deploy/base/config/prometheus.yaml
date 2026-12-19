@@ -32,3 +32,22 @@ scrape_configs:
     - kwok-kueue:8443
     labels:
       component: kueue-controller-manager
+- job_name: kube-apiserver-metrics
+  scrape_interval: 10s
+  metrics_path: /metrics
+  scheme: https
+  authorization:
+    type: Bearer
+    credentials_file: /etc/kubernetes/pki/metrics-reader-token
+  tls_config:
+    ca_file: /etc/kubernetes/pki/ca.crt
+    server_name: kwok-kube-apiserver
+  static_configs:
+  - targets:
+    - kwok-kube-apiserver:6443
+    labels:
+      component: kube-apiserver
+  metric_relabel_configs:
+  - source_labels: [__name__, verb]
+    regex: 'apiserver_request_duration_seconds_(bucket|sum|count);(POST|PUT|PATCH|DELETE)|apiserver_current_inflight_requests;.*'
+    action: keep

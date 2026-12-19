@@ -21,9 +21,11 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
+	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -221,6 +223,13 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 		}
 	}
 
+	var wc *k8sclient.ClusterWatchCache
+	if s.mgr != nil {
+		if cand := s.mgr.WatchCache(); cand != nil && cand.IsHealthy() {
+			wc = cand
+		}
+	}
+
 	var wlsByNS map[string][]*kueuev1beta2.Workload
 	if workloadsOverride != nil {
 		wlsByNS = make(map[string][]*kueuev1beta2.Workload, len(nsScope))
@@ -239,7 +248,47 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 				wlsByNS[wOvNS] = append(wlsByNS[wOvNS], wOv)
 			}
 		}
+	} else if wc != nil {
+		// Use the healthy in-memory informer cache instead of live per-namespace LIST calls.
+		wlsByNS = make(map[string][]*kueuev1beta2.Workload, len(nsScope))
+		cacheOK := true
+		for _, nsQ := range nsScope {
+			items, err := wc.ListWorkloads(nsQ)
+			if err != nil {
+				cacheOK = false
+				break
+			}
+			wlsByNS[nsQ] = items
+		}
+		if !cacheOK {
+			wlsByNS = nil
+		}
+	} else if len(nsScope) > 1 && s.client != nil && s.client.Kueue() != nil {
+		// Fallback when watch cache is unavailable across multiple Deployment namespaces:
+		// do a single cluster-wide Workload list instead of O(namespaces) sequential calls.
+		wlList, err := s.client.Kueue().KueueV1beta2().Workloads(metav1.NamespaceAll).List(ensureContext(ctx), metav1.ListOptions{})
+		if err != nil {
+			queryAllOK = false
+		} else if wlList != nil {
+			wlsByNS = make(map[string][]*kueuev1beta2.Workload, len(nsScope))
+			for _, nsQ := range nsScope {
+				wlsByNS[nsQ] = nil
+			}
+			for i := range wlList.Items {
+				wIt := &wlList.Items[i]
+				wNS := wIt.Namespace
+				if wNS == "" {
+					wNS = schema.DefaultNamespace
+				}
+				if _, ok := wlsByNS[wNS]; ok {
+					wlsByNS[wNS] = append(wlsByNS[wNS], wIt)
+				}
+			}
+		}
 	}
+
+	var clusterPodsByNS map[string][]*corev1.Pod
+	fetchedClusterPods := false
 
 	for _, nsQ := range nsScope {
 		var wlItems []*kueuev1beta2.Workload
@@ -287,13 +336,50 @@ func (s *singleClusterReplayState) syncServingWorkloads(
 				break
 			}
 		}
-		if needListPods && s.client != nil && s.client.Clientset() != nil {
-			podList, err := s.client.Clientset().CoreV1().Pods(nsQ).List(ensureContext(ctx), metav1.ListOptions{})
-			if err == nil && podList != nil {
-				podAnnByName = make(map[string]map[string]string, len(podList.Items))
-				for i := range podList.Items {
-					pIt := &podList.Items[i]
-					if pIt.Name == "" {
+		if needListPods {
+			var podItems []*corev1.Pod
+			if wc != nil {
+				if cachedPods, err := wc.ListPods(nsQ); err == nil {
+					podItems = cachedPods
+				}
+			}
+			if podItems == nil && s.client != nil && s.client.Clientset() != nil {
+				if len(nsScope) > 1 {
+					if !fetchedClusterPods {
+						fetchedClusterPods = true
+						if podList, err := s.client.Clientset().CoreV1().Pods(metav1.NamespaceAll).List(ensureContext(ctx), metav1.ListOptions{}); err == nil && podList != nil {
+							clusterPodsByNS = make(map[string][]*corev1.Pod, len(nsScope))
+							for _, scNS := range nsScope {
+								clusterPodsByNS[scNS] = nil
+							}
+							for i := range podList.Items {
+								pIt := &podList.Items[i]
+								pNS := pIt.Namespace
+								if pNS == "" {
+									pNS = schema.DefaultNamespace
+								}
+								if _, ok := clusterPodsByNS[pNS]; ok {
+									clusterPodsByNS[pNS] = append(clusterPodsByNS[pNS], pIt)
+								}
+							}
+						}
+					}
+					if clusterPodsByNS != nil {
+						podItems = clusterPodsByNS[nsQ]
+					}
+				} else {
+					if podList, err := s.client.Clientset().CoreV1().Pods(nsQ).List(ensureContext(ctx), metav1.ListOptions{}); err == nil && podList != nil {
+						podItems = make([]*corev1.Pod, len(podList.Items))
+						for i := range podList.Items {
+							podItems[i] = &podList.Items[i]
+						}
+					}
+				}
+			}
+			if podItems != nil {
+				podAnnByName = make(map[string]map[string]string, len(podItems))
+				for _, pIt := range podItems {
+					if pIt == nil || pIt.Name == "" {
 						continue
 					}
 					podAnnByName[pIt.Name] = copyStringMap(pIt.Annotations)

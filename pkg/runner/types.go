@@ -60,29 +60,33 @@ type TestrunnerOptions struct {
 	ExecutionTimeFile string
 
 	// Shared chamber & controller options
-	Namespace             string
-	WorkloadNamespace     string
-	QueueingMode          string
-	FairSharing           *bool
-	FairSharingStrategies string
-	AdmissionFairSharing  *bool
-	AFSUsageHalfLife      string
-	AFSSamplingInterval   string
-	AFSResourceWeights    string
-	PauseImage            string
-	ScrapeInterval        string
-	Port                  int
-	PrometheusPort        *int
-	RegistryPort          *int
-	RegistryMemoryLimit   string
-	ResourceProfile       string
-	KueueImage            string
-	KueueBuildDir         string
-	KueueFeatureGates     string
-	SkipChamberDeploy     bool
-	Cleanup               bool
-	CleanupWorkloads      bool
-	DryRun                bool
+	Namespace                string
+	WorkloadNamespace        string
+	QueueingMode             string
+	FairSharing              *bool
+	FairSharingStrategies    string
+	AdmissionFairSharing     *bool
+	AFSUsageHalfLife         string
+	AFSSamplingInterval      string
+	AFSResourceWeights       string
+	PauseImage               string
+	ScrapeInterval           string
+	Port                     int
+	PrometheusPort           *int
+	RegistryPort             *int
+	RegistryMemoryLimit      string
+	ResourceProfile          string
+	APIServerResourceProfile string
+	EtcdResourceProfile      string
+	KueueResourceProfile     string
+	KueueImage               string
+	KueueBuildDir            string
+	KueueFeatureGates        string
+	StrictFeatureGates       bool
+	SkipChamberDeploy        bool
+	Cleanup                  bool
+	CleanupWorkloads         bool
+	DryRun                   bool
 
 	// Replay, timing, duration, WFPR & queue rewrite options
 	Speedup                            float64
@@ -119,15 +123,22 @@ type TestrunnerOptions struct {
 	DryRunLimit                        int
 
 	// Live cluster-scraper options
-	ScrapeOutputDir         string
-	ScrapeIntervalSec       string
-	ScrapeHashNames         bool
-	ScrapeFullAnonymization bool
-	ScrapeHashAllLabels     bool
-	ScrapeAllowPlainLabels  []string
-	ScrapeHashLabelKeys     bool
-	ScrapeDictionaryFile    string
-	ScraperBin              string
+	ScrapeOutputDir           string
+	ScrapeIntervalSec         string
+	ScrapeHashNames           bool
+	ScrapeFullAnonymization   bool
+	ScrapeStrictAnonymization bool
+	ScrapeHashAllLabels       bool
+	ScrapeAllowPlainLabels    []string
+	ScrapeHashLabelKeys       bool
+	ScrapeDictionaryFile      string
+	ScrapeLeakReportFile      string
+	ScraperBin                string
+
+	// Per-arm Kueue pprof capture options
+	PprofDir      string
+	PprofDuration string
+	PprofDelay    string
 
 	// MultiKueue-only options
 	NamespacePrefix      string
@@ -152,13 +163,15 @@ type TestrunnerOptions struct {
 	HostKubeconfigPath string
 
 	// Execution mode options (default: in-cluster Pod inside the chamber namespace)
-	ExecutionMode       string
-	RunnerImage         string
-	InClusterWorker     bool
-	InClusterConfigPath string
-	DisplayScenarioDir  string
-	EffectiveKueueImage string
-	HashSaltOverride    string
+	ExecutionMode        string
+	RunnerImage          string
+	InClusterWorker      bool
+	InClusterConfigPath  string
+	DisplayScenarioDir   string
+	EffectiveKueueImage  string
+	HashSaltOverride     string
+	PlacementWarnings    []string
+	StrippedFeatureGates []string
 }
 
 // DefaultTestrunnerOptionsWithEnv returns TestrunnerOptions populated with canonical CLI defaults,
@@ -219,9 +232,13 @@ func DefaultTestrunnerOptionsWithEnv(lookupEnv func(string) (string, bool)) Test
 		Port:                          schema.DefaultAPIServerPort,
 		RegistryMemoryLimit:           envStr("REGISTRY_MEMORY_LIMIT", schema.DefaultRegistryMemoryLimit),
 		ResourceProfile:               envStr("CHAMBER_RESOURCE_PROFILE", schema.DefaultResourceProfile),
+		APIServerResourceProfile:      envStr("APISERVER_RESOURCE_PROFILE", ""),
+		EtcdResourceProfile:           envStr("ETCD_RESOURCE_PROFILE", ""),
+		KueueResourceProfile:          envStr("KUEUE_RESOURCE_PROFILE", ""),
 		KueueImage:                    envStr("KUEUE_IMAGE", ""),
 		KueueBuildDir:                 envStr("KUEUE_BUILD_DIR", ""),
 		KueueFeatureGates:             envStr("KUEUE_FEATURE_GATES", ""),
+		StrictFeatureGates:            envBool("STRICT_FEATURE_GATES", false),
 		Cleanup:                       envBool("CLEANUP", false),
 		CleanupWorkloads:              envBool("CLEANUP_WORKLOADS", false),
 		DryRun:                        envBool("DRY_RUN", false),

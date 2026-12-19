@@ -299,6 +299,9 @@ func decodeExecutionTimeEvent(raw map[string]any) executionTimeEvent {
 	if pl == nil {
 		return ev
 	}
+	if ev.ClusterName == "" {
+		ev.ClusterName = FormatScalar(pl["clusterName"])
+	}
 	p := executionTimePayload{
 		WorkloadName:         FormatScalar(pl["workloadName"]),
 		Namespace:            FormatScalar(pl["namespace"]),
@@ -345,7 +348,8 @@ func decodeExecutionTimeEvent(raw map[string]any) executionTimeEvent {
 		copied := make([]kueuev1beta2.PodSetAssignment, 0, len(psaRaw))
 		for _, item := range psaRaw {
 			if m := AsMap(item); m != nil {
-				if psa, err := MapToTyped[kueuev1beta2.PodSetAssignment](m); err == nil && psa != nil {
+				norm := normalizeLegacyPodSetAssignmentMap(m)
+				if psa, err := MapToTyped[kueuev1beta2.PodSetAssignment](norm); err == nil && psa != nil {
 					copied = append(copied, *psa)
 				}
 			}
@@ -363,6 +367,84 @@ func decodeExecutionTimeEvent(raw map[string]any) executionTimeEvent {
 	}
 	ev.Payload = p
 	return ev
+}
+
+// normalizeLegacyPodSetAssignmentMap upgrades legacy Kueue v1beta1 TopologyAssignment.domains
+// ([{values: [...], count: N}]) into v1beta2 TopologyAssignment.slices so historical scrapes
+// preserve full TAS placement details when decoded into kueuev1beta2.PodSetAssignment.
+func normalizeLegacyPodSetAssignmentMap(m map[string]any) map[string]any {
+	ta := AsMap(m["topologyAssignment"])
+	if ta == nil {
+		return m
+	}
+	if len(AsSlice(ta["slices"])) > 0 {
+		return m
+	}
+	rawDomains := SliceOfMaps(ta["domains"])
+	if len(rawDomains) == 0 {
+		return m
+	}
+	levels := decodeStringSlice(ta["levels"])
+	if len(levels) == 0 {
+		return m
+	}
+	domainCount := len(rawDomains)
+	valuesPerLevel := make([]any, 0, len(levels))
+	for li := range levels {
+		roots := make([]any, domainCount)
+		allSame := true
+		var first string
+		for di, dom := range rawDomains {
+			vals := decodeStringSlice(dom["values"])
+			v := ""
+			if li < len(vals) {
+				v = vals[li]
+			}
+			roots[di] = v
+			if di == 0 {
+				first = v
+			} else if v != first {
+				allSame = false
+			}
+		}
+		if allSame {
+			valuesPerLevel = append(valuesPerLevel, map[string]any{"universal": first})
+		} else {
+			valuesPerLevel = append(valuesPerLevel, map[string]any{
+				"individual": map[string]any{"roots": roots},
+			})
+		}
+	}
+	counts := make([]any, domainCount)
+	allSameCount := true
+	var firstCount int64
+	for di, dom := range rawDomains {
+		c := int64(max(0, ParseIntOr(dom["count"], 1)))
+		counts[di] = c
+		if di == 0 {
+			firstCount = c
+		} else if c != firstCount {
+			allSameCount = false
+		}
+	}
+	var podCounts map[string]any
+	if allSameCount {
+		podCounts = map[string]any{"universal": firstCount}
+	} else {
+		podCounts = map[string]any{"individual": counts}
+	}
+	cp := DeepCopyMap(m)
+	taCopy := AsMap(cp["topologyAssignment"])
+	delete(taCopy, "domains")
+	taCopy["slices"] = []any{
+		map[string]any{
+			"domainCount":    int64(domainCount),
+			"valuesPerLevel": valuesPerLevel,
+			"podCounts":      podCounts,
+		},
+	}
+	cp["topologyAssignment"] = taCopy
+	return cp
 }
 
 func applyExecutionPayloadMetadata(info *WorkloadExecutionInfo, pl executionTimePayload, strictTimestamps bool) error {
