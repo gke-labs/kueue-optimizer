@@ -59,7 +59,7 @@ Passing `--single-pod` (or `CHAMBER_SINGLE_POD=true`) to `kueue-optimizer testru
 ├── AGENTS.md                                      # Repository engineering & AI agent instructions
 ├── DETAILS.md                                     # Architecture, directory structure, prerequisites & manual CLI reference
 ├── README.md                                      # Plain-language overview, use cases & prompt-driven guide
-├── SPEEDUP.md                                     # Chamber duration & --speedup volatility thresholds, trace-content sizing & concurrency guide
+├── SPEEDUP.md                                     # Chamber duration & --speedup limits, scaled vs. wall-clock timers & run-to-run reproducibility
 ├── TESTRUNNER.md                                  # Reference guide for kueue-optimizer testrunner & metrics (Sections 5.1–5.4)
 ├── Makefile                                       # CLI/scraper builds, chamber deployment, scenario replay, tests & drift checks
 ├── LICENSE                                        # Apache 2.0 license
@@ -113,11 +113,11 @@ Passing `--single-pod` (or `CHAMBER_SINGLE_POD=true`) to `kueue-optimizer testru
 ├── testscenarios/
 │   ├── demo/                                      # Baseline 3-file scenario bundle (infra.json, workflows.json, execution-time.json, README.md, AGENTS.md)
 │   ├── sample-scrape/                             # Synthetic 320-node (20x16) TPU v7x benchmark trace (4,000 workloads, 6h, 200% load, 20 CQs / 3 cohorts / 1 root cohort, Fair Sharing, superslicing) generated from internal/scenariogen/samplescrape/ + README.md & AGENTS.md
-│   ├── self-tests/                                # 101-scenario deterministic self-test suite (st01–st101) generated via make self-tests from internal/scenariogen/selftests/
+│   ├── self-tests/                                # 101-scenario deterministically generated self-test suite (st01–st101) generated via make self-tests from internal/scenariogen/selftests/
 │   │   ├── AGENTS.md                              # Paired cross-examination instructions for st01–st101
 │   │   ├── README.md                              # Catalog & pairing matrix for all 101 self-test scenarios
 │   │   └── st01-... .. st101-.../                 # Generated 3-file bundles + README.md + AGENTS.md per scenario
-│   └── self-test-multikueue/                      # 30-scenario deterministic MultiKueue self-test suite (mk01–mk30) generated via make self-tests-multikueue from internal/scenariogen/multikueue/
+│   └── self-test-multikueue/                      # 30-scenario deterministically generated MultiKueue self-test suite (mk01–mk30) generated via make self-tests-multikueue from internal/scenariogen/multikueue/
 │       ├── AGENTS.md                              # Paired cross-examination instructions & 8-chamber concurrency guide for mk01–mk30
 │       ├── README.md                              # Catalog & cluster topology index for all 30 MultiKueue scenarios
 │       └── mk01-... .. mk30-.../                  # Generated 1+N cluster subdirectories + README.md + AGENTS.md per scenario
@@ -331,8 +331,8 @@ make check
 
 - [`README.md`](README.md) — Project overview, use cases, and prompt-driven agent workflow.
 - [`TESTRUNNER.md`](TESTRUNNER.md) — `kueue-optimizer testrunner` & `metrics` flags, controller-config precedence, `2s` auto-scrape rules, and Sections `5.1`–`5.4` metric formulas.
-- [`SPEEDUP.md`](SPEEDUP.md) — Chamber duration and `--speedup` volatility thresholds, trace-content sizing rules, and host-cluster concurrency limits.
+- [`SPEEDUP.md`](SPEEDUP.md) — Chamber duration and `--speedup` limits, run-to-run reproducibility, and the timers that `--speedup` scales.
 - [`scraper/README.md`](scraper/README.md), [`scraper/deploy/README.md`](scraper/deploy/README.md) & [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) — `cluster-scraper` flags, in-cluster persistent-disk deployment, read-only RBAC, sanitization, anonymization, and NDJSON schemas.
-- [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) — 101-scenario deterministic single-cluster self-test suite (`st01`–`st101`).
-- [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) — 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`).
+- [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) — 101-scenario deterministically generated single-cluster self-test suite (`st01`–`st101`).
+- [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) — 30-scenario deterministically generated MultiKueue self-test suite (`mk01`–`mk30`).
 - [`AGENTS.md`](AGENTS.md) — Repository engineering and AI agent instructions.

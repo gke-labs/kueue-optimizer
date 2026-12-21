@@ -1,6 +1,6 @@
 # Kubernetes & Kueue Cluster Scraper
 
-`cluster-scraper` connects to a Kubernetes + [Kueue](https://kueue.sigs.k8s.io/) cluster and records infrastructure state, submitted workflows, and workload execution timings into streaming JSON Lines (NDJSON) event logs. All captured workflow specs are automatically sanitized of business-specific details (container images, commands, arguments, environment variables, volumes, secrets, and non-Kubernetes annotations) so traces can be safely shared and replayed in deterministic testing environments such as `kueue-optimizer` chambers.
+`cluster-scraper` connects to a Kubernetes + [Kueue](https://kueue.sigs.k8s.io/) cluster and records infrastructure state, submitted workflows, and workload execution timings into streaming JSON Lines (NDJSON) event logs. All captured workflow specs are automatically sanitized of business-specific details (container images, commands, arguments, environment variables, volumes, secrets, and non-Kubernetes annotations) so traces can be safely shared and replayed in isolated testing environments such as `kueue-optimizer` chambers.
 
 > **Note:** Throughout this documentation and codebase, **workflow** refers to any job-like Kubernetes object managed by Kueue (e.g., `Job`, `JobSet`, `LeaderWorkerSet`, `Deployment`, `RayJob`, `RayCluster`, or standalone Kueue-managed `Pod`). The name "workflow" is chosen deliberately to differentiate these user-submitted objects from Kueue's own `Workload` API resource (`kueue.x-k8s.io`).
 
@@ -134,7 +134,7 @@ go run . -n 15s --duration 10m --output-dir /tmp/kueue-trace
 
 ## Anonymization Scenarios & Profiles
 
-`cluster-scraper` supports six progressive anonymization levels so you can match the trace's privacy boundary to where it will be stored or shared — while preserving deterministic 1-to-1 replay inside `kueue-optimizer` chambers at every level.
+`cluster-scraper` supports six progressive anonymization levels so you can match the trace's privacy boundary to where it will be stored or shared — while keeping every name mapping 1-to-1, so the anonymized trace replays the same objects inside `kueue-optimizer` chambers at every level.
 
 > **Always stripped at every level (including Level 0):** Container images, commands, args, `env`/`envFrom`, volumes, secrets, probes, lifecycle hooks, pod/service network endpoints, non-Kubernetes annotations, cloud/cluster-identifying node labels (`cloud.google.com/gke-cluster-name`, `cloud.google.com/project`, `project.cloud.google.com/id`, `iam.gke.io/node-service-account`, `topology.gke.io/cluster`, EKS/AKS cluster/subscription labels), MultiKueue credentials (`spec.clusterSource`, `clusterProfile`, Secrets), `.status` subresources, and URLs/IPs/tokens embedded in condition messages.
 

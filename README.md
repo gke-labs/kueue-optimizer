@@ -8,6 +8,18 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 
 ---
 
+## Reproducibility and Time-Compression Limits
+
+Chamber results have three limits:
+
+- **Results are reproducible within a spread. They are not deterministic.** Each chamber runs real Kubernetes, Kueue, and JobSet controllers, so two replays of the same trace give different numbers. In the tracked `20261219` sample experiment (`24x`, `--single-pod`), `n = 3` replicates per arm differed by `0.39`–`1.92` percentage points of effective saturation, and higher speedups or multi-pod cross-node jitter widen that spread further.
+- **The realistic speedup is about `18x`–`36x`.** On a typical `6h` trace, `18x`–`24x` (`15`–`20` minutes in default multi-pod mode) or `24x`–`36x` (`10`–`15` minutes with `--single-pod`) supports decision-grade comparisons. `36x` (`10` minutes multi-pod) or `72x` (`5` minutes `--single-pod`, which carries `-11%` to `-27%` absolute saturation bias) is a fast screening ceiling for large differences. Faster replays only show that the wiring works.
+- **`--speedup` does not compress every timer.** It scales trace arrivals, job durations, and explicitly configured Kueue `waitForPodsReady`, `AdmissionFairSharing`, and MultiKueue timers. Kubernetes backoffs, pod startup and deletion, and control-plane latency stay in wall-clock time. This distorts `waitForPodsReady`, backoff, fair-sharing decay, and preemption timing more as `--speedup` grows.
+
+Run at least `3` replicates per arm, and treat a difference inside the run-to-run spread as inconclusive. [`SPEEDUP.md`](SPEEDUP.md) has the measurements, the list of scaled and unscaled timers, opt-in `--single-pod` guidance, chamber CPU/RAM sizing rules, and the rules for `--duration` and `--speedup`.
+
+---
+
 ## Built for AI Coding Agents (Prompt-Driven Workflow)
 
 `kueue-optimizer` is meant to be used with **Gemini CLI**, **Antigravity**, or **Claude Code** running on top of this repository. You describe what you want to test or optimize in plain English; the agent uses the repository's built-in [`AGENTS.md`](AGENTS.md) instructions and [`skills/`](skills/) (`chamber-evaluation`, `generate-testscenario`, `multikueue-chambers`) to:
@@ -26,7 +38,7 @@ Instead of experimenting on a live GPU/TPU cluster or waiting hours for real job
 | Use Case | What It Covers |
 | :--- | :--- |
 | **Compare Kueue policies (side-by-side testing)** | Test different configurations in parallel isolated chambers — quota allocation, preemption settings, fair-sharing weights, `borrowingLimit` / `lendingLimit`, queueing strategies, and other queue or controller settings. |
-| **Scrape and replay production traces** | Use the built-in read-only `cluster-scraper` to capture a live cluster into a 3-file trace bundle (`infra.json`, `workflows.json`, `execution-time.json`). Keep all scheduling details intact for internal analysis, or enable anonymization (`--hash-names` / `--full-anonymization`) when sharing traces externally. Replay accelerated without real accelerators — for example, a **12-hour trace in ~20 minutes** (`--speedup`). |
+| **Scrape and replay production traces** | Use the built-in read-only `cluster-scraper` to capture a live cluster into a 3-file trace bundle (`infra.json`, `workflows.json`, `execution-time.json`). Keep all scheduling details intact for internal analysis, or enable anonymization (`--hash-names` / `--full-anonymization`) when sharing traces externally. Replay in compressed time without real accelerators. For example, a `6`-hour trace takes `15`–`20` minutes at decision-grade fidelity (`--speedup 18`–`24`) or about `10` minutes for coarse screening (`--speedup 36`). See [`SPEEDUP.md`](SPEEDUP.md). |
 | **Iteratively optimize a target metric with agents** | Let an AI agent explore what improves a specific metric on your cluster — for example, lowering the preemption rate by proposing multiple configuration options and evaluating each of them against your production scrape in isolated chambers. |
 | **Certify a new version of Kueue** | Validate an upcoming Kueue release against your own environment and traffic trace to confirm it introduces no regressions compared to your previously used version. |
 | **Test custom Kueue code changes** | Prototype a scheduler or preemption patch in a local `./kueue` checkout and benchmark it head-to-head against upstream Kueue using the per-chamber in-memory registry. |
@@ -44,7 +56,7 @@ Two top-level directories are ignored by Git (via [`.gitignore`](.gitignore)) so
   - **`workflows.json`** — Workload arrivals and lifecycle updates (`JobSet`, `Job`, `Deployment`, `PodGroup`, `RayJob`, `RayCluster`, `LeaderWorkerSet`, `Pod`).
   - **`execution-time.json`** — Observed admission and full or interrupted execution durations so simulated pods run for realistic lengths.
 - **[`my-experiments/`](my-experiments/README.md) — Structured, reproducible experiments:** By default, agents stage every investigation in `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](my-experiments/AGENTS.md) and [`my-experiments/_template/`](my-experiments/_template/README.md). Each experiment folder contains:
-  - **Plain-language, critical reports** — `EXECUTIVE_SUMMARY.md` (leadership scorecard & trade-offs), `ENGINEER_SUMMARY.md` (mechanism, failed ideas & Day-2 ops), `DETAILED_REPORT.md` (full run tables & threats to validity), and a navigation `README.md`. Negative and inconclusive results are preserved alongside improvements, and all reported times, durations, and evaluation windows are published in **original (uncompressed) trace time** (`chamber_time × speedup` — e.g., completions over `6h` rather than `10 min`, and a `100s` wait rather than `1s` at `100x` speedup).
+  - **Plain-language, critical reports** — `EXECUTIVE_SUMMARY.md` (leadership scorecard & trade-offs), `ENGINEER_SUMMARY.md` (mechanism, failed ideas & Day-2 ops), `DETAILED_REPORT.md` (full run tables & threats to validity), and a navigation `README.md`. Negative and inconclusive results are preserved alongside improvements, and all reported times, durations, and evaluation windows are published in **original (uncompressed) trace time** (`chamber_time × speedup` — e.g., completions over `6h` rather than `10 min`, and a `20s` wait rather than `1s` at `20x` speedup).
   - **Reproducibility files** — `SETUP.md`, pinned commits/images/flags in `config/versions.env`, complete manifests in `config/`, and self-contained patches (`kueue.patch` and optional `kueue-optimizer.patch`) so the main repository stays clean.
   - **Deployable `artifacts/`** — When recommending configuration options, numbered `kubectl apply`-ready YAML bundles (`artifacts/option-<N>-<slug>/`) and field-by-field `config-diff-vs-default.md` tables.
 
@@ -59,14 +71,6 @@ Over `20` isolated `--single-pod` `kueue-optimizer` chambers (`2` waves × `10` 
 - **Baseline (`testscenarios/sample-scrape`, `n = 3`):** `55.93% ± 0.57%` effective TPU saturation, `1,221.0` completed workloads (in `6h`), `987.7` evictions (`65.7` on `herojob`, `59.0` on `high`), `0.3` uninterrupted `herojob`s, `130.3` uninterrupted `high` workloads (`6.3m` admitted AVG wait), and `5` queues stuck at `P50 = 0%`.
 - **Recommended default — [Option 1 (policy-only `StrictFIFO`, `n = 3`)](experiments/20261219-sample-scrape-optimization/artifacts/option-1-policy-only-strict-fifo/config-diff-vs-default.md):** `81.41% ± 0.88%` effective TPU saturation (`+25.48 pp`, `1.70 pp` spread), `1,781.7` completed workloads (`+45.9%` in `6h`), `28.0` evictions (`-97.2%`, `0` on `herojob` and `high`), `9.0` uninterrupted `herojob`s, `159.0` uninterrupted `high` workloads (`+22%`), and no nominal quota renegotiation — trading off `3` head-of-line-blocked hero queues (`P50 = 0%`) and higher admitted wait averages (`high` `11.2m` vs. `6.3m`, `low` `54.6m` vs. `24.6m`). Rebalancing quotas with `BestEffortFIFO` ([Option 2](experiments/20261219-sample-scrape-optimization/artifacts/option-2-rebalanced-classical-befifo/config-diff-vs-default.md)) eliminates all `P50 = 0%` queues (`83.38%`, `0.9432` Jain) at `432.0` evictions, while disabling preemption ([Option 4](experiments/20261219-sample-scrape-optimization/artifacts/option-4-zero-eviction-befifo/config-diff-vs-default.md)) reaches `87.70%` and `3,401` completions with `0` evictions but starves all `35/36` post-cold-start `herojob`s.
 - **Start reading:** [`README.md`](experiments/20261219-sample-scrape-optimization/README.md) · [`EXECUTIVE_SUMMARY.md`](experiments/20261219-sample-scrape-optimization/EXECUTIVE_SUMMARY.md) · [`ENGINEER_SUMMARY.md`](experiments/20261219-sample-scrape-optimization/ENGINEER_SUMMARY.md) · [`DETAILED_REPORT.md`](experiments/20261219-sample-scrape-optimization/DETAILED_REPORT.md) · [`SETUP.md`](experiments/20261219-sample-scrape-optimization/SETUP.md) · [`artifacts/`](experiments/20261219-sample-scrape-optimization/artifacts/README.md)
-
----
-
-## Choosing Chamber Duration, Speedup & Cluster Sizing (`--duration` / `--speedup` / `--single-pod`)
-
-Time compression (`--speedup`) shrinks simulated job arrivals and durations while Kubernetes, Kueue, JobSet, and KWOK control-plane reconciliation still execute in real wall-clock seconds. Compressing a trace too aggressively adds systematic bias (fixed pod startup/teardown time consumes compressed runtime) and high run-to-run volatility (control-plane API saturation).
-
-For volatility thresholds, recommended chamber durations and `--speedup` targets, opt-in `--single-pod` guidance, **chamber CPU/RAM scaling guidelines by test dimensions (nodes, workloads, pods, and arrival rate)**, and post-run sanity checks, see [`SPEEDUP.md`](SPEEDUP.md).
 
 ---
 
@@ -169,7 +173,7 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | :--- | :--- |
 | [`DETAILS.md`](DETAILS.md) | Chamber architecture & container images, full directory layout, exact host prerequisites & per-chamber sizing, and full manual CLI / `Makefile` workflows |
 | [`TESTRUNNER.md`](TESTRUNNER.md) | Complete `kueue-optimizer testrunner` & `metrics` CLI flags, controller-config precedence, `2s` auto-scrape behavior, and how to read report Sections `5.1`–`5.4` |
-| [`SPEEDUP.md`](SPEEDUP.md) | Volatility thresholds, recommended chamber durations and `--speedup` targets, opt-in `--single-pod` trade-offs, chamber CPU/RAM scaling guidelines by test dimensions (nodes, workloads, pods, rate), and post-run sanity checks |
+| [`SPEEDUP.md`](SPEEDUP.md) | Run-to-run reproducibility, scaled vs. wall-clock timers, volatility thresholds, recommended chamber durations and `--speedup` targets, opt-in `--single-pod` trade-offs, chamber CPU/RAM sizing by test dimensions, and post-run sanity checks |
 | [`scraper/README.md`](scraper/README.md) | Live cluster trace scraper usage, CLI flags, anonymization options, and read-only RBAC |
 | [`scraper/deploy/README.md`](scraper/deploy/README.md) | Deploying `cluster-scraper` inside a running Kubernetes cluster writing to a persistent disk (`Job`, `Deployment`, `--full-anonymization`, `copy-pod.yaml`, and chamber verification) |
 | [`scraper/SCRAPER-SCHEMA.md`](scraper/SCRAPER-SCHEMA.md) | Field-by-field JSON Lines specification for `infra.json`, `workflows.json`, and `execution-time.json` |
@@ -179,8 +183,8 @@ See [`DETAILS.md#manual-cli--makefile-workflows`](DETAILS.md#manual-cli--makefil
 | [`my-scrapes/README.md`](my-scrapes/README.md) | Local gitignored workspace for captured cluster traces |
 | [`experiments/20261219-sample-scrape-optimization/README.md`](experiments/20261219-sample-scrape-optimization/README.md) | Tracked end-to-end sample optimization experiment (`20` `15m` `--single-pod` chambers, `n=3` main arms, 3-tier reports, ablations & ready-to-apply YAML options) |
 | [`testscenarios/sample-scrape/README.md`](testscenarios/sample-scrape/README.md) | Synthetic 320-node (`20 × 16`) TPU v7x benchmark trace used by the sample experiment (`4,000` workloads, `6h`, `200%` load) |
-| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 101-scenario deterministic single-cluster self-test suite (`st01`–`st101`) |
-| [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministic MultiKueue self-test suite (`mk01`–`mk30`) |
+| [`testscenarios/self-tests/README.md`](testscenarios/self-tests/README.md) | 101-scenario deterministically generated single-cluster self-test suite (`st01`–`st101`) |
+| [`testscenarios/self-test-multikueue/README.md`](testscenarios/self-test-multikueue/README.md) | 30-scenario deterministically generated MultiKueue self-test suite (`mk01`–`mk30`) |
 
 ---
 
