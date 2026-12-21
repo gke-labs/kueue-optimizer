@@ -47,6 +47,95 @@ type ReplayOptions struct {
 	Out                     io.Writer
 }
 
+func (s *singleClusterReplayState) popDueDeletionBurst(
+	firstIdx int,
+	nowElEv float64,
+	fifoGateOpen bool,
+	dueUpdIdx int,
+	overdueCreates map[OwnerKey]float64,
+) []ScheduledWorkflowDeletion {
+	const maxDeletionBurst = 64
+	first := s.delHeap.RemoveAt(firstIdx)
+	batch := []ScheduledWorkflowDeletion{first}
+	if first.DeleteReason == "before_recreate" {
+		return batch
+	}
+
+	deleteCutoff := nowElEv
+	if fifoGateOpen && s.evHeap.Len() > 0 {
+		deleteCutoff = math.Min(deleteCutoff, s.evHeap.Peek().TargetWallOffsetSec)
+	}
+	if dueUpdIdx >= 0 {
+		deleteCutoff = math.Min(deleteCutoff, s.updHeap.Items()[dueUpdIdx].TargetWallOffsetSec)
+	}
+	deleteCutoff = math.Max(deleteCutoff, first.TargetWallOffsetSec)
+
+	seenApplied := make(map[[2]string]bool)
+	seenInc := make(map[OwnerKey]bool)
+	seenLogical := make(map[OwnerKey]bool)
+	seenInitWL := make(map[[2]string]bool)
+	recordKeys := func(d ScheduledWorkflowDeletion) {
+		seenApplied[[2]string{d.Namespace, d.AppliedName}] = true
+		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+		seenInc[inc] = true
+		logical := inc
+		if lk, ok := s.pgLogicalByMemberInc[inc]; ok {
+			logical = lk
+		} else if lk, ok := s.pgLogicalByMemberInc[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.AppliedName, IncarnationIndex: d.IncarnationIndex}]; ok {
+			logical = lk
+		}
+		seenLogical[logical] = true
+		for _, n := range d.InitialWorkloadNames {
+			seenInitWL[[2]string{d.Namespace, n}] = true
+		}
+		if d.InitialWorkloadName != "" {
+			seenInitWL[[2]string{d.Namespace, d.InitialWorkloadName}] = true
+		}
+	}
+	conflicts := func(d ScheduledWorkflowDeletion) bool {
+		if seenApplied[[2]string{d.Namespace, d.AppliedName}] {
+			return true
+		}
+		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+		if seenInc[inc] || seenLogical[inc] {
+			return true
+		}
+		if lk, ok := s.pgLogicalByMemberInc[inc]; ok && seenLogical[lk] {
+			return true
+		}
+		if lk, ok := s.pgLogicalByMemberInc[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.AppliedName, IncarnationIndex: d.IncarnationIndex}]; ok && seenLogical[lk] {
+			return true
+		}
+		for _, n := range d.InitialWorkloadNames {
+			if seenInitWL[[2]string{d.Namespace, n}] {
+				return true
+			}
+		}
+		if d.InitialWorkloadName != "" && seenInitWL[[2]string{d.Namespace, d.InitialWorkloadName}] {
+			return true
+		}
+		return false
+	}
+
+	recordKeys(first)
+	for len(batch) < maxDeletionBurst && s.delHeap.Len() > 0 {
+		idx := firstRunnableIndex(
+			s.delHeap, deleteCutoff+1e-9,
+			func(e ScheduledWorkflowDeletion) float64 { return e.TargetWallOffsetSec },
+			func(e ScheduledWorkflowDeletion) bool {
+				return e.DeleteReason == "before_recreate" || isDeletionHeldBehindCreate(e, overdueCreates) || conflicts(e)
+			},
+		)
+		if idx < 0 {
+			break
+		}
+		cand := s.delHeap.RemoveAt(idx)
+		recordKeys(cand)
+		batch = append(batch, cand)
+	}
+	return batch
+}
+
 func (s *singleClusterReplayState) effectiveFIFOGate() float64 {
 	if s.lastFIFOTierUnixSec != nil && float64(time.Now().UnixNano())/1e9 >= float64(*s.lastFIFOTierUnixSec)+1.02 {
 		return 0
@@ -357,8 +446,8 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			})
 			switch dueKinds[0].kind {
 			case "delete":
-				delEv := s.delHeap.RemoveAt(dueDelIdx)
-				if err := s.executeWorkflowDeletion(ctx, delEv, time.Since(s.t0Start).Seconds()); err != nil {
+				delBatch := s.popDueDeletionBurst(dueDelIdx, nowElEv, fifoGateOpen, dueUpdIdx, overdueCreates)
+				if err := s.executeWorkflowDeletionBatch(ctx, delBatch, time.Since(s.t0Start).Seconds()); err != nil {
 					if isGracefulInterrupt(err) {
 						break
 					}

@@ -439,9 +439,8 @@ func deleteT0WorkloadPods(ctx context.Context, client *k8sclient.ChamberClient, 
 	if client == nil || client.Clientset() == nil {
 		return fmt.Errorf("Delete t0 Pod in '%s': chamber client is nil", ns)
 	}
-	reqCtx := ensureContext(ctx)
 	delOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
-	for _, pSpec := range pods {
+	return schema.RunBounded(ctx, pods, min(16, len(pods)), func(c context.Context, pSpec InitialPodSpec) error {
 		pmName := ""
 		if pSpec.Manifest != nil {
 			pmName = pSpec.Manifest.Name
@@ -449,12 +448,12 @@ func deleteT0WorkloadPods(ctx context.Context, client *k8sclient.ChamberClient, 
 		if pmName == "" {
 			pmName = pSpec.Name
 		}
-		err := client.Clientset().CoreV1().Pods(ns).Delete(reqCtx, pmName, delOpts)
+		err := client.Clientset().CoreV1().Pods(ns).Delete(ensureContext(c), pmName, delOpts)
 		if err != nil && !apierrors.IsNotFound(err) {
 			return fmt.Errorf("Delete t0 Pod '%s/%s': %w", ns, pmName, err)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func hasFutureSameNameCreate(items []ScheduledWorkflow, ns, appliedName string) bool {
