@@ -71,6 +71,8 @@ func (c *ChamberClient) WaitForPodsRunning(
 	deadline := time.Now().Add(timeout)
 	step := c.effectivePollInterval(250 * time.Millisecond)
 	lastReady := make(map[[2]string]struct{})
+	seen := make(map[[2]string]bool, len(target))
+	missingPolls := make(map[[2]string]int, len(target))
 
 	for {
 		reqCtx, cancel, ok := pollRequestContext(ctx, deadline)
@@ -84,6 +86,7 @@ func (c *ChamberClient) WaitForPodsRunning(
 		cancel()
 		if err == nil {
 			readyKeys := make(map[[2]string]struct{}, len(target))
+			present := make(map[[2]string]bool, len(target))
 			var failedPods []string
 			for i := range podList.Items {
 				pod := &podList.Items[i]
@@ -95,6 +98,7 @@ func (c *ChamberClient) WaitForPodsRunning(
 				if _, wanted := target[pKey]; !wanted {
 					continue
 				}
+				present[pKey] = true
 				switch pod.Status.Phase {
 				case corev1.PodFailed:
 					reason := pod.Status.Reason
@@ -122,6 +126,32 @@ func (c *ChamberClient) WaitForPodsRunning(
 				return fmt.Errorf(
 					"%d/%d initial pod(s) entered Failed phase on KWOK nodes while waiting for startup (%s)",
 					len(failedPods), len(target), strings.Join(sample, ", "),
+				)
+			}
+
+			var missingPods []string
+			for k := range target {
+				if present[k] {
+					seen[k] = true
+					missingPolls[k] = 0
+					continue
+				}
+				missingPolls[k]++
+				if seen[k] || missingPolls[k] >= 2 {
+					missingPods = append(missingPods, fmt.Sprintf("%s/%s", k[0], k[1]))
+				}
+			}
+			if len(missingPods) > 0 {
+				sort.Strings(missingPods)
+				sample := missingPods
+				ellipsis := ""
+				if len(sample) > 5 {
+					sample = sample[:5]
+					ellipsis = "..."
+				}
+				return fmt.Errorf(
+					"%d/%d initial pod(s) are missing from the cluster while waiting for startup (possible Kueue eviction or pod deletion): %s%s",
+					len(missingPods), len(target), strings.Join(sample, ", "), ellipsis,
 				)
 			}
 

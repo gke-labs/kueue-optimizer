@@ -154,38 +154,6 @@ func ReleaseT0PodCompletionHold(ctx context.Context, federation *chamber.MultiKu
 	return firstErr
 }
 
-func applyHeldT0Pods(
-	ctx context.Context,
-	client *k8sclient.ChamberClient,
-	pods []InitialPodSpec,
-	onHeldPods func([][2]string),
-) ([][2]string, error) {
-	if len(pods) == 0 {
-		return nil, nil
-	}
-	podDocs, heldPods := HoldFiniteT0PodCompletion(pods)
-	podKeys := make([][2]string, len(pods))
-	for i, pod := range pods {
-		name := ""
-		if podDocs[i] != nil {
-			name = podDocs[i].Name
-		}
-		if name == "" {
-			name = pod.Name
-		}
-		podKeys[i] = [2]string{pod.Namespace, name}
-	}
-	if onHeldPods != nil && len(heldPods) > 0 {
-		onHeldPods(append([][2]string(nil), heldPods...))
-	}
-	if err := k8sclient.ApplySliceParallel(ctx, client, podDocs, 16, ""); err != nil {
-		return heldPods, err
-	}
-	if err := client.WaitForPodsRunning(ctx, podKeys, InitialPodsRunningTimeout(len(podKeys)), false); err != nil {
-		return heldPods, err
-	}
-	return heldPods, nil
-}
 
 func appendUniquePodKeys(dst *[][2]string, podKeys [][2]string) {
 	if len(podKeys) == 0 {
@@ -213,6 +181,27 @@ func bootstrapClusterLocalInitialState(
 	onHeldPods func([][2]string),
 	out io.Writer,
 ) ([][2]string, [][2]string, error) {
+	preparedPods := prepareT0BootstrapPods(localIWLs, bundle.InitialPods, false)
+	heldPods := preparedPods.HeldPodKeys
+	if onHeldPods != nil && len(heldPods) > 0 {
+		onHeldPods(append([][2]string(nil), heldPods...))
+	}
+	if len(preparedPods.Manifests) > 0 {
+		if err := k8sclient.ApplySliceParallel(ctx, client, preparedPods.Manifests, 16, ""); err != nil {
+			return nil, heldPods, err
+		}
+		if len(preparedPods.WLPodKeys) > 0 {
+			if err := client.WaitForPodsRunning(ctx, preparedPods.WLPodKeys, InitialPodsRunningTimeout(len(preparedPods.WLPodKeys)), true); err != nil {
+				return nil, heldPods, err
+			}
+		}
+		if len(preparedPods.InfraPodKeys) > 0 {
+			if err := client.WaitForPodsRunning(ctx, preparedPods.InfraPodKeys, InitialPodsRunningTimeout(len(preparedPods.InfraPodKeys)), false); err != nil {
+				return nil, heldPods, err
+			}
+		}
+	}
+
 	var finiteKeys [][2]string
 	if len(localIWLs) > 0 {
 		if out != nil {
@@ -220,7 +209,10 @@ func bootstrapClusterLocalInitialState(
 		}
 		stamped := StampInitialWorkloadsForBootstrap(localIWLs, nowTime)
 		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
-			return nil, nil, err
+			return nil, heldPods, err
+		}
+		if err := enableKueueManagedLabelOnPods(ctx, client, preparedPods.ManagedPodKeys, 16); err != nil {
+			return nil, heldPods, err
 		}
 		for _, iwl := range localIWLs {
 			wlName := ""
@@ -234,16 +226,6 @@ func bootstrapClusterLocalInitialState(
 				finiteKeys = append(finiteKeys, [2]string{iwl.Namespace, wlName})
 			}
 		}
-	}
-
-	var allLocalPods []InitialPodSpec
-	for _, iwl := range localIWLs {
-		allLocalPods = append(allLocalPods, iwl.Pods...)
-	}
-	allLocalPods = append(allLocalPods, bundle.InitialPods...)
-	heldPods, err := applyHeldT0Pods(ctx, client, allLocalPods, onHeldPods)
-	if err != nil {
-		return finiteKeys, heldPods, err
 	}
 
 	if len(bundle.InitialDeployments) > 0 {
