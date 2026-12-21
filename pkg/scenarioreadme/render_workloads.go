@@ -83,7 +83,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 		"",
 		"## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms",
 		"",
-		"### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings",
+		"### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings",
 		"",
 		"For any resource $r \\in \\{\\text{accelerators}, \\text{cpu}, \\text{memory}\\}$ with physical cluster capacity $C_{\\text{cluster}}(r)$ and total offered resource-seconds $W(r) = \\sum_{w} \\left(\\text{size}_w(r) \\times \\text{duration}_w\\right)$, let $T_{100\\%}(r) = W(r) / C_{\\text{cluster}}(r)$ denote the ideal `1.0x` full-cluster service time required at continuous `100%` utilization:",
 		"",
@@ -150,7 +150,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 	}
 	md = append(md,
 		"",
-		fmt.Sprintf("#### Part 3 — Recommended `%s` Settings for `100%%` Saturation in `5m` (`300s`) & `10m` (`600s`)", testrunnerLabel),
+		fmt.Sprintf("#### Part 3 — `%s` Settings for `100%%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)", testrunnerLabel),
 		"",
 	)
 
@@ -164,14 +164,14 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 
 	if len(targetPlans) > 0 {
 		md = append(md,
-			"| Target Wall-Clock Window ($T_{\\text{target}}$) | Bottleneck Resource ($r^*$) | Recommended `--speedup` ($N_{100\\%}$) | Recommended `--duration` | Compressed Arrival Span ($T_{\\text{test}} / N_{100\\%}$) | Execution & Drain Behavior |",
+			"| Target Wall-Clock Window ($T_{\\text{target}}$) | Bottleneck Resource ($r^*$) | `--speedup` ($N_{100\\%}$) | `--duration` | Compressed Arrival Span ($T_{\\text{test}} / N_{100\\%}$) | Execution & Drain Behavior |",
 			"| :--- | :---: | :---: | :---: | :---: | :--- |",
 		)
 		for _, plan := range targetPlans {
 			md = append(md, fmt.Sprintf(
-				"| **`%s` (`%ds`)** | `%s` | **`--speedup %s`** | **`--duration %s`** | `%.1fs` | %s |",
+				"| **`%s` (`%ds`)** | `%s` | **`--speedup %s`** | **`--duration %s`** | `%.1fs` | %s%s |",
 				plan.TargetLabel, int(plan.TargetSec), a.PrimarySatResource,
-				plan.SpeedupStr, plan.RecDurationFlag, plan.CompArrivalSec, plan.Note,
+				plan.SpeedupStr, plan.RecDurationFlag, plan.CompArrivalSec, plan.Note, planFidelityNote(plan),
 			))
 		}
 		quotedRel := schema.ShlexQuote(a.RelDir)
@@ -186,6 +186,7 @@ func renderWorkloadAnalysisSection(a *ScenarioAnalysis, cqRGCache map[string]RGT
 			)
 		}
 		md = append(md, "```", "")
+		md = append(md, renderFidelityLimitsPart(a, targetPlans...)...)
 	} else if t100 := a.IdealFullCapacitySec(a.UnadmittedWFs, a.PrimarySatResource); t100 != nil && *t100 > 0 {
 		md = append(md, fmt.Sprintf(
 			"*(Ideal `1.0x` full-cluster service time $T_{100\\%%} = %s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*",

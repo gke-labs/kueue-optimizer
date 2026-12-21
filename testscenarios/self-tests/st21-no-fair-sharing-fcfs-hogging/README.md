@@ -25,7 +25,7 @@
 | **Execution Duration Quantiles** | `min=18s`, `P50=28s`, `AVG=25s`, `P90=28s`, `P99=28s`, `max=28s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | `google.com/tpu`: **925.00%** · `cpu`: **231.25%** · `memory`: **231.25%** *(over $T_{\text{test}} = 4.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.17%** · `cpu`: **0.04%** · `memory`: **0.04%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 37.0s < 5\text{m}$; run at `--speedup 1`)* |
+| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 37.0s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -190,7 +190,7 @@ kind: Configuration
 
 ## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms
 
-### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings
+### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings
 
 For any resource $r \in \{\text{accelerators}, \text{cpu}, \text{memory}\}$ with physical cluster capacity $C_{\text{cluster}}(r)$ and total offered resource-seconds $W(r) = \sum_{w} \left(\text{size}_w(r) \times \text{duration}_w\right)$, let $T_{100\%}(r) = W(r) / C_{\text{cluster}}(r)$ denote the ideal `1.0x` full-cluster service time required at continuous `100%` utilization:
 
@@ -204,7 +204,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.33` core-h | `9.2s` | 231.25% | 0.04% |
 | `memory` | 512 GiB | `1.32` GiB-h | `9.2s` | 231.25% | 0.04% |
 
-#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — `kueue-optimizer testrunner` Settings for `100%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 *(Ideal `1.0x` full-cluster service time $T_{100\%} = 37.0s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 

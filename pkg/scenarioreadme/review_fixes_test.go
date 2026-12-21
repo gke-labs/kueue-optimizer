@@ -82,7 +82,7 @@ func TestTestrunnerLabelAndCustomCmdHeadings(t *testing.T) {
 	}
 	for _, want := range []string{
 		"When replaying this scenario, `kueue-optimizer testrunner` applies",
-		"#### Part 3 — Recommended `kueue-optimizer testrunner` Settings",
+		"#### Part 3 — `kueue-optimizer testrunner` Settings",
 	} {
 		if !strings.Contains(mdDef, want) {
 			t.Errorf("default README missing %q", want)
@@ -98,7 +98,7 @@ func TestTestrunnerLabelAndCustomCmdHeadings(t *testing.T) {
 	}
 	for _, want := range []string{
 		"When replaying this scenario, `my-runner replay` applies",
-		"#### Part 3 — Recommended `my-runner replay` Settings",
+		"#### Part 3 — `my-runner replay` Settings",
 		"./tools/my-runner replay ",
 	} {
 		if !strings.Contains(mdCustomCmd, want) {
@@ -124,7 +124,7 @@ func TestTestrunnerLabelAndCustomCmdHeadings(t *testing.T) {
 	}
 	for _, want := range []string{
 		"When replaying this scenario, `custom-label-v2` applies",
-		"#### Part 3 — Recommended `custom-label-v2` Settings",
+		"#### Part 3 — `custom-label-v2` Settings",
 	} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("Run README with TestrunnerLabel missing %q", want)

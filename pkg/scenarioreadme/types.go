@@ -48,7 +48,42 @@ const (
 	DefaultTestrunnerCmd = "./bin/kueue-optimizer testrunner"
 	// DefaultTestrunnerLabel is the default testrunner label rendered in Section 5.0 / 7.0 headings.
 	DefaultTestrunnerLabel = "kueue-optimizer testrunner"
+
+	// MinArrivalWindowForRateLimitsSec is the minimum arrival window (5m) before average
+	// arrival-rate limits apply. Shorter bursts are not rate-limited.
+	MinArrivalWindowForRateLimitsSec = 300.0
 )
+
+// SpeedupFidelityTierThreshold holds trace-content thresholds from SPEEDUP.md rules 1 and 2:
+// minimum harmonic-mean and shortest compressed job duration in wall-clock seconds, and
+// maximum average workload and pod creation rate per second.
+type SpeedupFidelityTierThreshold struct {
+	HMDurationSec   float64
+	MinDurationSec  float64
+	WorkloadsPerSec float64
+	PodsPerSec      float64
+}
+
+// SpeedupFidelityLimits maps evaluation goal names to SPEEDUP.md trace-content limits.
+var SpeedupFidelityLimits = map[string]SpeedupFidelityTierThreshold{
+	"decision-grade": {HMDurationSec: 25.0, MinDurationSec: 5.0, WorkloadsPerSec: 4.5, PodsPerSec: 20.0},
+	"screening":      {HMDurationSec: 15.0, MinDurationSec: 2.5, WorkloadsPerSec: 6.5, PodsPerSec: 35.0},
+}
+
+// SpeedupFidelityTierCap holds the largest --speedup for one evaluation goal and its binding limit.
+type SpeedupFidelityTierCap struct {
+	MaxSpeedup float64
+	Binding    string
+}
+
+// TraceSpeedupFidelityLimits holds the computed trace-content speedup caps for a scenario.
+type TraceSpeedupFidelityLimits struct {
+	HMDurationSec   float64
+	MinDurationSec  float64
+	WorkloadsPerSec *float64
+	PodsPerSec      *float64
+	Tiers           map[string]SpeedupFidelityTierCap
+}
 
 // UniqueNodeLabelKeys contains per-node unique label keys excluded when fingerprinting node groups.
 var UniqueNodeLabelKeys = map[string]bool{
@@ -314,7 +349,7 @@ type ParsedWorkload struct {
 	PeakReplicas           *int
 }
 
-// TargetWindowPlan holds recommended speedup/duration settings for 100% saturation over a target window.
+// TargetWindowPlan holds speedup/duration settings for 100% offered saturation over a target window.
 type TargetWindowPlan struct {
 	TargetSec       float64
 	TargetLabel     string
@@ -324,6 +359,7 @@ type TargetWindowPlan struct {
 	CompArrivalSec  float64
 	RecDurationFlag string
 	Note            string
+	Fidelity        string
 }
 
 // AnalyzeOptions configures optional path resolution during AnalyzeScenarioWithOptions.

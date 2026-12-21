@@ -17,7 +17,7 @@
 | **Execution Duration Quantiles** | `min=22s`, `P50=22s`, `AVG=22s`, `P90=22s`, `P99=22s`, `max=22s` |
 | **1. Saturation (Arrival Window $T_{\text{test}}$)** | n/a (instantaneous $t=0$ burst: $T_{\text{test}} = 0$) *(over $T_{\text{test}} = 0.0s$)* |
 | **2. Saturation (Reference `6h` / `21,600s` Window)** | `google.com/tpu`: **0.05%** · `cpu`: **0.01%** · `memory`: **0.01%** *(over $T_{6\text{h}} = 21{,}600\text{s}$)* |
-| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 11.0s < 5\text{m}$; run at `--speedup 1`)* |
+| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | n/a *($T_{100\%} = 11.0s < 5\text{m}$; run at `--speedup 1`)* |
 
 ---
 
@@ -179,7 +179,7 @@ Additionally, `workflows.json` records **`4`** pre-existing `Admitted` `JobSet` 
 
 ## 7. Workload Priorities, Cluster Saturation, Per-LocalQueue Dissection & Duration Histograms
 
-### 7.0 Three-Part Offered Cluster Saturation & Recommended `5m` / `10m` Replay Settings
+### 7.0 Three-Part Offered Cluster Saturation & `5m` / `10m` Replay Settings
 
 For any resource $r \in \{\text{accelerators}, \text{cpu}, \text{memory}\}$ with physical cluster capacity $C_{\text{cluster}}(r)$ and total offered resource-seconds $W(r) = \sum_{w} \left(\text{size}_w(r) \times \text{duration}_w\right)$, let $T_{100\%}(r) = W(r) / C_{\text{cluster}}(r)$ denote the ideal `1.0x` full-cluster service time required at continuous `100%` utilization:
 
@@ -193,7 +193,7 @@ $$\text{Sat}_{\text{window}}(r) = \frac{W(r)}{T_{\text{window}} \times C_{\text{
 | `cpu` | 128 cores | `0.10` core-h | `2.8s` | n/a ($T_{\text{test}}=0$) | 0.01% |
 | `memory` | 512 GiB | `0.39` GiB-h | `2.8s` | n/a ($T_{\text{test}}=0$) | 0.01% |
 
-#### Part 3 — Recommended `kueue-optimizer testrunner` Settings for `100%` Saturation in `5m` (`300s`) & `10m` (`600s`)
+#### Part 3 — `kueue-optimizer testrunner` Settings for `100%` Offered Saturation in `5m` (`300s`) & `10m` (`600s`)
 
 *(Ideal `1.0x` full-cluster service time $T_{100\%} = 11.0s$ is shorter than `5m` (`300s`); compressed `--speedup` targets are omitted to avoid slow-motion `< 1.0x` replays. Run at native speed with `--speedup 1`.)*
 

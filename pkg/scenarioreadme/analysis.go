@@ -41,6 +41,14 @@ func FormatSpeedupVal(val float64) string {
 	return strconv.FormatFloat(val, 'g', 3, 64)
 }
 
+// FormatSpeedupCap rounds a --speedup upper bound down so the printed value never exceeds the limit.
+func FormatSpeedupCap(val float64) string {
+	if val >= 10.0 {
+		return strconv.Itoa(int(math.Floor(val)))
+	}
+	return fmt.Sprintf("%.1f", math.Floor(val*10.0)/10.0)
+}
+
 // OfferedResourceSeconds computes total offered resource-seconds for workloadsSubset on resKey,
 // excluding unannotated long-running Deployments.
 func (a *ScenarioAnalysis) OfferedResourceSeconds(workloadsSubset []*ParsedWorkload, resKey string) float64 {
@@ -130,7 +138,99 @@ func (a *ScenarioAnalysis) BuildTargetWindowPlan(targetSec float64, targetLabel 
 		CompArrivalSec:  compArrivalSec,
 		RecDurationFlag: recDurationFlag,
 		Note:            note,
+		Fidelity:        a.ClassifySpeedupFidelity(speedup100),
 	}
+}
+
+// SpeedupFidelityLimits returns the largest --speedup that keeps this trace within the
+// trace-content limits in SPEEDUP.md, or nil when no workload has a finite positive duration.
+// Average arrival-rate limits apply only when TestLengthSec >= MinArrivalWindowForRateLimitsSec.
+func (a *ScenarioAnalysis) SpeedupFidelityLimits() *TraceSpeedupFidelityLimits {
+	var invSum float64
+	var durCount int
+	minDur := math.Inf(1)
+	for _, w := range a.UnadmittedWFs {
+		if (w.Kind == "Deployment" && !w.FoundDuration) || w.DurationSec <= 0.0 {
+			continue
+		}
+		invSum += 1.0 / w.DurationSec
+		durCount++
+		if w.DurationSec < minDur {
+			minDur = w.DurationSec
+		}
+	}
+	if durCount == 0 {
+		return nil
+	}
+	hmDur := float64(durCount) / invSum
+
+	var workloadsPerSec, podsPerSec *float64
+	if a.TestLengthSec >= MinArrivalWindowForRateLimitsSec {
+		wps := float64(len(a.UnadmittedWFs)) / a.TestLengthSec
+		totalPods := 0
+		for _, w := range a.UnadmittedWFs {
+			totalPods += w.TotalPods
+		}
+		pps := float64(totalPods) / a.TestLengthSec
+		workloadsPerSec = &wps
+		podsPerSec = &pps
+	}
+
+	tiers := make(map[string]SpeedupFidelityTierCap, len(SpeedupFidelityLimits))
+	for tier, lim := range SpeedupFidelityLimits {
+		caps := map[string]float64{
+			"harmonic-mean job duration": hmDur / lim.HMDurationSec,
+			"shortest job duration":      minDur / lim.MinDurationSec,
+		}
+		if workloadsPerSec != nil && *workloadsPerSec > 0.0 {
+			caps["workload arrival rate"] = lim.WorkloadsPerSec / *workloadsPerSec
+		}
+		if podsPerSec != nil && *podsPerSec > 0.0 {
+			caps["pod arrival rate"] = lim.PodsPerSec / *podsPerSec
+		}
+		binding := ""
+		bestCap := math.Inf(1)
+		for k, v := range caps {
+			if binding == "" || v < bestCap || (v == bestCap && k < binding) {
+				binding = k
+				bestCap = v
+			}
+		}
+		tiers[tier] = SpeedupFidelityTierCap{
+			MaxSpeedup: bestCap,
+			Binding:    binding,
+		}
+	}
+
+	return &TraceSpeedupFidelityLimits{
+		HMDurationSec:   hmDur,
+		MinDurationSec:  minDur,
+		WorkloadsPerSec: workloadsPerSec,
+		PodsPerSec:      podsPerSec,
+		Tiers:           tiers,
+	}
+}
+
+// ClassifySpeedupFidelity returns the SPEEDUP.md evaluation goal that speedup supports for this trace.
+// Compares against the same rounded-down cap printed in README tables (FormatSpeedupCap) so plan tags
+// and fidelity limits never disagree. Returns "" when speedup <= 1.0 or no workload has a finite duration.
+func (a *ScenarioAnalysis) ClassifySpeedupFidelity(speedup float64) string {
+	if speedup <= 1.0 {
+		return ""
+	}
+	limits := a.SpeedupFidelityLimits()
+	if limits == nil {
+		return ""
+	}
+	dgCap, _ := strconv.ParseFloat(FormatSpeedupCap(limits.Tiers["decision-grade"].MaxSpeedup), 64)
+	if speedup <= dgCap+1e-9 {
+		return "decision-grade"
+	}
+	scrCap, _ := strconv.ParseFloat(FormatSpeedupCap(limits.Tiers["screening"].MaxSpeedup), 64)
+	if speedup <= scrCap+1e-9 {
+		return "screening"
+	}
+	return "smoke-only"
 }
 
 func selectPrimaryResources(
