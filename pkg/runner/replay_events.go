@@ -624,7 +624,7 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 	if client.Clientset() != nil {
 		jobNames := schema.SortedKeys(ownedJobNames)
 		if len(jobNames) > 0 {
-			if err := schema.RunBounded(reqCtx, jobNames, min(16, len(jobNames)), func(c context.Context, jn string) error {
+			if err := schema.RunBounded(reqCtx, jobNames, min(8, len(jobNames)), func(c context.Context, jn string) error {
 				err := client.Clientset().BatchV1().Jobs(delEv.Namespace).Delete(ensureContext(c), jn, delOpts)
 				if err != nil && !k8sclient.IsStatusNotFound(err) {
 					return fmt.Errorf("Delete owned Job '%s/%s': %w", delEv.Namespace, jn, err)
@@ -636,7 +636,7 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 		}
 		rsNames := schema.SortedKeys(ownedRSNames)
 		if len(rsNames) > 0 {
-			if err := schema.RunBounded(reqCtx, rsNames, min(16, len(rsNames)), func(c context.Context, rsn string) error {
+			if err := schema.RunBounded(reqCtx, rsNames, min(8, len(rsNames)), func(c context.Context, rsn string) error {
 				err := client.Clientset().AppsV1().ReplicaSets(delEv.Namespace).Delete(ensureContext(c), rsn, delOpts)
 				if err != nil && !k8sclient.IsStatusNotFound(err) {
 					return fmt.Errorf("Delete owned ReplicaSet '%s/%s': %w", delEv.Namespace, rsn, err)
@@ -651,16 +651,26 @@ func DeleteWorkflowAndChildren(ctx context.Context, client *k8sclient.ChamberCli
 		if !skipPodList {
 			podList, listErr := client.Clientset().CoreV1().Pods(delEv.Namespace).List(reqCtx, podListOpts)
 			if listErr == nil && podList != nil {
-				var ownedPods []string
-				for i := range podList.Items {
-					pIt := &podList.Items[i]
-					if pIt.Name != "" && PodBelongsToWorkflow(pIt, delEv, ownedJobNames, ownedRSNames) {
-						ownedPods = append(ownedPods, pIt.Name)
+				collectOwnedPods := func(items []corev1.Pod) []string {
+					var matched []string
+					for i := range items {
+						pIt := &items[i]
+						if pIt.Name != "" && PodBelongsToWorkflow(pIt, delEv, ownedJobNames, ownedRSNames) {
+							matched = append(matched, pIt.Name)
+						}
+					}
+					return matched
+				}
+				ownedPods := collectOwnedPods(podList.Items)
+				// Under WorkloadIdentifierAnnotations, PodGroup members can carry pod-group-name only as an annotation.
+				if len(ownedPods) == 0 && delEv.ObjectKind == "PodGroup" && podListOpts.LabelSelector != "" {
+					if fallbackList, fbErr := client.Clientset().CoreV1().Pods(delEv.Namespace).List(reqCtx, metav1.ListOptions{}); fbErr == nil && fallbackList != nil {
+						ownedPods = collectOwnedPods(fallbackList.Items)
 					}
 				}
 				if len(ownedPods) > 0 {
 					podDelOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
-					if err := schema.RunBounded(reqCtx, ownedPods, min(16, len(ownedPods)), func(c context.Context, pn string) error {
+					if err := schema.RunBounded(reqCtx, ownedPods, min(8, len(ownedPods)), func(c context.Context, pn string) error {
 						err := client.Clientset().CoreV1().Pods(delEv.Namespace).Delete(ensureContext(c), pn, podDelOpts)
 						if err != nil && !k8sclient.IsStatusNotFound(err) {
 							return fmt.Errorf("Delete owned Pod '%s/%s': %w", delEv.Namespace, pn, err)

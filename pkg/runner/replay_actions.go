@@ -275,7 +275,7 @@ func (s *singleClusterReplayState) executeWorkflowDeletionBatch(ctx context.Cont
 	}
 
 	// Phase B (parallel network I/O).
-	if err := schema.RunBounded(ctx, workItems, min(16, len(workItems)), func(c context.Context, wi deleteWorkItem) error {
+	if err := schema.RunBounded(ctx, workItems, min(6, len(workItems)), func(c context.Context, wi deleteWorkItem) error {
 		if wi.isT0 {
 			for _, initWLN := range wi.initNames {
 				wlKey := [2]string{wi.delEv.Namespace, initWLN}

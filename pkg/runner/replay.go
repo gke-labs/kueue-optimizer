@@ -72,19 +72,28 @@ func (s *singleClusterReplayState) popDueDeletionBurst(
 
 	seenApplied := make(map[[2]string]bool)
 	seenInc := make(map[OwnerKey]bool)
-	seenLogical := make(map[OwnerKey]bool)
+	seenWholeLogical := make(map[OwnerKey]bool)
+	seenAnyLogical := make(map[OwnerKey]bool)
 	seenInitWL := make(map[[2]string]bool)
-	recordKeys := func(d ScheduledWorkflowDeletion) {
-		seenApplied[[2]string{d.Namespace, d.AppliedName}] = true
+	resolveLogical := func(d ScheduledWorkflowDeletion) (OwnerKey, bool) {
 		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
-		seenInc[inc] = true
 		logical := inc
 		if lk, ok := s.pgLogicalByMemberInc[inc]; ok {
 			logical = lk
 		} else if lk, ok := s.pgLogicalByMemberInc[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.AppliedName, IncarnationIndex: d.IncarnationIndex}]; ok {
 			logical = lk
 		}
-		seenLogical[logical] = true
+		return logical, logical != inc
+	}
+	recordKeys := func(d ScheduledWorkflowDeletion) {
+		seenApplied[[2]string{d.Namespace, d.AppliedName}] = true
+		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+		seenInc[inc] = true
+		logical, isPGMemberDel := resolveLogical(d)
+		seenAnyLogical[logical] = true
+		if !isPGMemberDel {
+			seenWholeLogical[logical] = true
+		}
 		for _, n := range d.InitialWorkloadNames {
 			seenInitWL[[2]string{d.Namespace, n}] = true
 		}
@@ -97,13 +106,15 @@ func (s *singleClusterReplayState) popDueDeletionBurst(
 			return true
 		}
 		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
-		if seenInc[inc] || seenLogical[inc] {
+		if seenInc[inc] {
 			return true
 		}
-		if lk, ok := s.pgLogicalByMemberInc[inc]; ok && seenLogical[lk] {
-			return true
-		}
-		if lk, ok := s.pgLogicalByMemberInc[OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.AppliedName, IncarnationIndex: d.IncarnationIndex}]; ok && seenLogical[lk] {
+		logical, isPGMemberDel := resolveLogical(d)
+		if isPGMemberDel {
+			if seenWholeLogical[logical] {
+				return true
+			}
+		} else if seenAnyLogical[logical] || seenWholeLogical[inc] {
 			return true
 		}
 		for _, n := range d.InitialWorkloadNames {

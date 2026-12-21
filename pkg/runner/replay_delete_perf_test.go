@@ -169,7 +169,19 @@ func TestDeleteWorkflowAndChildrenLabelSelectorsAndParallelDeletes(t *testing.T)
 					}},
 				})
 			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
-				_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+				if r.URL.Query().Get("labelSelector") == "kueue.x-k8s.io/pod-group-name=pg-1" {
+					_ = json.NewEncoder(w).Encode(&corev1.PodList{
+						Items: []corev1.Pod{{
+							ObjectMeta: metav1.ObjectMeta{
+								Name:      "pg-1-member-0",
+								Namespace: "ns1",
+								Labels:    map[string]string{"kueue.x-k8s.io/pod-group-name": "pg-1"},
+							},
+						}},
+					})
+				} else {
+					_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+				}
 			default:
 				_, _ = w.Write([]byte(`{}`))
 			}
@@ -339,5 +351,114 @@ func TestExecuteWorkflowDeletionBatchRunsIndependentDeletesInParallel(t *testing
 	}
 	if got := peak.Load(); got < 2 {
 		t.Fatalf("expected parallel workflow deletions (peak >= 2), got %d", got)
+	}
+}
+
+func TestDeleteWorkflowAndChildrenPodGroupAnnotationOnlyFallback(t *testing.T) {
+	var mu sync.Mutex
+	var podListSelectors []string
+	var deletedPods []string
+
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods"):
+			sel := r.URL.Query().Get("labelSelector")
+			mu.Lock()
+			podListSelectors = append(podListSelectors, sel)
+			mu.Unlock()
+			if sel != "" {
+				// Return empty for label-filtered LIST so fallback unfiltered LIST is triggered.
+				_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(&corev1.PodList{
+				Items: []corev1.Pod{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:        "pg-annot-member-0",
+							Namespace:   "ns1",
+							Annotations: map[string]string{"kueue.x-k8s.io/pod-group-name": "pg-annot"},
+						},
+					},
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:        "other-pod",
+							Namespace:   "ns1",
+							Annotations: map[string]string{"kueue.x-k8s.io/pod-group-name": "pg-other"},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/pods/"):
+			name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			mu.Lock()
+			deletedPods = append(deletedPods, name)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		case r.Method == http.MethodDelete:
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	err := DeleteWorkflowAndChildren(context.Background(), client, ScheduledWorkflowDeletion{
+		Namespace:          "ns1",
+		ObjectKind:         "PodGroup",
+		ManifestKind:       "Pod",
+		ManifestAPIVersion: "v1",
+		AppliedName:        "pg-annot",
+	}, false)
+	if err != nil {
+		t.Fatalf("DeleteWorkflowAndChildren: %v", err)
+	}
+	if len(podListSelectors) != 2 || podListSelectors[0] != "kueue.x-k8s.io/pod-group-name=pg-annot" || podListSelectors[1] != "" {
+		t.Fatalf("podListSelectors = %v, want [kueue.x-k8s.io/pod-group-name=pg-annot \"\"]", podListSelectors)
+	}
+	wantDeleted := []string{"pg-annot", "pg-annot-member-0"}
+	if len(deletedPods) != len(wantDeleted) {
+		t.Fatalf("deletedPods = %v, want containing %v", deletedPods, wantDeleted)
+	}
+	deletedSet := make(map[string]bool)
+	for _, p := range deletedPods {
+		deletedSet[p] = true
+	}
+	for _, want := range wantDeleted {
+		if !deletedSet[want] {
+			t.Fatalf("expected deletedPods %v to include %q", deletedPods, want)
+		}
+	}
+	if deletedSet["other-pod"] {
+		t.Fatalf("unexpected deletion of unrelated pod in %v", deletedPods)
+	}
+}
+
+func TestPopDueDeletionBurstBatchesDistinctPodGroupMembers(t *testing.T) {
+	mgr := newReplayTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+	s := newSingleClusterReplayState(mgr, &ScenarioBundle{WorkloadNamespaces: []string{"ns1"}}, ReplayOptions{Speedup: 1})
+	logical := OwnerKey{Namespace: "ns1", Kind: "PodGroup", Name: "pg-1", IncarnationIndex: 0}
+	m1 := OwnerKey{Namespace: "ns1", Kind: "Pod", Name: "pg-1-m1", IncarnationIndex: 0}
+	m2 := OwnerKey{Namespace: "ns1", Kind: "Pod", Name: "pg-1-m2", IncarnationIndex: 0}
+	s.pgLogicalByMemberInc[m1] = logical
+	s.pgLogicalByMemberInc[m2] = logical
+
+	d1 := ScheduledWorkflowDeletion{Seq: 1, Namespace: "ns1", ObjectKind: "Pod", ManifestKind: "Pod", Name: "pg-1-m1", AppliedName: "pg-1-m1", TargetWallOffsetSec: -1.0, DeleteReason: "cancelled"}
+	d2 := ScheduledWorkflowDeletion{Seq: 2, Namespace: "ns1", ObjectKind: "Pod", ManifestKind: "Pod", Name: "pg-1-m2", AppliedName: "pg-1-m2", TargetWallOffsetSec: -1.0, DeleteReason: "cancelled"}
+	dWhole := ScheduledWorkflowDeletion{Seq: 3, Namespace: "ns1", ObjectKind: "PodGroup", ManifestKind: "Pod", Name: "pg-1", AppliedName: "pg-1", TargetWallOffsetSec: -1.0, DeleteReason: "cancelled"}
+
+	s.delHeap.PushItem(d1)
+	s.delHeap.PushItem(d2)
+	s.delHeap.PushItem(dWhole)
+
+	batch := s.popDueDeletionBurst(0, 0, true, -1, nil)
+	if len(batch) != 2 {
+		t.Fatalf("expected 2 distinct member deletions in burst (whole PodGroup excluded), got %d: %+v", len(batch), batch)
+	}
+	if s.delHeap.Len() != 1 || s.delHeap.Peek().AppliedName != "pg-1" {
+		t.Fatalf("expected whole PodGroup deletion to remain in delHeap, got %+v", s.delHeap.Items())
 	}
 }
