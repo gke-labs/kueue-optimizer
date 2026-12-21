@@ -189,11 +189,10 @@ func ResolveAndValidateDictionaryPath(dictionaryFile, outputDir string) (string,
 	return dictPath, nil
 }
 
-// MultiKueueClusterDictionaryPath derives a per-cluster dictionary path next to baseDictionary.
-func MultiKueueClusterDictionaryPath(baseDictionary, clusterKey string) (string, error) {
-	rawBase := strings.TrimSpace(baseDictionary)
+func deriveMultiKueueSuffixedPath(basePath, baseLabel, clusterKey string) (string, error) {
+	rawBase := strings.TrimSpace(basePath)
 	if rawBase == "" {
-		return "", errors.New("base_dictionary must not be empty")
+		return "", fmt.Errorf("%s must not be empty", baseLabel)
 	}
 	cleanKey := strings.TrimSpace(clusterKey)
 	if cleanKey == "" {
@@ -207,6 +206,16 @@ func MultiKueueClusterDictionaryPath(baseDictionary, clusterKey string) (string,
 	base := filepath.Base(resolved)
 	stem := strings.TrimSuffix(base, ext)
 	return filepath.Join(filepath.Dir(resolved), fmt.Sprintf("%s.%s%s", stem, cleanKey, ext)), nil
+}
+
+// MultiKueueClusterDictionaryPath derives a per-cluster dictionary path next to baseDictionary.
+func MultiKueueClusterDictionaryPath(baseDictionary, clusterKey string) (string, error) {
+	return deriveMultiKueueSuffixedPath(baseDictionary, "base_dictionary", clusterKey)
+}
+
+// MultiKueueClusterLeakReportPath derives a per-cluster anonymization leak-report path next to baseLeakReport.
+func MultiKueueClusterLeakReportPath(baseLeakReport, clusterKey string) (string, error) {
+	return deriveMultiKueueSuffixedPath(baseLeakReport, "base_leak_report", clusterKey)
 }
 
 // StartClusterScraper clears stale trace files in OutputDir and starts one cluster-scraper subprocess.
@@ -280,6 +289,10 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 		args = append(args, "--dictionary-file", dictPath)
 	}
 	if lr := strings.TrimSpace(opts.LeakReportFile); lr != "" {
+		if err := os.MkdirAll(filepath.Dir(lr), 0o755); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(lr)
 		args = append(args, "--leak-report-file", lr)
 	}
 

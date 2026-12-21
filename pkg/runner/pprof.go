@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -375,6 +374,3 @@ func (h *PprofCaptureHandle) Finish(waitGrace time.Duration) []PprofCaptureSumma
 	}
 	return res
 }
-
-// Unused import guard for k8sclient if refactored.
-var _ = (*k8sclient.ServicePortForward)(nil)

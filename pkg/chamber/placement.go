@@ -17,7 +17,6 @@ package chamber
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -158,7 +157,6 @@ func CheckChamberPodPlacement(ctx context.Context, host *k8sclient.HostClient, c
 		}
 		if len(otherSet) > 0 {
 			rep.CoLocatedOtherChamber = schema.SortedKeys(otherSet)
-			slices.Sort(rep.CoLocatedOtherChamber)
 			label := "kueue-controller-manager"
 			if rep.SinglePod {
 				label = "single-pod chamber"

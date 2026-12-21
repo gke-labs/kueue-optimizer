@@ -238,6 +238,23 @@ func filterUnstructuredCQAdmissionChecks(doc *unstructured.Unstructured, cqSpec 
 	}
 }
 
+// migrateLegacyCQFlavorFungibility upgrades legacy Kueue v1beta1 flavorFungibility
+// enum values (Borrow, Preempt — defaulted server-side in Kueue <= 0.14) to the
+// v1beta2 equivalent MayStopSearch, matching upstream Convert_v1beta1_ClusterQueueSpec_To_v1beta2_ClusterQueueSpec.
+func migrateLegacyCQFlavorFungibility(cqSpec map[string]any) {
+	ff := schema.AsMap(cqSpec["flavorFungibility"])
+	if ff == nil {
+		return
+	}
+	for _, field := range []string{"whenCanBorrow", "whenCanPreempt"} {
+		switch strings.TrimSpace(schema.FormatScalar(ff[field])) {
+		case "Borrow", "Preempt":
+			ff[field] = string(kueuev1beta2.MayStopSearch)
+		}
+	}
+	cqSpec["flavorFungibility"] = ff
+}
+
 func prepareKueueOrNSDoc(
 	obj *unstructured.Unstructured,
 	overrideNamespace string,
@@ -281,6 +298,7 @@ func prepareKueueOrNSDoc(
 		}
 		delete(cqSpec, "cohort")
 		migrateLegacyCQAdmissionChecks(cqSpec)
+		migrateLegacyCQFlavorFungibility(cqSpec)
 		if allowedAdmissionChecks != nil || !preserveMultiKueue {
 			filterUnstructuredCQAdmissionChecks(doc, cqSpec, allowedAdmissionChecks)
 		}

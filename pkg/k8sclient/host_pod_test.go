@@ -156,6 +156,9 @@ func TestEnsureTestrunnerRBAC(t *testing.T) {
 		hasPatch := false
 		for _, r := range wRole.Rules {
 			if slices.Contains(r.Resources, "deployments") && slices.Contains(r.Verbs, "patch") {
+				if !slices.Equal(r.ResourceNames, []string{"kwok-kube-apiserver"}) {
+					t.Fatalf("worker %s deployments/patch must be scoped to kwok-kube-apiserver, got %v", wNS, r.ResourceNames)
+				}
 				hasPatch = true
 			}
 		}

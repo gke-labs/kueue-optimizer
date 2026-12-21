@@ -134,9 +134,26 @@ func TestRunSingleChamberReportSeparatesAdvisoryWarningsFromReportWarnings(t *te
 			{Metric: map[string]string{"__name__": "go_gc_duration_seconds_count", "component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 99, Value: "1"}},
 		},
 		endInstant: []Series{
-			{Metric: map[string]string{"__name__": "go_gc_duration_seconds_sum", "component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 200, Value: "0.01153"}},
-			{Metric: map[string]string{"__name__": "go_gc_duration_seconds_count", "component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 200, Value: "2"}},
+			// 5 replay GC cycles averaging 10.0ms/cycle (> 2.0ms and >= gcSTWMinCyclesForWarn).
+			{Metric: map[string]string{"__name__": "go_gc_duration_seconds_sum", "component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 200, Value: "0.051"}},
+			{Metric: map[string]string{"__name__": "go_gc_duration_seconds_count", "component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 200, Value: "6"}},
 		},
+	}
+
+	// Single noisy GC cycle (< gcSTWMinCyclesForWarn) must not emit an elevated STW warning.
+	singleCycleDiag := ComputeControlPlaneDiagnostics(
+		map[string][]Series{
+			"go_gc_duration_seconds_sum":   {{Metric: map[string]string{"component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 99, Value: "0.001"}}},
+			"go_gc_duration_seconds_count": {{Metric: map[string]string{"component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 99, Value: "1"}}},
+		},
+		map[string][]Series{
+			"go_gc_duration_seconds_sum":   {{Metric: map[string]string{"component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 200, Value: "0.01153"}}},
+			"go_gc_duration_seconds_count": {{Metric: map[string]string{"component": "kueue-controller-manager"}, Value: &SamplePair{Timestamp: 200, Value: "2"}}},
+		},
+		100.0, 0, 0, 1.0,
+	)
+	if len(singleCycleDiag.Warnings) != 0 {
+		t.Errorf("expected single-cycle GC pause not to warn (< %d cycles), got %v", gcSTWMinCyclesForWarn, singleCycleDiag.Warnings)
 	}
 
 	placementWarn := `Host-node co-location in chamber 'kueue-optimizer-e2e-st02': kueue-controller-manager and kwok-kube-apiserver share node "kind-control-plane" (may skew GC pauses and replay CPU).`

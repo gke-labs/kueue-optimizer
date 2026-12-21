@@ -35,8 +35,10 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -109,7 +111,9 @@ func randomPodSuffix() string {
 
 // buildInClusterTestrunnerPod builds a Restricted-PSS Pod whose initContainer waits for
 // /workspace/test-upload-complete in ephemeral container temporary storage (emptyDir: {}, never a PVC).
-func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile string) *corev1.Pod {
+// When targetArch is non-empty, kubernetes.io/arch is pinned so the Pod lands on a node matching
+// the staged static Linux binary on mixed-architecture clusters.
+func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile, targetArch string) *corev1.Pod {
 	if strings.TrimSpace(runnerImage) == "" {
 		runnerImage = DefaultInClusterRunnerImage
 	}
@@ -126,6 +130,11 @@ func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile strin
 		Capabilities: &corev1.Capabilities{
 			Drop: []corev1.Capability{"ALL"},
 		},
+	}
+
+	var nodeSelector map[string]string
+	if arch := strings.TrimSpace(targetArch); arch != "" {
+		nodeSelector = map[string]string{"kubernetes.io/arch": arch}
 	}
 
 	return &corev1.Pod{
@@ -146,6 +155,7 @@ func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile strin
 			ServiceAccountName:            inClusterServiceAccountName,
 			AutomountServiceAccountToken:  ptr.To(true),
 			TerminationGracePeriodSeconds: ptr.To(int64(20)),
+			NodeSelector:                  nodeSelector,
 			Affinity: &corev1.Affinity{
 				PodAntiAffinity: &corev1.PodAntiAffinity{
 					PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{
@@ -182,7 +192,9 @@ func buildInClusterTestrunnerPod(ns, podName, runnerImage, resourceProfile strin
 					Command: []string{
 						"/bin/sh",
 						"-c",
-						fmt.Sprintf("until [ -f %s/%s ]; do sleep 1; done", inClusterWorkspaceDir, inClusterUploadDoneFile),
+						// Sleep briefly after observing the upload marker so the exec process that created it
+						// exits cleanly before PID 1 exits and the container runtime SIGKILLs the PID namespace.
+						fmt.Sprintf("until [ -f %s/%s ]; do sleep 1; done; sleep 1", inClusterWorkspaceDir, inClusterUploadDoneFile),
 					},
 					SecurityContext: restrictedContainerSC.DeepCopy(),
 					Resources: corev1.ResourceRequirements{
@@ -403,16 +415,55 @@ func uploadStagedEntriesToPod(
 }
 
 func uploadMarkerFileToPod(ctx context.Context, host *k8sclient.HostClient, ns, podName, container, destDir, filename string) error {
-	var buf bytes.Buffer
-	entry := tarStagingEntry{
-		TarPath: filename,
-		Data:    []byte("ok\n"),
-		Mode:    0o644,
+	target := path.Join(destDir, filename)
+	var errBuf bytes.Buffer
+	// Write via atomic rename with no stdin stream so exec exits immediately without waiting on tar EOF.
+	err := host.ExecInPodStream(
+		ctx, ns, podName, container,
+		[]string{"/bin/sh", "-c", `tmp="$1.tmp.$$"; : > "$tmp" && mv -f "$tmp" "$1"`, "_", target},
+		nil, io.Discard, &errBuf,
+	)
+	if err != nil {
+		if msg := strings.TrimSpace(errBuf.String()); msg != "" {
+			return fmt.Errorf("create marker %s in %s/%s (%s): %w: %s", target, ns, podName, container, err, msg)
+		}
+		return fmt.Errorf("create marker %s in %s/%s (%s): %w", target, ns, podName, container, err)
 	}
-	if err := writeTarEntries(&buf, []tarStagingEntry{entry}, nil, false); err != nil {
-		return err
+	return nil
+}
+
+// initContainerSucceededAfterMarkerUpload reports whether stage-files has already terminated
+// with exit code 0 (proving it observed /workspace/test-upload-complete even if PID 1 exiting
+// sent SIGKILL / exit 137 to the marker-creation exec session during container teardown).
+func initContainerSucceededAfterMarkerUpload(ctx context.Context, host *k8sclient.HostClient, ns, podName string, timeout time.Duration) bool {
+	if host == nil {
+		return false
 	}
-	return host.UploadTarToPod(ctx, ns, podName, container, destDir, &buf, false)
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		pod, err := host.GetPod(checkCtx, ns, podName)
+		cancel()
+		if err == nil && pod != nil {
+			for _, cs := range pod.Status.InitContainerStatuses {
+				if cs.Name != inClusterInitContainerName {
+					continue
+				}
+				if cs.State.Terminated != nil {
+					return cs.State.Terminated.ExitCode == 0
+				}
+			}
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return false
+		}
+		if err := schema.SleepContext(ctx, 200*time.Millisecond); err != nil {
+			return false
+		}
+	}
 }
 
 func extractDownloadedArtifacts(tarStream io.Reader, gzipped bool, spec artifactDownloadSpec) error {
@@ -450,14 +501,14 @@ func extractDownloadedArtifacts(tarStream io.Reader, gzipped bool, spec artifact
 		if err != nil {
 			return fmt.Errorf("read downloaded artifact tar: %w", err)
 		}
-		clean := path.Clean(strings.TrimLeft(hdr.Name, "./"))
-		if clean == "" || clean == "." || strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
+		clean := path.Clean(hdr.Name)
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
 			continue
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		if clean == ".run-complete" {
+		if clean == ".run-complete" || clean == ".exit-code" {
 			continue
 		}
 
@@ -491,12 +542,26 @@ func extractDownloadedArtifacts(tarStream io.Reader, gzipped bool, spec artifact
 				return err
 			}
 			dstPath = filepath.Join(absRoot, filepath.FromSlash(rel))
-		case clean == "leak-report.txt" && strings.TrimSpace(spec.ScrapeLeakReportFile) != "":
+		case !spec.IsMultiKueue && clean == "leak-report.txt" && strings.TrimSpace(spec.ScrapeLeakReportFile) != "":
 			absPath, err := filepath.Abs(spec.ScrapeLeakReportFile)
 			if err != nil {
 				return err
 			}
 			dstPath = absPath
+		case spec.IsMultiKueue && strings.HasPrefix(clean, "leak-reports/") && strings.TrimSpace(spec.ScrapeLeakReportFile) != "":
+			base := path.Base(clean)
+			if !strings.HasPrefix(base, "leak-report.") {
+				continue
+			}
+			clusterKey := strings.TrimPrefix(base, "leak-report.")
+			if clusterKey == "" {
+				continue
+			}
+			derived, err := MultiKueueClusterLeakReportPath(spec.ScrapeLeakReportFile, clusterKey)
+			if err != nil {
+				return err
+			}
+			dstPath = derived
 		case strings.HasPrefix(clean, "dict/") && strings.TrimSpace(spec.ScrapeDictionaryFile) != "":
 			base := path.Base(clean)
 			fileMode = 0o600
@@ -743,7 +808,7 @@ func resolveHostExecutableAndScraper(
 	opts TestrunnerOptions,
 	rootDir string,
 	out io.Writer,
-) (cliBin, scraperBin string, cleanup func(), err error) {
+) (cliBin, scraperBin, targetArch string, cleanup func(), err error) {
 	var cleanups []func()
 	cleanupAll := func() {
 		for i := len(cleanups) - 1; i >= 0; i-- {
@@ -751,9 +816,9 @@ func resolveHostExecutableAndScraper(
 		}
 	}
 
-	targetArch, err := host.GetClusterNodeArch(ctx)
+	targetArch, err = host.GetClusterNodeArch(ctx)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("detect host cluster node architecture: %w", err)
+		return "", "", "", nil, fmt.Errorf("detect host cluster node architecture: %w", err)
 	}
 	exePath, _ := os.Executable()
 	if eval, evalErr := filepath.EvalSymlinks(exePath); evalErr == nil && eval != "" {
@@ -761,7 +826,7 @@ func resolveHostExecutableAndScraper(
 	}
 	cliBin, cliCleanup, err := prepareStaticLinuxBinary(ctx, "kueue-optimizer", exePath, targetArch, rootDir, "./cmd/kueue-optimizer", out)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", "", nil, err
 	}
 	cleanups = append(cleanups, cliCleanup)
 
@@ -769,7 +834,7 @@ func resolveHostExecutableAndScraper(
 		resolvedScraper, sErr := ResolveScraperBinary(opts.ScraperBin)
 		if sErr != nil {
 			cleanupAll()
-			return "", "", nil, sErr
+			return "", "", "", nil, sErr
 		}
 		scraperModDir := ""
 		if strings.TrimSpace(rootDir) != "" {
@@ -778,21 +843,28 @@ func resolveHostExecutableAndScraper(
 		scraperBin, sCleanup, sErr := prepareStaticLinuxBinary(ctx, "cluster-scraper", resolvedScraper, targetArch, scraperModDir, ".", out)
 		if sErr != nil {
 			cleanupAll()
-			return "", "", nil, sErr
+			return "", "", "", nil, sErr
 		}
 		cleanups = append(cleanups, sCleanup)
-		return cliBin, scraperBin, cleanupAll, nil
+		return cliBin, scraperBin, targetArch, cleanupAll, nil
 	}
 
-	return cliBin, "", cleanupAll, nil
+	return cliBin, "", targetArch, cleanupAll, nil
 }
 
-func findFreshRunningSinglePodChamber(ctx context.Context, host *k8sclient.HostClient, ns string) (podName, nodeName string, found bool) {
+type singlePodRunnerTarget struct {
+	PodName         string
+	NodeName        string
+	PodUID          types.UID
+	InitialRestarts int32
+}
+
+func findFreshRunningSinglePodChamber(ctx context.Context, host *k8sclient.HostClient, ns string) (singlePodRunnerTarget, bool) {
 	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	podList, err := host.ListPods(listCtx, ns, "app.kubernetes.io/component=chamber")
 	cancel()
 	if err != nil || podList == nil {
-		return "", "", false
+		return singlePodRunnerTarget{}, false
 	}
 	for i := range podList.Items {
 		pod := &podList.Items[i]
@@ -801,46 +873,75 @@ func findFreshRunningSinglePodChamber(ctx context.Context, host *k8sclient.HostC
 		}
 		for _, cs := range pod.Status.ContainerStatuses {
 			if cs.Name == inClusterMainContainerName && cs.State.Running != nil {
-				// Confirm the in-pod testrunner container has not already executed a prior run
+				// Confirm the in-pod testrunner container has not already started a prior run
 				// (e.g. under --skip-chamber-deploy reuse, fall back to a fresh ephemeral Pod).
 				checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
 				alreadyRanErr := host.ExecInPodStream(
 					checkCtx, ns, pod.Name, inClusterMainContainerName,
-					[]string{"test", "-f", inClusterWorkspaceDir + "/out/.exit-code"},
+					[]string{"/bin/sh", "-c", "test -f " + inClusterWorkspaceDir + "/.testrunner-started -o -f " + inClusterWorkspaceDir + "/out/.exit-code"},
 					nil, io.Discard, io.Discard,
 				)
 				checkCancel()
 				if alreadyRanErr != nil {
-					return pod.Name, pod.Spec.NodeName, true
+					return singlePodRunnerTarget{
+						PodName:         pod.Name,
+						NodeName:        pod.Spec.NodeName,
+						PodUID:          pod.UID,
+						InitialRestarts: cs.RestartCount,
+					}, true
 				}
 			}
 		}
 	}
-	return "", "", false
+	return singlePodRunnerTarget{}, false
 }
 
-func runInClusterSinglePodContainer(
+// inClusterWaitBudget computes the maximum wall-clock duration the host waits for an in-cluster
+// runner container after a log-stream drop, derived from the planned replay duration plus headroom.
+func inClusterWaitBudget(plannedReplaySec *float64, rawDuration string) time.Duration {
+	var replaySec float64
+	if plannedReplaySec != nil && *plannedReplaySec > 0 {
+		replaySec = *plannedReplaySec
+	}
+	if strings.TrimSpace(rawDuration) != "" {
+		if parsed, err := parseDurationFlag(rawDuration, "--duration", 0, false); err == nil && parsed > 0 {
+			replaySec = parsed
+		}
+	}
+	if replaySec <= 0 {
+		replaySec = 15 * 60
+	}
+	budget := time.Duration(replaySec*float64(time.Second)) + 15*time.Minute
+	if budget < 20*time.Minute {
+		budget = 20 * time.Minute
+	}
+	return budget
+}
+
+// stopSinglePodInClusterWorker sends SIGTERM to the running in-cluster worker process inside
+// a single-pod chamber's testrunner container (used on Ctrl-C so --no-cleanup does not leave
+// the replay running in the background).
+func stopSinglePodInClusterWorker(host *k8sclient.HostClient, podNamespace, podName string) {
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopCancel()
+	_ = host.ExecInPodStream(
+		stopCtx, podNamespace, podName, inClusterMainContainerName,
+		[]string{
+			"/bin/sh", "-c",
+			`for p in /proc/[0-9]*; do if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q -- '--in-cluster-worker'; then kill -TERM "${p#/proc/}" 2>/dev/null || true; fi; done`,
+		},
+		nil, io.Discard, io.Discard,
+	)
+}
+
+func makeInClusterDownloadFunc(
 	ctx context.Context,
 	host *k8sclient.HostClient,
-	podNamespace, podName, nodeName string,
-	entries []tarStagingEntry,
-	extraDirs []string,
-	waitForDownload bool,
+	podNamespace, podName string,
 	downloadSpec artifactDownloadSpec,
-	out, errOut io.Writer,
-) (int, error) {
-	if out != nil {
-		fmt.Fprintf(out, "==> Running in-cluster testrunner inside single-pod chamber %s/%s (node=%s, loopback 127.0.0.1)...\n", podNamespace, podName, nodeName)
-		fmt.Fprintf(out, "==> Uploading %d staged file(s) to %s/%s:%s and signalling '%s'...\n", len(entries), podNamespace, podName, inClusterWorkspaceDir, inClusterUploadDoneFile)
-	}
-	if err := uploadStagedEntriesToPod(ctx, host, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir, entries, extraDirs, true); err != nil {
-		return 1, err
-	}
-	if err := uploadMarkerFileToPod(ctx, host, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir, inClusterUploadDoneFile); err != nil {
-		return 1, fmt.Errorf("upload %s marker: %w", inClusterUploadDoneFile, err)
-	}
-
-	downloadArtifacts := func() error {
+	out io.Writer,
+) func() error {
+	return func() error {
 		dlCtx, dlCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
 		defer dlCancel()
 		if out != nil {
@@ -857,6 +958,7 @@ func runInClusterSinglePodContainer(
 		_ = pw.CloseWithError(dlErr)
 		extractErr := <-extractErrCh
 
+		// Always signal test-download-complete so the worker finishes promptly even if extraction failed.
 		_ = uploadMarkerFileToPod(dlCtx, host, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir, inClusterDownloadDoneFile)
 
 		if dlErr != nil {
@@ -864,6 +966,28 @@ func runInClusterSinglePodContainer(
 		}
 		return extractErr
 	}
+}
+
+// waitForInClusterRunnerCompletion streams logs from the in-cluster testrunner container,
+// handles artifact download sentinels, re-attaches logs on transient drops bounded by waitBudget,
+// and detects Pod deletion, UID replacement, or container restarts immediately.
+func waitForInClusterRunnerCompletion(
+	ctx context.Context,
+	host *k8sclient.HostClient,
+	podNamespace, podName string,
+	singlePod bool,
+	initialUID types.UID,
+	initialRestarts int32,
+	waitBudget time.Duration,
+	waitForDownload bool,
+	downloadArtifacts func() error,
+	onCancel func(),
+	out, errOut io.Writer,
+) (int, error) {
+	if waitBudget <= 0 {
+		waitBudget = 20 * time.Minute
+	}
+	deadline := time.Now().Add(waitBudget)
 
 	readExitCodeFile := func(checkCtx context.Context) (int, bool) {
 		var buf bytes.Buffer
@@ -879,75 +1003,256 @@ func runInClusterSinglePodContainer(
 	}
 
 	sentinelWriter := newArtifactSentinelWriter(out, inClusterArtifactsSentinel)
-	logCtx, logCancel := context.WithCancel(ctx)
-	defer logCancel()
-	logDone := make(chan error, 1)
-	go func() {
-		err := host.StreamPodLogs(logCtx, podNamespace, podName, inClusterMainContainerName, sentinelWriter)
-		sentinelWriter.Flush()
-		logDone <- err
-	}()
-
-	var downloadErr error
-	downloaded := false
+	var (
+		downloaded  bool
+		downloadErr error
+		sinceTime   *metav1.Time
+	)
 
 	for {
-		var readyCh <-chan struct{}
-		if waitForDownload && !downloaded {
-			readyCh = sentinelWriter.Ready()
-		}
-		select {
-		case <-readyCh:
-			downloaded = true
-			downloadErr = downloadArtifacts()
-		case <-sentinelWriter.Exited():
-			code, _ := sentinelWriter.ExitCode()
-			logCancel()
-			<-logDone
-			if downloadErr != nil {
-				return 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr)
+		if ctx.Err() != nil {
+			if onCancel != nil {
+				onCancel()
 			}
-			return code, nil
-		case streamErr := <-logDone:
-			if ctx.Err() != nil {
+			return 130, nil
+		}
+		if time.Now().After(deadline) {
+			if onCancel != nil {
+				onCancel()
+			}
+			return 1, fmt.Errorf("timed out after %s waiting for in-cluster testrunner completion in %s/%s", waitBudget.Round(time.Second), podNamespace, podName)
+		}
+
+		streamSince := sinceTime
+		exitedEarly, earlyCode, earlyErr, streamErr := func() (done bool, exitCode int, retErr error, sErr error) {
+			logCtx, logCancel := context.WithCancel(ctx)
+			defer logCancel()
+			logDone := make(chan error, 1)
+			go func() {
+				err := host.StreamPodLogsSince(logCtx, podNamespace, podName, inClusterMainContainerName, streamSince, sentinelWriter)
+				sentinelWriter.Flush()
+				logDone <- err
+			}()
+
+			for {
+				var readyCh <-chan struct{}
+				if waitForDownload && !downloaded {
+					readyCh = sentinelWriter.Ready()
+				}
+				var exitCh <-chan struct{}
+				if singlePod {
+					exitCh = sentinelWriter.Exited()
+				}
+				select {
+				case <-readyCh:
+					downloaded = true
+					downloadErr = downloadArtifacts()
+				case <-exitCh:
+					code, _ := sentinelWriter.ExitCode()
+					logCancel()
+					<-logDone
+					if downloadErr != nil {
+						return true, 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr), nil
+					}
+					return true, code, nil, nil
+				case sErr = <-logDone:
+					return false, 0, nil, sErr
+				case <-ctx.Done():
+					logCancel()
+					<-logDone
+					if onCancel != nil {
+						onCancel()
+					}
+					return true, 130, nil, nil
+				}
+			}
+		}()
+		if exitedEarly {
+			return earlyCode, earlyErr
+		}
+
+		if ctx.Err() != nil {
+			if onCancel != nil {
+				onCancel()
+			}
+			return 130, nil
+		}
+
+		// Inspect Pod existence, UID, and container status before deciding whether to re-attach.
+		checkCtx, checkCancel := context.WithTimeout(ctx, 15*time.Second)
+		podObj, gErr := host.GetPod(checkCtx, podNamespace, podName)
+		if gErr != nil {
+			checkCancel()
+			if apierrors.IsNotFound(gErr) {
+				return 1, fmt.Errorf("in-cluster testrunner pod %s/%s disappeared before completion", podNamespace, podName)
+			}
+			if time.Now().After(deadline) {
+				return 1, fmt.Errorf("timed out checking pod %s/%s after log stream drop: %w", podNamespace, podName, gErr)
+			}
+			if errOut != nil {
+				fmt.Fprintf(errOut, "WARNING: log stream dropped and pod check failed (%v); retrying...\n", gErr)
+			}
+			if err := schema.SleepContext(ctx, 2*time.Second); err != nil {
+				if onCancel != nil {
+					onCancel()
+				}
 				return 130, nil
 			}
-			if streamErr != nil && errOut != nil {
-				fmt.Fprintf(errOut, "WARNING: single-pod log stream ended early: %v\n", streamErr)
+			continue
+		}
+		if podObj == nil {
+			checkCancel()
+			return 1, fmt.Errorf("in-cluster testrunner pod %s/%s no longer exists", podNamespace, podName)
+		}
+		if initialUID != "" && podObj.UID != initialUID {
+			checkCancel()
+			return 1, fmt.Errorf("in-cluster testrunner pod %s/%s was replaced (UID changed from %s to %s)", podNamespace, podName, initialUID, podObj.UID)
+		}
+
+		var mainCS *corev1.ContainerStatus
+		for i := range podObj.Status.ContainerStatuses {
+			if podObj.Status.ContainerStatuses[i].Name == inClusterMainContainerName {
+				mainCS = &podObj.Status.ContainerStatuses[i]
+				break
 			}
-			// Fallback polling if log stream dropped before worker exited.
-			pollDeadline := time.Now().Add(45 * time.Minute)
-			for time.Now().Before(pollDeadline) {
-				if ctx.Err() != nil {
-					return 130, nil
+		}
+
+		if !singlePod {
+			if mainCS != nil && mainCS.State.Terminated != nil {
+				checkCancel()
+				if downloadErr != nil {
+					return 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr)
 				}
-				cCtx, cCancel := context.WithTimeout(ctx, 10*time.Second)
-				if waitForDownload && !downloaded {
-					if execErr := host.ExecInPodStream(cCtx, podNamespace, podName, inClusterMainContainerName,
-						[]string{"test", "-f", inClusterWorkspaceDir + "/" + inClusterRunDoneRelPath}, nil, io.Discard, io.Discard); execErr == nil {
-						downloaded = true
-						downloadErr = downloadArtifacts()
-					}
+				term := mainCS.State.Terminated
+				if term.ExitCode != 0 && term.Reason != "" && term.Reason != "Error" && errOut != nil {
+					fmt.Fprintf(errOut, "ERROR: in-cluster testrunner container terminated (%s: %s)\n", term.Reason, term.Message)
 				}
-				if code, ok := readExitCodeFile(cCtx); ok {
-					cCancel()
+				return int(term.ExitCode), nil
+			}
+			if podObj.Status.Phase == corev1.PodFailed || podObj.Status.Phase == corev1.PodSucceeded {
+				checkCancel()
+				if downloadErr != nil {
+					return 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr)
+				}
+				if podObj.Status.Phase == corev1.PodSucceeded {
+					return 0, nil
+				}
+				return 1, fmt.Errorf("in-cluster testrunner pod %s/%s entered phase %s", podNamespace, podName, podObj.Status.Phase)
+			}
+		} else if mainCS != nil {
+			if mainCS.RestartCount > initialRestarts {
+				checkCancel()
+				detail := ""
+				if lt := mainCS.LastTerminationState.Terminated; lt != nil {
+					detail = fmt.Sprintf(" (last exit=%d reason=%s: %s)", lt.ExitCode, lt.Reason, lt.Message)
+				}
+				return 1, fmt.Errorf("single-pod testrunner container in %s/%s restarted during replay (restarts=%d -> %d)%s", podNamespace, podName, initialRestarts, mainCS.RestartCount, detail)
+			}
+			if mainCS.State.Terminated != nil {
+				checkCancel()
+				term := mainCS.State.Terminated
+				return 1, fmt.Errorf("single-pod testrunner container in %s/%s terminated unexpectedly (exit=%d reason=%s: %s)", podNamespace, podName, term.ExitCode, term.Reason, term.Message)
+			}
+		}
+
+		// Container is still running (or transitioning to terminated): check fallback markers.
+		if mainCS != nil && mainCS.State.Running != nil {
+			if waitForDownload && !downloaded {
+				if execErr := host.ExecInPodStream(checkCtx, podNamespace, podName, inClusterMainContainerName,
+					[]string{"test", "-f", inClusterWorkspaceDir + "/" + inClusterRunDoneRelPath}, nil, io.Discard, io.Discard); execErr == nil {
+					downloaded = true
+					downloadErr = downloadArtifacts()
+				}
+			}
+			if singlePod {
+				if code, ok := readExitCodeFile(checkCtx); ok {
+					checkCancel()
 					if downloadErr != nil {
 						return 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr)
 					}
 					return code, nil
 				}
-				cCancel()
-				if err := schema.SleepContext(ctx, 2*time.Second); err != nil {
-					return 130, nil
-				}
 			}
-			return 1, fmt.Errorf("timed out waiting for single-pod testrunner completion in %s/%s", podNamespace, podName)
-		case <-ctx.Done():
-			logCancel()
-			<-logDone
+		}
+		checkCancel()
+
+		// In multi-pod mode, if artifacts were just downloaded (or stream closed cleanly without error),
+		// give kubelet a short bounded window to publish State.Terminated before re-attaching logs.
+		if !singlePod && (downloaded || streamErr == nil) {
+			shortWait := 10 * time.Second
+			if downloaded {
+				shortWait = 2 * time.Minute
+			}
+			exitCode, reason, msg, waitErr := host.WaitForPodContainerExit(ctx, podNamespace, podName, inClusterMainContainerName, shortWait)
+			if waitErr == nil {
+				if downloadErr != nil {
+					return 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr)
+				}
+				if exitCode != 0 && reason != "" && reason != "Error" && errOut != nil {
+					fmt.Fprintf(errOut, "ERROR: in-cluster testrunner container terminated (%s: %s)\n", reason, msg)
+				}
+				return int(exitCode), nil
+			}
+			if ctx.Err() != nil {
+				if onCancel != nil {
+					onCancel()
+				}
+				return 130, nil
+			}
+		}
+
+		if errOut != nil {
+			if streamErr != nil {
+				fmt.Fprintf(errOut, "WARNING: log stream ended early (%v); re-attaching to %s/%s...\n", streamErr, podNamespace, podName)
+			} else {
+				fmt.Fprintf(errOut, "WARNING: log stream closed while %s/%s is still running; re-attaching...\n", podNamespace, podName)
+			}
+		}
+		t := metav1.NewTime(time.Now().Add(-1 * time.Second))
+		sinceTime = &t
+		if err := schema.SleepContext(ctx, 2*time.Second); err != nil {
+			if onCancel != nil {
+				onCancel()
+			}
 			return 130, nil
 		}
 	}
+}
+
+func runInClusterSinglePodContainer(
+	ctx context.Context,
+	host *k8sclient.HostClient,
+	podNamespace string,
+	target singlePodRunnerTarget,
+	waitBudget time.Duration,
+	entries []tarStagingEntry,
+	extraDirs []string,
+	waitForDownload bool,
+	downloadSpec artifactDownloadSpec,
+	out, errOut io.Writer,
+) (int, error) {
+	podName := target.PodName
+	if out != nil {
+		fmt.Fprintf(out, "==> Running in-cluster testrunner inside single-pod chamber %s/%s (node=%s, loopback 127.0.0.1)...\n", podNamespace, podName, target.NodeName)
+		fmt.Fprintf(out, "==> Uploading %d staged file(s) to %s/%s:%s and signalling '%s'...\n", len(entries), podNamespace, podName, inClusterWorkspaceDir, inClusterUploadDoneFile)
+	}
+	if err := uploadStagedEntriesToPod(ctx, host, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir, entries, extraDirs, true); err != nil {
+		return 1, err
+	}
+	if err := uploadMarkerFileToPod(ctx, host, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir, inClusterUploadDoneFile); err != nil {
+		return 1, fmt.Errorf("upload %s marker: %w", inClusterUploadDoneFile, err)
+	}
+
+	downloadArtifacts := makeInClusterDownloadFunc(ctx, host, podNamespace, podName, downloadSpec, out)
+	onCancel := func() {
+		stopSinglePodInClusterWorker(host, podNamespace, podName)
+	}
+	return waitForInClusterRunnerCompletion(
+		ctx, host, podNamespace, podName,
+		true, target.PodUID, target.InitialRestarts,
+		waitBudget, waitForDownload, downloadArtifacts, onCancel,
+		out, errOut,
+	)
 }
 
 func runInClusterTestrunnerPod(
@@ -956,32 +1261,40 @@ func runInClusterTestrunnerPod(
 	podNamespace string,
 	workerNamespaces []string,
 	opts TestrunnerOptions,
+	targetArch string,
+	plannedReplaySec *float64,
 	entries []tarStagingEntry,
 	extraDirs []string,
 	waitForDownload bool,
 	downloadSpec artifactDownloadSpec,
 	deletePodOnExit bool,
 	out, errOut io.Writer,
-	singlePodTarget ...[2]string,
+	singlePodTarget ...singlePodRunnerTarget,
 ) (int, error) {
 	if err := host.EnsureTestrunnerRBAC(ctx, podNamespace, workerNamespaces, inClusterServiceAccountName); err != nil {
 		return 1, fmt.Errorf("configure RBAC for in-cluster testrunner: %w", err)
 	}
 
-	if len(workerNamespaces) == 0 && len(singlePodTarget) > 0 && singlePodTarget[0][0] != "" {
+	waitBudget := inClusterWaitBudget(plannedReplaySec, opts.Duration)
+	if len(workerNamespaces) == 0 && len(singlePodTarget) > 0 && singlePodTarget[0].PodName != "" {
 		return runInClusterSinglePodContainer(
-			ctx, host, podNamespace, singlePodTarget[0][0], singlePodTarget[0][1],
+			ctx, host, podNamespace, singlePodTarget[0], waitBudget,
 			entries, extraDirs, waitForDownload, downloadSpec, out, errOut,
 		)
 	}
 
 	podName := fmt.Sprintf("kueue-optimizer-testrunner-%s", randomPodSuffix())
-	pod := buildInClusterTestrunnerPod(podNamespace, podName, opts.effectiveRunnerImage(), opts.ResourceProfile)
+	pod := buildInClusterTestrunnerPod(podNamespace, podName, opts.effectiveRunnerImage(), opts.ResourceProfile, targetArch)
 	if out != nil {
 		fmt.Fprintf(out, "==> Launching in-cluster testrunner pod %s/%s (temporary emptyDir workspace)...\n", podNamespace, podName)
 	}
-	if _, err := host.CreatePod(ctx, podNamespace, pod); err != nil {
+	createdPod, err := host.CreatePod(ctx, podNamespace, pod)
+	if err != nil {
 		return 1, err
+	}
+	var podUID types.UID
+	if createdPod != nil {
+		podUID = createdPod.UID
 	}
 
 	podDeleted := false
@@ -1014,122 +1327,25 @@ func runInClusterTestrunnerPod(
 		return 1, err
 	}
 	if err := uploadMarkerFileToPod(ctx, host, podNamespace, podName, inClusterInitContainerName, inClusterWorkspaceDir, inClusterUploadDoneFile); err != nil {
-		return 1, fmt.Errorf("upload %s marker: %w", inClusterUploadDoneFile, err)
+		if !initContainerSucceededAfterMarkerUpload(ctx, host, podNamespace, podName, 5*time.Second) {
+			return 1, fmt.Errorf("upload %s marker: %w", inClusterUploadDoneFile, err)
+		}
 	}
 
 	if _, err := host.WaitForContainerStartedOrTerminated(ctx, podNamespace, podName, inClusterMainContainerName, 3*time.Minute); err != nil {
 		return 1, err
 	}
 
-	if !waitForDownload {
-		logErr := host.StreamPodLogs(ctx, podNamespace, podName, inClusterMainContainerName, out)
-		if ctx.Err() != nil {
-			deletePod(15)
-			return 130, nil
-		}
-		if logErr != nil && errOut != nil {
-			fmt.Fprintf(errOut, "WARNING: log stream ended with error: %v\n", logErr)
-		}
-		exitCode, reason, msg, waitErr := host.WaitForPodContainerExit(ctx, podNamespace, podName, inClusterMainContainerName, 2*time.Minute)
-		if waitErr != nil {
-			if ctx.Err() != nil {
-				deletePod(15)
-				return 130, nil
-			}
-			return 1, waitErr
-		}
-		if exitCode != 0 && reason != "" && reason != "Error" && errOut != nil {
-			fmt.Fprintf(errOut, "ERROR: in-cluster testrunner container terminated (%s: %s)\n", reason, msg)
-		}
-		return int(exitCode), nil
-	}
-
-	sentinelWriter := newArtifactSentinelWriter(out, inClusterArtifactsSentinel)
-	logDone := make(chan error, 1)
-	go func() {
-		err := host.StreamPodLogs(ctx, podNamespace, podName, inClusterMainContainerName, sentinelWriter)
-		sentinelWriter.Flush()
-		logDone <- err
-	}()
-
-	downloadArtifacts := func() error {
-		dlCtx, dlCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Minute)
-		defer dlCancel()
-		if out != nil {
-			fmt.Fprintf(out, "==> Downloading run artifacts from %s/%s:%s/out...\n", podNamespace, podName, inClusterWorkspaceDir)
-		}
-		pr, pw := io.Pipe()
-		extractErrCh := make(chan error, 1)
-		go func() {
-			err := extractDownloadedArtifacts(pr, true, downloadSpec)
-			_ = pr.Close()
-			extractErrCh <- err
-		}()
-		dlErr := host.DownloadTarFromPod(dlCtx, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir+"/out", pw, true)
-		_ = pw.CloseWithError(dlErr)
-		extractErr := <-extractErrCh
-
-		// Always signal test-download-complete so the container exits promptly even if extraction failed.
-		_ = uploadMarkerFileToPod(dlCtx, host, podNamespace, podName, inClusterMainContainerName, inClusterWorkspaceDir, inClusterDownloadDoneFile)
-
-		if dlErr != nil {
-			return dlErr
-		}
-		return extractErr
-	}
-
-	var downloadErr error
-	downloaded := false
-
-	select {
-	case <-sentinelWriter.Ready():
-		downloaded = true
-		downloadErr = downloadArtifacts()
-		<-logDone
-	case streamErr := <-logDone:
-		if ctx.Err() != nil {
-			deletePod(15)
-			return 130, nil
-		}
-		if streamErr != nil && errOut != nil {
-			fmt.Fprintf(errOut, "WARNING: log stream ended early: %v\n", streamErr)
-		}
-		// Fallback check in case the log stream dropped after the worker finished writing artifacts.
-		if !downloaded {
-			checkCtx, checkCancel := context.WithTimeout(ctx, 10*time.Second)
-			if podObj, gErr := host.GetPod(checkCtx, podNamespace, podName); gErr == nil && podObj != nil {
-				for _, cs := range podObj.Status.ContainerStatuses {
-					if cs.Name == inClusterMainContainerName && cs.State.Running != nil {
-						if execErr := host.ExecInPodStream(checkCtx, podNamespace, podName, inClusterMainContainerName,
-							[]string{"test", "-f", inClusterWorkspaceDir + "/" + inClusterRunDoneRelPath}, nil, io.Discard, io.Discard); execErr == nil {
-							downloaded = true
-							downloadErr = downloadArtifacts()
-						}
-					}
-				}
-			}
-			checkCancel()
-		}
-	case <-ctx.Done():
+	downloadArtifacts := makeInClusterDownloadFunc(ctx, host, podNamespace, podName, downloadSpec, out)
+	onCancel := func() {
 		deletePod(15)
-		return 130, nil
 	}
-
-	exitCode, reason, msg, waitErr := host.WaitForPodContainerExit(ctx, podNamespace, podName, inClusterMainContainerName, 2*time.Minute)
-	if waitErr != nil {
-		if ctx.Err() != nil {
-			deletePod(15)
-			return 130, nil
-		}
-		return 1, waitErr
-	}
-	if downloadErr != nil {
-		return 1, fmt.Errorf("download in-cluster testrunner artifacts: %w", downloadErr)
-	}
-	if exitCode != 0 && reason != "" && reason != "Error" && errOut != nil {
-		fmt.Fprintf(errOut, "ERROR: in-cluster testrunner container terminated (%s: %s)\n", reason, msg)
-	}
-	return int(exitCode), nil
+	return waitForInClusterRunnerCompletion(
+		ctx, host, podNamespace, podName,
+		false, podUID, 0,
+		waitBudget, waitForDownload, downloadArtifacts, onCancel,
+		out, errOut,
+	)
 }
 
 func runSingleChamberInClusterHost(
@@ -1146,7 +1362,7 @@ func runSingleChamberInClusterHost(
 		return 1, err
 	}
 
-	cliBin, scraperBin, binCleanup, err := resolveHostExecutableAndScraper(ctx, host, opts, mgr.RootDir, out)
+	cliBin, scraperBin, targetArch, binCleanup, err := resolveHostExecutableAndScraper(ctx, host, opts, mgr.RootDir, out)
 	if err != nil {
 		return 1, err
 	}
@@ -1255,7 +1471,7 @@ func runSingleChamberInClusterHost(
 		workerOpts.MetricsJSONOut = inClusterWorkspaceDir + "/out/metrics.json"
 	}
 
-	spPod, spNode, inSinglePodCtr := findFreshRunningSinglePodChamber(ctx, host, mgr.ChamberNamespace)
+	spTarget, inSinglePodCtr := findFreshRunningSinglePodChamber(ctx, host, mgr.ChamberNamespace)
 	if inSinglePodCtr {
 		workerOpts.SinglePod = true
 	}
@@ -1289,13 +1505,13 @@ func runSingleChamberInClusterHost(
 	}
 	if inSinglePodCtr {
 		return runInClusterTestrunnerPod(
-			ctx, host, mgr.ChamberNamespace, nil, opts,
+			ctx, host, mgr.ChamberNamespace, nil, opts, targetArch, plan.AutoScrapePlannedSec,
 			entries, extraDirs, waitForDownload, downloadSpec,
-			opts.NoCleanup, out, errOut, [2]string{spPod, spNode},
+			opts.NoCleanup, out, errOut, spTarget,
 		)
 	}
 	return runInClusterTestrunnerPod(
-		ctx, host, mgr.ChamberNamespace, nil, opts,
+		ctx, host, mgr.ChamberNamespace, nil, opts, targetArch, plan.AutoScrapePlannedSec,
 		entries, extraDirs, waitForDownload, downloadSpec,
 		opts.NoCleanup, out, errOut,
 	)
@@ -1312,7 +1528,7 @@ func runMultiKueueInClusterHost(
 	if err != nil {
 		return 1, err
 	}
-	cliBin, scraperBin, binCleanup, err := resolveHostExecutableAndScraper(ctx, host, opts, federation.Manager.RootDir, out)
+	cliBin, scraperBin, targetArch, binCleanup, err := resolveHostExecutableAndScraper(ctx, host, opts, federation.Manager.RootDir, out)
 	if err != nil {
 		return 1, err
 	}
@@ -1411,6 +1627,10 @@ func runMultiKueueInClusterHost(
 			workerOpts.ScrapeDictionaryFile = inClusterWorkspaceDir + "/out/dict/dictionary"
 			extraDirs = append(extraDirs, "out/dict")
 		}
+		if strings.TrimSpace(opts.ScrapeLeakReportFile) != "" {
+			workerOpts.ScrapeLeakReportFile = inClusterWorkspaceDir + "/out/leak-reports/leak-report"
+			extraDirs = append(extraDirs, "out/leak-reports")
+		}
 		if opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization {
 			if salt := strings.TrimSpace(os.Getenv(HashSaltEnv)); salt != "" {
 				workerOpts.HashSaltOverride = salt
@@ -1449,12 +1669,13 @@ func runMultiKueueInClusterHost(
 	downloadSpec := artifactDownloadSpec{
 		ScrapeOutputDir:      opts.ScrapeOutputDir,
 		ScrapeDictionaryFile: opts.ScrapeDictionaryFile,
+		ScrapeLeakReportFile: opts.ScrapeLeakReportFile,
 		MetricsJSONOut:       opts.MetricsJSONOut,
 		PprofDir:             opts.PprofDir,
 		IsMultiKueue:         true,
 	}
 	return runInClusterTestrunnerPod(
-		ctx, host, federation.Topology.ManagerNamespace, workerNamespaces, opts,
+		ctx, host, federation.Topology.ManagerNamespace, workerNamespaces, opts, targetArch, plan.AutoScrapePlannedSec,
 		entries, extraDirs, waitForDownload, downloadSpec,
 		opts.NoCleanup, out, errOut,
 	)

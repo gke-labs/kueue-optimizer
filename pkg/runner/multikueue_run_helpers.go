@@ -225,7 +225,18 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 				return nil, dErr
 			}
 		}
-		handle, sErr := StartClusterScraper(buildStartScraperOptions(opts, scraperBin, cMgr.KubeconfigPath, filepath.Join(scrapeRoot, nb.ClusterKey), dictForCluster, nb.ClusterKey, env))
+		leakForCluster := ""
+		if strings.TrimSpace(opts.ScrapeLeakReportFile) != "" {
+			derivedLeak, lErr := MultiKueueClusterLeakReportPath(opts.ScrapeLeakReportFile, nb.ClusterKey)
+			if lErr != nil {
+				cleanupOnErr()
+				return nil, lErr
+			}
+			leakForCluster = derivedLeak
+		}
+		startOpts := buildStartScraperOptions(opts, scraperBin, cMgr.KubeconfigPath, filepath.Join(scrapeRoot, nb.ClusterKey), dictForCluster, nb.ClusterKey, env)
+		startOpts.LeakReportFile = leakForCluster
+		handle, sErr := StartClusterScraper(startOpts)
 		if sErr != nil {
 			cleanupOnErr()
 			return nil, sErr

@@ -304,8 +304,28 @@ func PatchComponentResourceProfiles(baseDst, apiServerProfile, etcdProfile, kueu
 						}
 						if len(spec.Limits) > 0 {
 							limNode := mappingEnsureMap(resNode, "limits")
+							if _, hasCPU := spec.Limits["cpu"]; !hasCPU {
+								mappingDelete(limNode, "cpu")
+							}
 							for _, rk := range schema.SortedKeys(spec.Limits) {
 								mappingSet(limNode, rk, scalarStrNode(spec.Limits[rk]))
+							}
+						}
+						if spec.EtcdQuotaBackendBytes != "" {
+							argsNode, aIdx := mappingGet(ctr, "args")
+							if aIdx >= 0 && argsNode.Kind == yaml.SequenceNode {
+								wantArg := "--quota-backend-bytes=" + spec.EtcdQuotaBackendBytes
+								updatedQuota := false
+								for _, arg := range argsNode.Content {
+									if arg.Kind == yaml.ScalarNode && strings.HasPrefix(arg.Value, "--quota-backend-bytes=") {
+										arg.Value = wantArg
+										updatedQuota = true
+										break
+									}
+								}
+								if !updatedQuota {
+									argsNode.Content = append(argsNode.Content, scalarStrNode(wantArg))
+								}
 							}
 						}
 						if spec.GoMemLimit != "" {
@@ -333,6 +353,21 @@ func PatchComponentResourceProfiles(baseDst, apiServerProfile, etcdProfile, kueu
 							}
 						}
 						changed = true
+					}
+				}
+				if spec.EtcdTmpfsSizeLimit != "" {
+					if vols, vIdx := mappingGet(podSpec, "volumes"); vIdx >= 0 && vols.Kind == yaml.SequenceNode {
+						for _, vol := range vols.Content {
+							if vol.Kind != yaml.MappingNode {
+								continue
+							}
+							if vn, vnIdx := mappingGet(vol, "name"); vnIdx >= 0 && vn.Value == "etcd-data" {
+								ed := mappingEnsureMap(vol, "emptyDir")
+								mappingSet(ed, "sizeLimit", scalarStrNode(spec.EtcdTmpfsSizeLimit))
+								changed = true
+								break
+							}
+						}
 					}
 				}
 			}

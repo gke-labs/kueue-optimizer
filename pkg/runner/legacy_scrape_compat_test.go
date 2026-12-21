@@ -53,7 +53,7 @@ func TestLegacyTwoWeekOldScrapeFormatSupported(t *testing.T) {
 		// Legacy kueue.x-k8s.io/v1beta1 ResourceFlavor, WorkloadPriorityClass, ClusterQueue (spec.cohort + spec.admissionChecks), LocalQueue.
 		`{"timestamp":"2026-12-04T08:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"ResourceFlavor","metadata":{"name":"rf-a"},"spec":{"topologyName":"default-topo","nodeLabels":{"cloud.google.com/gke-nodepool":"pool-a"}}}}`,
 		`{"timestamp":"2026-12-04T08:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"WorkloadPriorityClass","metadata":{"name":"p-high"},"value":1000}}`,
-		`{"timestamp":"2026-12-04T08:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"ClusterQueue","metadata":{"name":"cq-a"},"spec":{"cohort":"child-cohort","admissionChecks":["external-provreq"],"namespaceSelector":{},"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"rf-a","resources":[{"name":"cpu","nominalQuota":"16"},{"name":"memory","nominalQuota":"64Gi"}]}]}]}}}`,
+		`{"timestamp":"2026-12-04T08:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"ClusterQueue","metadata":{"name":"cq-a"},"spec":{"cohort":"child-cohort","admissionChecks":["external-provreq"],"flavorFungibility":{"whenCanBorrow":"Borrow","whenCanPreempt":"Preempt"},"namespaceSelector":{},"resourceGroups":[{"coveredResources":["cpu","memory"],"flavors":[{"name":"rf-a","resources":[{"name":"cpu","nominalQuota":"16"},{"name":"memory","nominalQuota":"64Gi"}]}]}]}}}`,
 		`{"timestamp":"2026-12-04T08:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta1","kind":"LocalQueue","metadata":{"name":"lq-a","namespace":"team-a"},"spec":{"clusterQueue":"cq-a"}}}`,
 		// Pre-Dec 8 unscoped kube-system Pod (no aggregatedPodCount) with legacy payload-level clusterName.
 		`{"timestamp":"2026-12-04T08:00:00Z","eventType":"New","payload":{"apiVersion":"v1","kind":"Pod","clusterName":"legacy-cluster-1","name":"coredns-abc","namespace":"kube-system","placement":"gke-node-0","resourceRequest":{"cpu":"100m","memory":"128Mi"},"schedulingTime":"2026-12-04T07:55:00Z","firstNoticeTime":"2026-12-04T08:00:00Z"}}`,
@@ -170,7 +170,10 @@ func TestLegacyTwoWeekOldScrapeFormatSupported(t *testing.T) {
 	if gotCQ == nil ||
 		gotCQ.APIVersion != kueuev1beta2.SchemeGroupVersion.String() ||
 		gotCQ.Spec.CohortName != "child-cohort" ||
-		gotCQ.Spec.AdmissionChecksStrategy != nil {
+		gotCQ.Spec.AdmissionChecksStrategy != nil ||
+		gotCQ.Spec.FlavorFungibility == nil ||
+		gotCQ.Spec.FlavorFungibility.WhenCanBorrow != kueuev1beta2.MayStopSearch ||
+		gotCQ.Spec.FlavorFungibility.WhenCanPreempt != kueuev1beta2.MayStopSearch {
 		t.Fatalf("unexpected upgraded ClusterQueue: %+v", gotCQ)
 	}
 	if len(bundle.InitialPods) != 1 || bundle.InitialPods[0].Namespace != schema.DefaultInfraPodsNamespace {
@@ -223,10 +226,14 @@ func TestLegacyTwoWeekOldScrapeFormatSupported(t *testing.T) {
 }
 
 func TestChamberPodsSafeToEvictFalse(t *testing.T) {
-	// 1. In-cluster testrunner Pod must carry cluster-autoscaler.kubernetes.io/safe-to-evict: "false".
-	pod := buildInClusterTestrunnerPod("test-chamber-ns", "kueue-optimizer-testrunner-1", "", "default")
+	// 1. In-cluster testrunner Pod must carry cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+	//    and pin kubernetes.io/arch to the staged binary architecture.
+	pod := buildInClusterTestrunnerPod("test-chamber-ns", "kueue-optimizer-testrunner-1", "", "default", "amd64")
 	if got := pod.Annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"]; got != "false" {
 		t.Errorf("in-cluster testrunner Pod missing cluster-autoscaler.kubernetes.io/safe-to-evict=false (got %q)", got)
+	}
+	if got := pod.Spec.NodeSelector["kubernetes.io/arch"]; got != "amd64" {
+		t.Errorf("in-cluster testrunner Pod missing kubernetes.io/arch=amd64 nodeSelector (got %q)", got)
 	}
 
 	// 2. ChamberExtension host Deployments must inherit cluster-autoscaler.kubernetes.io/safe-to-evict: "false".

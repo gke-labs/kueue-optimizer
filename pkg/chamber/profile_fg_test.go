@@ -54,7 +54,7 @@ func TestPatchComponentResourceProfilesAndPprofManifest(t *testing.T) {
 		t.Fatalf("PatchKueuePprofManifest: %v", err)
 	}
 
-	// Verify kwok-kube-apiserver got large (4 CPU / 8Gi req, 8 CPU / 24Gi lim, GOMEMLIMIT=18GiB).
+	// Verify kwok-kube-apiserver got large (4 CPU / 8Gi req, 24Gi mem lim, no CPU cap, GOMEMLIMIT=18GiB).
 	apiBytes, err := os.ReadFile(filepath.Join(tmpBase, "kube-apiserver.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -74,8 +74,8 @@ func TestPatchComponentResourceProfilesAndPprofManifest(t *testing.T) {
 		if schema.FormatScalar(reqs["cpu"]) != "4" || schema.FormatScalar(reqs["memory"]) != "8Gi" {
 			t.Errorf("apiserver large requests = %v, want 4/8Gi", reqs)
 		}
-		if schema.FormatScalar(lims["cpu"]) != "8" || schema.FormatScalar(lims["memory"]) != "24Gi" {
-			t.Errorf("apiserver large limits = %v, want 8/24Gi", lims)
+		if _, hasCPU := lims["cpu"]; hasCPU || schema.FormatScalar(lims["memory"]) != "24Gi" {
+			t.Errorf("apiserver large limits = %v, want memory=24Gi with no CPU cap", lims)
 		}
 		gotGOMEM := ""
 		for _, em := range schema.SliceOfMaps(ctr["env"]) {
@@ -88,7 +88,8 @@ func TestPatchComponentResourceProfilesAndPprofManifest(t *testing.T) {
 		}
 	}
 
-	// Verify kwok-etcd got xlarge (4 CPU / 8Gi req, 8 CPU / 24Gi lim).
+	// Verify kwok-etcd got xlarge (4 CPU / 8Gi req, 24Gi mem lim, no CPU cap, GOMEMLIMIT=8GiB,
+	// etcd-data tmpfs 12Gi > --quota-backend-bytes=10737418240).
 	etcdBytes, err := os.ReadFile(filepath.Join(tmpBase, "etcd.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -104,12 +105,47 @@ func TestPatchComponentResourceProfilesAndPprofManifest(t *testing.T) {
 		ctrs, _, _ := unstructured.NestedSlice(d.Object, "spec", "template", "spec", "containers")
 		ctr := schema.AsMap(ctrs[0])
 		reqs := schema.AsMap(schema.AsMap(ctr["resources"])["requests"])
+		lims := schema.AsMap(schema.AsMap(ctr["resources"])["limits"])
 		if schema.FormatScalar(reqs["cpu"]) != "4" || schema.FormatScalar(reqs["memory"]) != "8Gi" {
 			t.Errorf("etcd xlarge requests = %v, want 4/8Gi", reqs)
 		}
+		if _, hasCPU := lims["cpu"]; hasCPU || schema.FormatScalar(lims["memory"]) != "24Gi" {
+			t.Errorf("etcd xlarge limits = %v, want memory=24Gi with no CPU cap", lims)
+		}
+		gotGOMEM := ""
+		for _, em := range schema.SliceOfMaps(ctr["env"]) {
+			if schema.FormatScalar(em["name"]) == "GOMEMLIMIT" {
+				gotGOMEM = schema.FormatScalar(em["value"])
+			}
+		}
+		if gotGOMEM != "8GiB" {
+			t.Errorf("etcd xlarge GOMEMLIMIT = %q, want 8GiB", gotGOMEM)
+		}
+		gotQuota := ""
+		for _, a := range schema.AsSlice(ctr["args"]) {
+			s := schema.FormatScalar(a)
+			if strings.HasPrefix(s, "--quota-backend-bytes=") {
+				gotQuota = s
+			}
+		}
+		if gotQuota != "--quota-backend-bytes=10737418240" {
+			t.Errorf("etcd xlarge quota arg = %q, want --quota-backend-bytes=10737418240", gotQuota)
+		}
+		vols, _, _ := unstructured.NestedSlice(d.Object, "spec", "template", "spec", "volumes")
+		gotTmpfs := ""
+		for _, v := range vols {
+			vm := schema.AsMap(v)
+			if schema.FormatScalar(vm["name"]) == "etcd-data" {
+				gotTmpfs = schema.FormatScalar(schema.AsMap(vm["emptyDir"])["sizeLimit"])
+			}
+		}
+		if gotTmpfs != "12Gi" {
+			t.Errorf("etcd xlarge etcd-data sizeLimit = %q, want 12Gi", gotTmpfs)
+		}
 	}
 
-	// Verify kueue-controller-manager got default requests AND pprof port 6060 on both Service and Deployment.
+	// Verify kueue-controller-manager got default requests/limits/GOMEMLIMIT (no CPU cap)
+	// AND pprof port 6060 on both Service and Deployment.
 	kueueBytes, err := os.ReadFile(filepath.Join(tmpBase, "kueue.yaml"))
 	if err != nil {
 		t.Fatal(err)
@@ -133,8 +169,21 @@ func TestPatchComponentResourceProfilesAndPprofManifest(t *testing.T) {
 			ctrs, _, _ := unstructured.NestedSlice(d.Object, "spec", "template", "spec", "containers")
 			ctr := schema.AsMap(ctrs[0])
 			reqs := schema.AsMap(schema.AsMap(ctr["resources"])["requests"])
+			lims := schema.AsMap(schema.AsMap(ctr["resources"])["limits"])
 			if schema.FormatScalar(reqs["cpu"]) != "1350m" || schema.FormatScalar(reqs["memory"]) != "1382Mi" {
 				t.Errorf("kueue default requests = %v, want 1350m/1382Mi", reqs)
+			}
+			if _, hasCPU := lims["cpu"]; hasCPU || schema.FormatScalar(lims["memory"]) != "11059Mi" {
+				t.Errorf("kueue default limits = %v, want memory=11059Mi with no CPU cap", lims)
+			}
+			gotGOMEM := ""
+			for _, em := range schema.SliceOfMaps(ctr["env"]) {
+				if schema.FormatScalar(em["name"]) == "GOMEMLIMIT" {
+					gotGOMEM = schema.FormatScalar(em["value"])
+				}
+			}
+			if gotGOMEM != "2560MiB" {
+				t.Errorf("kueue default GOMEMLIMIT = %q, want 2560MiB", gotGOMEM)
 			}
 			for _, p := range schema.SliceOfMaps(ctr["ports"]) {
 				if schema.FormatScalar(p["name"]) == "pprof" && schema.FormatScalar(p["containerPort"]) == "6060" {
@@ -145,6 +194,23 @@ func TestPatchComponentResourceProfilesAndPprofManifest(t *testing.T) {
 	}
 	if !foundSvcPprof || !foundDepPprof {
 		t.Errorf("expected pprof port 6060 on both Service (%v) and Deployment (%v)", foundSvcPprof, foundDepPprof)
+	}
+
+	// Verify small etcd + xlarge kueue profiles scale GOMEMLIMIT and etcd tmpfs/quota consistently.
+	if err := PatchComponentResourceProfiles(tmpBase, "small", "small", "xlarge"); err != nil {
+		t.Fatalf("PatchComponentResourceProfiles(small/small/xlarge): %v", err)
+	}
+	for tier, spec := range schema.ComponentResourceProfiles["kwok-etcd"] {
+		memLim := schema.ParseK8sQuantity(spec.Limits["memory"], "memory")
+		goMem := schema.ParseK8sQuantity(strings.TrimSuffix(spec.GoMemLimit, "B"), "memory")
+		tmpfs := schema.ParseK8sQuantity(spec.EtcdTmpfsSizeLimit, "memory")
+		quota := schema.ParseK8sQuantity(spec.EtcdQuotaBackendBytes, "memory")
+		if quota >= tmpfs {
+			t.Errorf("etcd profile %q: quota %v >= tmpfs %v", tier, quota, tmpfs)
+		}
+		if goMem+tmpfs > memLim {
+			t.Errorf("etcd profile %q: GOMEMLIMIT(%v)+tmpfs(%v) > limits.memory(%v)", tier, goMem, tmpfs, memLim)
+		}
 	}
 }
 

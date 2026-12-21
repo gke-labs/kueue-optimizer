@@ -230,12 +230,19 @@ func (h *HostClient) DownloadTarFromPod(
 
 // StreamPodLogs follows container logs from a host Pod and copies them to out until EOF or ctx cancellation.
 func (h *HostClient) StreamPodLogs(ctx context.Context, ns, podName, container string, out io.Writer) error {
+	return h.StreamPodLogsSince(ctx, ns, podName, container, nil, out)
+}
+
+// StreamPodLogsSince follows container logs from a host Pod starting at optional sinceTime
+// and copies them to out until EOF or ctx cancellation.
+func (h *HostClient) StreamPodLogsSince(ctx context.Context, ns, podName, container string, sinceTime *metav1.Time, out io.Writer) error {
 	if out == nil {
 		out = io.Discard
 	}
 	opts := &corev1.PodLogOptions{
 		Container: strings.TrimSpace(container),
 		Follow:    true,
+		SinceTime: sinceTime,
 	}
 	rc, err := h.clientset.CoreV1().Pods(ns).GetLogs(podName, opts).Stream(ctx)
 	if err != nil {
@@ -432,9 +439,36 @@ func (h *HostClient) EnsureTestrunnerRBAC(ctx context.Context, managerNS string,
 	}
 
 	ensureRoleAndBinding := func(targetNS string, allowDeploymentPatch bool) error {
-		depVerbs := []string{"get", "list"}
+		rules := []rbacv1.PolicyRule{
+			{
+				APIGroups: []string{""},
+				Resources: []string{"pods"},
+				Verbs:     []string{"get", "list"},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"configmaps"},
+				Verbs:     []string{"get"},
+			},
+			{
+				APIGroups: []string{""},
+				Resources: []string{"services/proxy"},
+				Verbs:     []string{"get"},
+			},
+			{
+				APIGroups: []string{"apps"},
+				Resources: []string{"deployments"},
+				Verbs:     []string{"get", "list"},
+			},
+		}
 		if allowDeploymentPatch {
-			depVerbs = append(depVerbs, "patch")
+			// Narrow worker-outage scaling permission strictly to kwok-kube-apiserver.
+			rules = append(rules, rbacv1.PolicyRule{
+				APIGroups:     []string{"apps"},
+				Resources:     []string{"deployments"},
+				ResourceNames: []string{"kwok-kube-apiserver"},
+				Verbs:         []string{"patch"},
+			})
 		}
 		role := &rbacv1.Role{
 			ObjectMeta: metav1.ObjectMeta{
@@ -442,28 +476,7 @@ func (h *HostClient) EnsureTestrunnerRBAC(ctx context.Context, managerNS string,
 				Namespace: targetNS,
 				Labels:    labels,
 			},
-			Rules: []rbacv1.PolicyRule{
-				{
-					APIGroups: []string{""},
-					Resources: []string{"pods"},
-					Verbs:     []string{"get", "list"},
-				},
-				{
-					APIGroups: []string{""},
-					Resources: []string{"configmaps"},
-					Verbs:     []string{"get"},
-				},
-				{
-					APIGroups: []string{""},
-					Resources: []string{"services/proxy"},
-					Verbs:     []string{"get"},
-				},
-				{
-					APIGroups: []string{"apps"},
-					Resources: []string{"deployments"},
-					Verbs:     depVerbs,
-				},
-			},
+			Rules: rules,
 		}
 		if _, err := h.clientset.RbacV1().Roles(targetNS).Create(ctx, role, metav1.CreateOptions{}); err != nil {
 			if !apierrors.IsAlreadyExists(err) {

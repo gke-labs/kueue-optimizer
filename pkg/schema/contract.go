@@ -181,12 +181,16 @@ const (
 	PKISecretName   = "kwok-pki"
 )
 
-// ComponentResourceSpec defines container requests, limits, and optional GOMEMLIMIT
-// for a single chamber control-plane Deployment profile override.
+// ComponentResourceSpec defines container requests, memory limits, optional GOMEMLIMIT,
+// and (for kwok-etcd) aligned tmpfs sizeLimit and --quota-backend-bytes for a single
+// chamber control-plane Deployment profile override. Hard CPU limits are intentionally
+// omitted across profiles to match deploy/base/*.yaml and avoid CFS burst throttling.
 type ComponentResourceSpec struct {
-	Requests   map[string]string
-	Limits     map[string]string
-	GoMemLimit string
+	Requests              map[string]string
+	Limits                map[string]string
+	GoMemLimit            string
+	EtcdTmpfsSizeLimit    string
+	EtcdQuotaBackendBytes string
 }
 
 // Shared chamber profile, manifest, CRD, integration, and label collections.
@@ -197,63 +201,82 @@ var (
 	// ComponentResourceProfiles defines independent sizing profiles for kwok-kube-apiserver,
 	// kwok-etcd, and kueue-controller-manager so operators can size control-plane components
 	// separately from the Kueue controller under evaluation.
+	// Every kwok-etcd tier keeps EtcdQuotaBackendBytes < EtcdTmpfsSizeLimit and
+	// GoMemLimit + EtcdTmpfsSizeLimit <= Limits["memory"] so etcd's quota alarm triggers
+	// cleanly before tmpfs ENOSPC or cgroup OOMKill.
 	ComponentResourceProfiles = map[string]map[string]ComponentResourceSpec{
 		"kwok-kube-apiserver": {
 			"small": {
 				Requests:   map[string]string{"cpu": "150m", "memory": "256Mi"},
-				Limits:     map[string]string{"cpu": "2", "memory": "4Gi"},
+				Limits:     map[string]string{"memory": "4Gi"},
 				GoMemLimit: "3GiB",
 			},
 			"default": {
 				Requests:   map[string]string{"cpu": "1350m", "memory": "2765Mi"},
-				Limits:     map[string]string{"cpu": "7", "memory": "21Gi"},
+				Limits:     map[string]string{"memory": "21Gi"},
 				GoMemLimit: "9GiB",
 			},
 			"large": {
 				Requests:   map[string]string{"cpu": "4", "memory": "8Gi"},
-				Limits:     map[string]string{"cpu": "8", "memory": "24Gi"},
+				Limits:     map[string]string{"memory": "24Gi"},
 				GoMemLimit: "18GiB",
 			},
 			"xlarge": {
 				Requests:   map[string]string{"cpu": "8", "memory": "16Gi"},
-				Limits:     map[string]string{"cpu": "14", "memory": "32Gi"},
+				Limits:     map[string]string{"memory": "32Gi"},
 				GoMemLimit: "26GiB",
 			},
 		},
 		"kwok-etcd": {
 			"small": {
-				Requests: map[string]string{"cpu": "100m", "memory": "128Mi"},
-				Limits:   map[string]string{"cpu": "1", "memory": "2Gi"},
+				Requests:              map[string]string{"cpu": "100m", "memory": "128Mi"},
+				Limits:                map[string]string{"memory": "2Gi"},
+				GoMemLimit:            "768MiB",
+				EtcdTmpfsSizeLimit:    "1Gi",
+				EtcdQuotaBackendBytes: "805306368", // 768MiB (< 1Gi tmpfs; 768MiB + 1Gi < 2Gi limit)
 			},
 			"default": {
-				Requests: map[string]string{"cpu": "675m", "memory": "1382Mi"},
-				Limits:   map[string]string{"cpu": "5400m", "memory": "11059Mi"},
+				Requests:              map[string]string{"cpu": "675m", "memory": "1382Mi"},
+				Limits:                map[string]string{"memory": "11059Mi"},
+				GoMemLimit:            "3GiB",
+				EtcdTmpfsSizeLimit:    "6Gi",
+				EtcdQuotaBackendBytes: "5368709120", // 5GiB (< 6Gi tmpfs; 3GiB + 6Gi < 11059Mi limit)
 			},
 			"large": {
-				Requests: map[string]string{"cpu": "2", "memory": "4Gi"},
-				Limits:   map[string]string{"cpu": "6", "memory": "16Gi"},
+				Requests:              map[string]string{"cpu": "2", "memory": "4Gi"},
+				Limits:                map[string]string{"memory": "16Gi"},
+				GoMemLimit:            "5GiB",
+				EtcdTmpfsSizeLimit:    "9Gi",
+				EtcdQuotaBackendBytes: "8589934592", // 8GiB (< 9Gi tmpfs; 5GiB + 9Gi < 16Gi limit)
 			},
 			"xlarge": {
-				Requests: map[string]string{"cpu": "4", "memory": "8Gi"},
-				Limits:   map[string]string{"cpu": "8", "memory": "24Gi"},
+				Requests:              map[string]string{"cpu": "4", "memory": "8Gi"},
+				Limits:                map[string]string{"memory": "24Gi"},
+				GoMemLimit:            "8GiB",
+				EtcdTmpfsSizeLimit:    "12Gi",
+				EtcdQuotaBackendBytes: "10737418240", // 10GiB (< 12Gi tmpfs; 8GiB + 12Gi < 24Gi limit)
 			},
 		},
 		"kueue-controller-manager": {
 			"small": {
-				Requests: map[string]string{"cpu": "100m", "memory": "128Mi"},
-				Limits:   map[string]string{"cpu": "2", "memory": "4Gi"},
+				Requests:   map[string]string{"cpu": "100m", "memory": "128Mi"},
+				Limits:     map[string]string{"memory": "4Gi"},
+				GoMemLimit: "2GiB",
 			},
 			"default": {
-				Requests: map[string]string{"cpu": "1350m", "memory": "1382Mi"},
-				Limits:   map[string]string{"cpu": "5400m", "memory": "11059Mi"},
+				Requests:   map[string]string{"cpu": "1350m", "memory": "1382Mi"},
+				Limits:     map[string]string{"memory": "11059Mi"},
+				GoMemLimit: "2560MiB",
 			},
 			"large": {
-				Requests: map[string]string{"cpu": "4", "memory": "4Gi"},
-				Limits:   map[string]string{"cpu": "8", "memory": "16Gi"},
+				Requests:   map[string]string{"cpu": "4", "memory": "4Gi"},
+				Limits:     map[string]string{"memory": "16Gi"},
+				GoMemLimit: "12GiB",
 			},
 			"xlarge": {
-				Requests: map[string]string{"cpu": "8", "memory": "8Gi"},
-				Limits:   map[string]string{"cpu": "12", "memory": "24Gi"},
+				Requests:   map[string]string{"cpu": "8", "memory": "8Gi"},
+				Limits:     map[string]string{"memory": "24Gi"},
+				GoMemLimit: "18GiB",
 			},
 		},
 	}

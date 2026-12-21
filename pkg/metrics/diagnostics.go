@@ -30,6 +30,7 @@ const (
 	controlPlaneDiagInstantSuffix = `|go_gc_duration_seconds_(sum|count)|apiserver_request_duration_seconds_(bucket|sum|count)`
 
 	gcSTWHighPauseWarnMs         = 2.0
+	gcSTWMinCyclesForWarn        = 5
 	apiWriteHighP99LatencyWarnMs = 500.0
 )
 
@@ -286,13 +287,13 @@ func ComputeControlPlaneDiagnostics(
 		diag.ReplayGCCycles = repCycles
 	}
 
-	if diag.BootstrapGCSTWPauseMs != nil && *diag.BootstrapGCSTWPauseMs > gcSTWHighPauseWarnMs {
+	if diag.BootstrapGCSTWPauseMs != nil && *diag.BootstrapGCSTWPauseMs > gcSTWHighPauseWarnMs && diag.BootstrapGCCycles >= gcSTWMinCyclesForWarn {
 		diag.Warnings = append(diag.Warnings, fmt.Sprintf(
 			"Elevated Kueue bootstrap GC STW pause (%.2fms/cycle across %d cycles; > %.1fms threshold — check host CPU contention).",
 			*diag.BootstrapGCSTWPauseMs, diag.BootstrapGCCycles, gcSTWHighPauseWarnMs,
 		))
 	}
-	if diag.ReplayGCSTWPauseMs != nil && *diag.ReplayGCSTWPauseMs > gcSTWHighPauseWarnMs {
+	if diag.ReplayGCSTWPauseMs != nil && *diag.ReplayGCSTWPauseMs > gcSTWHighPauseWarnMs && diag.ReplayGCCycles >= gcSTWMinCyclesForWarn {
 		diag.Warnings = append(diag.Warnings, fmt.Sprintf(
 			"Elevated Kueue replay GC STW pause (%.2fms/cycle across %d cycles; > %.1fms threshold — check host CPU contention).",
 			*diag.ReplayGCSTWPauseMs, diag.ReplayGCCycles, gcSTWHighPauseWarnMs,

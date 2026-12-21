@@ -934,8 +934,16 @@ func evalSinglePairDeltas(res *VerifyResult, pair PairExpectation, repA, repB *m
 			}
 			var vA, vB float64
 			if d.Kind == "wait_p50_a_minus_b" {
+				if !pA.HasP50 || !pB.HasP50 {
+					res.record(false, label, fmt.Sprintf("unparseable P50 wait for %q (A=%v B=%v)", prio, pA.HasP50, pB.HasP50))
+					continue
+				}
 				vA, vB = pA.P50Sec*speedupA, pB.P50Sec*speedupB
 			} else {
+				if !pA.HasAvg || !pB.HasAvg {
+					res.record(false, label, fmt.Sprintf("unparseable AVG wait for %q (A=%v B=%v)", prio, pA.HasAvg, pB.HasAvg))
+					continue
+				}
 				vA, vB = pA.AvgSec*speedupA, pB.AvgSec*speedupB
 			}
 			ok, detail := d.Range.check(vA-vB, 0)
@@ -1026,6 +1034,10 @@ func evalMultiKueuePairDeltas(res *VerifyResult, pair PairExpectation, repA, rep
 			pB, okB := wB[prio]
 			if !okA || !okB {
 				res.record(false, label, fmt.Sprintf("missing manager wait row for %q (A=%v B=%v)", prio, okA, okB))
+				continue
+			}
+			if !pA.HasAvg || !pB.HasAvg {
+				res.record(false, label, fmt.Sprintf("unparseable manager AVG wait for %q (A=%v B=%v)", prio, pA.HasAvg, pB.HasAvg))
 				continue
 			}
 			vA, vB := pA.AvgSec*speedupA, pB.AvgSec*speedupB

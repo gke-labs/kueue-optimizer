@@ -247,7 +247,7 @@ spec:
         - --name=node0
         - --data-dir=/etcd-data
         - --auto-compaction-retention=1
-        - --quota-backend-bytes=8589934592
+        - --quota-backend-bytes=5368709120
         - --initial-advertise-peer-urls=http://127.0.0.1:2380
         - --listen-peer-urls=http://0.0.0.0:2380
         - --advertise-client-urls=http://127.0.0.1:2379
@@ -344,7 +344,6 @@ spec:
         - --enable-priority-and-fairness=false
         - --v=0
         - --http2-max-streams-per-connection=2000
-        - --watch-cache-sizes=pods#10000,jobs.batch#5000,workloads.kueue.x-k8s.io#5000,jobsets.jobset.x-k8s.io#5000,events#1000
         - --feature-gates=ConcurrentWatchObjectDecode=true
         - --profiling=false
         - --event-ttl=10m
@@ -996,7 +995,16 @@ spec:
         - /bin/sh
         - -c
         - >-
+          if [ -f /workspace/.testrunner-started ]; then
+            echo "ERROR: single-pod testrunner container restarted after replay already started; refusing duplicate replay" >&2;
+            mkdir -p /workspace/out;
+            [ -f /workspace/out/.exit-code ] || echo "1" > /workspace/out/.exit-code;
+            echo "__KUEUE_OPTIMIZER_WORKER_EXITED__:1";
+            while true; do sleep 3600; done;
+          fi;
           until [ -f /workspace/test-upload-complete ]; do sleep 1; done;
+          : > /workspace/.testrunner-started;
+          rm -f /workspace/test-upload-complete;
           /workspace/bin/kueue-optimizer testrunner --in-cluster-worker --in-cluster-config=/workspace/worker-config.json;
           rc=$?;
           mkdir -p /workspace/out;
