@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -62,7 +63,7 @@ func ApplyScenarioQueuesAndWait(
 	out := opts.Out
 
 	cqNames := make(map[string]bool)
-	lqKeys := make(map[[2]string]bool)
+	lqTargets := make(map[[2]string]string)
 	var nsDocs, otherPrereqDocs, cqLQDocs []runtime.Object
 	for _, d := range prereqAndQueueDocs {
 		if schema.IsNilRuntimeObject(d) {
@@ -84,12 +85,39 @@ func ApplyScenarioQueuesAndWait(
 			if ns == "" {
 				ns = schema.DefaultNamespace
 			}
-			lqKeys[[2]string{ns, name}] = true
+			lqTargets[[2]string{ns, name}] = k8sclient.ExtractLocalQueueClusterQueue(d)
 			cqLQDocs = append(cqLQDocs, d)
 		default:
 			otherPrereqDocs = append(otherPrereqDocs, d)
 		}
 	}
+
+	// Scope Active=True readiness wait to LocalQueues referencing an existing ClusterQueue
+	// so dangling optional LocalQueues (pointing at missing ClusterQueues) warn instead of hanging.
+	lqKeys := make(map[[2]string]bool, len(lqTargets))
+	var danglingLQs []string
+	for lqK, targetCQ := range lqTargets {
+		if len(cqNames) > 0 && targetCQ != "" && !cqNames[targetCQ] {
+			danglingLQs = append(danglingLQs, fmt.Sprintf("%s/%s->%s", lqK[0], lqK[1], targetCQ))
+			continue
+		}
+		lqKeys[lqK] = true
+	}
+	if len(danglingLQs) > 0 && out != nil {
+		slices.Sort(danglingLQs)
+		sample := danglingLQs
+		suffix := ""
+		if len(sample) > 5 {
+			sample = sample[:5]
+			suffix = fmt.Sprintf(", ... (+%d more)", len(danglingLQs)-5)
+		}
+		fmt.Fprintf(
+			out,
+			"WARNING: Skipping Active readiness wait for %d dangling LocalQueue(s) referencing non-existent ClusterQueue(s): %s%s\n",
+			len(danglingLQs), strings.Join(sample, ", "), suffix,
+		)
+	}
+	timeout = k8sclient.ScaleQueueReadinessTimeout(timeout, len(lqKeys))
 
 	if err := k8sclient.ApplySliceParallel(ctx, client, nsDocs, 16, ""); err != nil {
 		return time.Time{}, err
@@ -198,7 +226,7 @@ func ApplyScenarioQueuesAndWait(
 				hasFinite = true
 			}
 		}
-		if err := client.WaitForPodsRunning(ctx, podKeys, 120*time.Second, false); err != nil {
+		if err := client.WaitForPodsRunning(ctx, podKeys, InitialPodsRunningTimeout(len(podKeys)), false); err != nil {
 			return time.Time{}, err
 		}
 		if hasFinite {
@@ -298,7 +326,16 @@ func ApplyScenarioQueuesAndWait(
 		return t0PodsStarted, baseCtx.Err()
 	}
 
+	const maxDiagEntries = 10
 	var diagParts []string
+	omittedDiag := 0
+	appendDiag := func(msg string) {
+		if len(diagParts) < maxDiagEntries {
+			diagParts = append(diagParts, msg)
+		} else {
+			omittedDiag++
+		}
+	}
 	cqDiagCtx, cqDiagCancel := k8sclient.WithFastFailTimeout(baseCtx, queueDiagTimeout)
 	cqList, cqDiagErr := client.Kueue().KueueV1beta2().ClusterQueues().List(cqDiagCtx, metav1.ListOptions{})
 	cqDiagCancel()
@@ -308,12 +345,46 @@ func ApplyScenarioQueuesAndWait(
 			it := &cqList.Items[i]
 			cqByN[it.Name] = it
 		}
-		for _, cqN := range sortedMapKeys(cqNames) {
+		for _, cqN := range schema.SortedKeys(cqNames) {
 			obj := cqByN[cqN]
 			if obj == nil {
-				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: missing", cqN))
+				appendDiag(fmt.Sprintf("ClusterQueue/%s: missing", cqN))
 			} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
-				diagParts = append(diagParts, fmt.Sprintf("ClusterQueue/%s: %s", cqN, schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
+				appendDiag(fmt.Sprintf("ClusterQueue/%s: %s", cqN, schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
+			}
+		}
+	}
+	if len(lqKeys) > 0 {
+		lqDiagCtx, lqDiagCancel := k8sclient.WithFastFailTimeout(baseCtx, queueDiagTimeout)
+		lqList, lqDiagErr := client.Kueue().KueueV1beta2().LocalQueues(metav1.NamespaceAll).List(lqDiagCtx, metav1.ListOptions{})
+		lqDiagCancel()
+		if lqDiagErr == nil && lqList != nil {
+			lqByKey := make(map[[2]string]*kueuev1beta2.LocalQueue, len(lqList.Items))
+			for i := range lqList.Items {
+				it := &lqList.Items[i]
+				ns := it.Namespace
+				if ns == "" {
+					ns = schema.DefaultNamespace
+				}
+				lqByKey[[2]string{ns, it.Name}] = it
+			}
+			lqSorted := make([][2]string, 0, len(lqKeys))
+			for lqK := range lqKeys {
+				lqSorted = append(lqSorted, lqK)
+			}
+			slices.SortFunc(lqSorted, func(a, b [2]string) int {
+				if a[0] != b[0] {
+					return strings.Compare(a[0], b[0])
+				}
+				return strings.Compare(a[1], b[1])
+			})
+			for _, lqK := range lqSorted {
+				obj := lqByKey[lqK]
+				if obj == nil {
+					appendDiag(fmt.Sprintf("LocalQueue/%s/%s: missing", lqK[0], lqK[1]))
+				} else if !schema.HasMetaConditionTrue(obj.Status.Conditions, "Active") {
+					appendDiag(fmt.Sprintf("LocalQueue/%s/%s: %s", lqK[0], lqK[1], schema.SummarizeMetaCondition(obj.Status.Conditions, "Active")))
+				}
 			}
 		}
 	}
@@ -324,9 +395,12 @@ func ApplyScenarioQueuesAndWait(
 		for i := range acList.Items {
 			acIt := &acList.Items[i]
 			if !schema.HasMetaConditionTrue(acIt.Status.Conditions, "Active") {
-				diagParts = append(diagParts, fmt.Sprintf("AdmissionCheck/%s: %s", acIt.Name, schema.SummarizeMetaCondition(acIt.Status.Conditions, "Active")))
+				appendDiag(fmt.Sprintf("AdmissionCheck/%s: %s", acIt.Name, schema.SummarizeMetaCondition(acIt.Status.Conditions, "Active")))
 			}
 		}
+	}
+	if omittedDiag > 0 {
+		diagParts = append(diagParts, fmt.Sprintf("... +%d more", omittedDiag))
 	}
 	suffix := ""
 	if len(diagParts) > 0 {

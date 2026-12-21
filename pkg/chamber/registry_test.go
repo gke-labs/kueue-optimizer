@@ -66,24 +66,27 @@ func TestOCIRegistryHTTPClient(t *testing.T) {
 	defer srv.Close()
 
 	ctx := context.Background()
-	if !ProbeRegistryReady(ctx, srv.URL, 2*time.Second) {
-		t.Fatalf("ProbeRegistryReady returned false")
+	client := &http.Client{Transport: newNoProxyHTTPTransport()}
+	defer client.CloseIdleConnections()
+
+	if !probeHTTPReadyWithClient(ctx, client, srv.URL, "/v2/", 2*time.Second) {
+		t.Fatalf("probeHTTPReadyWithClient returned false")
 	}
 
-	digest, err := FetchRegistryManifestDigest(ctx, srv.URL, "kueue", "v1")
+	digest, err := fetchRegistryManifestDigestWithClient(ctx, client, srv.URL, "kueue", "v1")
 	if err != nil || digest != "sha256:deadbeef" {
-		t.Fatalf("FetchRegistryManifestDigest = (%q, %v), want (sha256:deadbeef, nil)", digest, err)
+		t.Fatalf("fetchRegistryManifestDigestWithClient = (%q, %v), want (sha256:deadbeef, nil)", digest, err)
 	}
 	if !strings.Contains(sawAccept, "application/vnd.oci.image.index.v1+json") {
 		t.Errorf("missing OCI index Accept header: %q", sawAccept)
 	}
 
-	entries, err := ListRegistryImages(ctx, srv.URL, "localhost:30500")
+	entries, err := listRegistryImagesWithClient(ctx, client, srv.URL, "localhost:30500")
 	if err != nil {
-		t.Fatalf("ListRegistryImages: %v", err)
+		t.Fatalf("listRegistryImagesWithClient: %v", err)
 	}
 	if len(entries) != 3 {
-		t.Fatalf("ListRegistryImages len = %d, want 3", len(entries))
+		t.Fatalf("listRegistryImagesWithClient len = %d, want 3", len(entries))
 	}
 	if entries[0].Repository != "ext-ctrl" || entries[0].Tag != "dev" || entries[0].ImageRef != "localhost:30500/ext-ctrl:dev" {
 		t.Errorf("unexpected first entry (expected sorted repositories): %+v", entries[0])
@@ -92,8 +95,8 @@ func TestOCIRegistryHTTPClient(t *testing.T) {
 		t.Errorf("unexpected second entry: %+v", entries[1])
 	}
 
-	if err := DeleteRegistryManifest(ctx, srv.URL, "kueue", "sha256:deadbeef"); err != nil {
-		t.Fatalf("DeleteRegistryManifest: %v", err)
+	if err := deleteRegistryManifestWithClient(ctx, client, srv.URL, "kueue", "sha256:deadbeef"); err != nil {
+		t.Fatalf("deleteRegistryManifestWithClient: %v", err)
 	}
 	if !slices.Equal(deletedDigests, []string{"sha256:deadbeef"}) {
 		t.Errorf("deletedDigests = %v", deletedDigests)
@@ -159,11 +162,8 @@ func TestResolveClusterRegistryPortCollisionAvoidance(t *testing.T) {
 }
 
 func TestDockerHelpersAndEphemeralTagCleanup(t *testing.T) {
-	origRunner := dockerCmdRunner
-	t.Cleanup(func() { dockerCmdRunner = origRunner })
-
 	// 1. Distinguish image-not-found from daemon-unavailable.
-	dockerCmdRunner = func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
+	downRunner := func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
 		if len(args) >= 3 && args[0] == "image" && args[1] == "inspect" {
 			if args[2] == "missing:v1" {
 				return DockerExecResult{Stderr: "Error: No such image: missing:v1", ExitCode: 1}, errors.New("exit 1")
@@ -172,22 +172,22 @@ func TestDockerHelpersAndEphemeralTagCleanup(t *testing.T) {
 		}
 		return DockerExecResult{}, nil
 	}
-	exists, err := DockerImageExistsLocally(context.Background(), "missing:v1")
+	exists, err := dockerImageExistsLocallyWithRunner(context.Background(), downRunner, "missing:v1")
 	if err != nil || exists {
 		t.Fatalf("missing image: got (%v, %v), want (false, nil)", exists, err)
 	}
-	if _, err := DockerImageExistsLocally(context.Background(), "any:v1"); !errors.Is(err, ErrDockerUnavailable) {
+	if _, err := dockerImageExistsLocallyWithRunner(context.Background(), downRunner, "any:v1"); !errors.Is(err, ErrDockerUnavailable) {
 		t.Fatalf("daemon down: got err=%v, want ErrDockerUnavailable", err)
 	}
 
 	// 2. PrepareAdhocKueueImageBeforeDeploy fails fast on unqualified local ref when Docker is down,
 	//    but allows remote registry ref.
-	mgrLocal, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c1", KueueImage: "my-local-kueue:dev"})
+	mgrLocal, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c1", KueueImage: "my-local-kueue:dev", DockerRunner: downRunner})
 	defer mgrLocal.Close()
 	if err := mgrLocal.PrepareAdhocKueueImageBeforeDeploy(context.Background()); err == nil {
 		t.Errorf("expected error for unqualified local image when Docker is down")
 	}
-	mgrRemote, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c2", KueueImage: "docker.io/myorg/kueue:v1"})
+	mgrRemote, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c2", KueueImage: "docker.io/myorg/kueue:v1", DockerRunner: downRunner})
 	defer mgrRemote.Close()
 	if err := mgrRemote.PrepareAdhocKueueImageBeforeDeploy(context.Background()); err != nil {
 		t.Errorf("expected remote image allowed when Docker is down, got %v", err)
@@ -195,14 +195,14 @@ func TestDockerHelpersAndEphemeralTagCleanup(t *testing.T) {
 
 	// 3. PushImageToChamberRegistry always runs `docker rmi` on ephemeral tag even on push failure.
 	var cmds [][]string
-	dockerCmdRunner = func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
+	pushRunner := func(_ context.Context, _ time.Duration, _ bool, args ...string) (DockerExecResult, error) {
 		cmds = append(cmds, slices.Clone(args))
 		if len(args) > 0 && args[0] == "push" {
 			return DockerExecResult{Stderr: "push error", ExitCode: 1}, errors.New("exit 1")
 		}
 		return DockerExecResult{}, nil
 	}
-	mgrPush, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c3"})
+	mgrPush, _ := NewChamberManager(ChamberOptions{ChamberNamespace: "c3", DockerRunner: pushRunner})
 	defer mgrPush.Close()
 	mgrPush.registryBaseURLOverride = "http://127.0.0.1:1"
 	_, _, pushErr := mgrPush.PushImageToChamberRegistry(context.Background(), "my-local:v1", "kueue", "v1", false)

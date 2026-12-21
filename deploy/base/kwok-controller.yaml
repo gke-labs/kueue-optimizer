@@ -42,6 +42,8 @@ spec:
       app.kubernetes.io/component: kwok-controller
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: kwok-controller
         app.kubernetes.io/part-of: kueue-optimizer
@@ -64,11 +66,16 @@ spec:
         - --node-port=10247
         - --server-address=0.0.0.0:10247
         - --node-lease-duration-seconds=40
+        - --v=ERROR
         env:
         - name: POD_IP
           valueFrom:
             fieldRef:
               fieldPath: status.podIP
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 768MiB
         ports:
         - name: http
           containerPort: 10247
@@ -102,7 +109,6 @@ spec:
             cpu: 540m
             memory: 691Mi
           limits:
-            cpu: 5400m
             memory: 5530Mi
         volumeMounts:
         - name: pki

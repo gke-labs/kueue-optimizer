@@ -82,6 +82,19 @@ var (
 		{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "AdmissionCheck"}:        true,
 		{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "MultiKueueConfig"}:      true,
 		{APIVersion: "kueue.x-k8s.io/v1beta2", Kind: "MultiKueueCluster"}:     true,
+		// Legacy Kueue v1beta1 / v1alpha1 API versions emitted by older clusters/scrapes;
+		// normalized to kueue.x-k8s.io/v1beta2 in prepareKueueOrNSDoc.
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "ClusterQueue"}:          true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "LocalQueue"}:            true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "ResourceFlavor"}:        true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "Topology"}:              true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "Cohort"}:                true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "WorkloadPriorityClass"}: true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "AdmissionCheck"}:        true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "MultiKueueConfig"}:      true,
+		{APIVersion: "kueue.x-k8s.io/v1beta1", Kind: "MultiKueueCluster"}:     true,
+		{APIVersion: "kueue.x-k8s.io/v1alpha1", Kind: "Topology"}:             true,
+		{APIVersion: "kueue.x-k8s.io/v1alpha1", Kind: "Cohort"}:               true,
 	}
 
 	ServerMetadataFields = []string{
@@ -103,15 +116,18 @@ var (
 	}
 
 	KueueAdmissionInjectedAnnotations = map[string]bool{
-		"kueue.x-k8s.io/workload":           true,
-		"kueue.x-k8s.io/cluster-queue-name": true,
-		"kueue.x-k8s.io/local-queue-name":   true,
-		"kueue.x-k8s.io/podset":             true,
+		"kueue.x-k8s.io/workload":                  true,
+		"kueue.x-k8s.io/cluster-queue-name":        true,
+		"kueue.x-k8s.io/local-queue-name":          true,
+		"kueue.x-k8s.io/podset":                    true,
+		"kueue.x-k8s.io/admission-gated-by":        true,
+		"kueue.x-k8s.io/podset-topology-spreading": true,
 	}
 
 	MultiKueueWorkloadMetaKeys = []string{
 		"kueue.x-k8s.io/prebuilt-workload-name",
 		"kueue.x-k8s.io/multikueue-origin",
+		"kueue.x-k8s.io/multikueue-origin-uid",
 	}
 
 	standalonePodKeepLabels = map[string]bool{
@@ -170,13 +186,13 @@ func ValidateWorkflowEvents(workflowEvents []schema.WorkflowEvent, wfFile string
 		if !schema.ContractEventTypes[evType] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow eventType %q; allowed: %v.",
-				wfFile, idx, evType, sortedMapKeys(schema.ContractEventTypes),
+				wfFile, idx, evType, schema.SortedKeys(schema.ContractEventTypes),
 			)
 		}
 		if ev.WorkloadState != "" && !schema.ContractWorkloadStates[ev.WorkloadState] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow workloadState %q; allowed: %v.",
-				wfFile, idx, ev.WorkloadState, sortedMapKeys(schema.ContractWorkloadStates),
+				wfFile, idx, ev.WorkloadState, schema.SortedKeys(schema.ContractWorkloadStates),
 			)
 		}
 		if !ev.HasPayload {
@@ -187,7 +203,7 @@ func ValidateWorkflowEvents(workflowEvents []schema.WorkflowEvent, wfFile string
 		if !AllowedWorkflowKinds[kind] {
 			return fmt.Errorf(
 				"%s event #%d: disallowed workflow objectKind %q; allowed kinds: %v.",
-				wfFile, idx, kind, sortedMapKeys(AllowedWorkflowKinds),
+				wfFile, idx, kind, schema.SortedKeys(AllowedWorkflowKinds),
 			)
 		}
 		wfName, err := schema.ValidateDNSSubdomain(pl.Name, fmt.Sprintf("%s event #%d payload.name", wfFile, idx))

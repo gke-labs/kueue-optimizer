@@ -26,6 +26,8 @@ spec:
       app.kubernetes.io/component: kube-scheduler
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: kube-scheduler
         app.kubernetes.io/part-of: kueue-optimizer
@@ -45,13 +47,17 @@ spec:
         command:
         - kube-scheduler
         args:
-        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
-        - --leader-elect=false
         - --bind-address=0.0.0.0
         - --secure-port=10259
         - --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics
-        - --kube-api-qps=5000
-        - --kube-api-burst=10000
+        - --v=0
+        - --feature-gates=SchedulerAsyncAPICalls=true
+        - --config=/etc/kubernetes/scheduler/kube-scheduler-config.yaml
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 768MiB
         ports:
         - name: https
           containerPort: 10259
@@ -85,9 +91,15 @@ spec:
             cpu: 540m
             memory: 691Mi
           limits:
-            cpu: 5400m
             memory: 5530Mi
         volumeMounts:
         - name: pki
           mountPath: /etc/kubernetes/pki
           readOnly: true
+        - name: kube-scheduler-config
+          mountPath: /etc/kubernetes/scheduler
+          readOnly: true
+      volumes:
+      - name: kube-scheduler-config
+        configMap:
+          name: kube-scheduler-config

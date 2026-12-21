@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -29,7 +30,7 @@ func buildTypedJobSetWorkloadNamespaceSet(workloads []kueuev1beta2.Workload) map
 	out := make(map[NamespacedKey]bool)
 	for i := range workloads {
 		wl := &workloads[i]
-		ns := defaultNamespace(wl.Namespace)
+		ns := cmp.Or(wl.Namespace, schema.DefaultNamespace)
 		for _, ref := range wl.OwnerReferences {
 			if ref.Kind == "JobSet" && ref.Name != "" {
 				out[NamespacedKey{Namespace: ns, Name: ref.Name}] = true
@@ -48,7 +49,7 @@ func isTypedChildJobWorkloadOfTrackedJobSet(wl *kueuev1beta2.Workload, jobSetWLs
 			return false
 		}
 	}
-	ns := defaultNamespace(wl.Namespace)
+	ns := cmp.Or(wl.Namespace, schema.DefaultNamespace)
 	parentJS := wl.Labels["jobset.sigs.k8s.io/jobset-name"]
 	if parentJS == "" {
 		for i := range wl.Spec.PodSets {
@@ -66,7 +67,7 @@ func iterDeduplicatedTypedWorkloads(workloads []kueuev1beta2.Workload) []*kueuev
 	out := make([]*kueuev1beta2.Workload, 0, len(workloads))
 	for i := range workloads {
 		wl := &workloads[i]
-		if schema.SatSystemNamespaces[defaultNamespace(wl.Namespace)] {
+		if schema.SatSystemNamespaces[cmp.Or(wl.Namespace, schema.DefaultNamespace)] {
 			continue
 		}
 		if isTypedChildJobWorkloadOfTrackedJobSet(wl, jobSetWLs) {
@@ -119,7 +120,7 @@ func partitionAndIndexTypedPods(
 
 	for i := range pods {
 		pod := &pods[i]
-		pNS := defaultNamespace(pod.Namespace)
+		pNS := cmp.Or(pod.Namespace, schema.DefaultNamespace)
 		if pNS == schema.ChamberInfraNamespace {
 			infraPods = append(infraPods, pod)
 			continue

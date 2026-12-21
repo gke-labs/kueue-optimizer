@@ -374,7 +374,11 @@ func TestPerPodSetM1PartialM3AndStatesM4(t *testing.T) {
 			},
 		},
 	}
-	rows, sub := ComputeEffectiveClusterSaturation(snap, 100, 200)
+	comp := ComputeSaturationComponents(snap, 100, 200)
+	if comp == nil {
+		t.Fatalf("M4 infra-pods ComputeSaturationComponents returned nil")
+	}
+	rows, sub := FormatSaturationReport(comp.CapResSec, comp.AvgCap, comp.Acc, 100)
 	if len(rows) == 0 || !strings.Contains(sub, "Initial Infra Pods: 1 (completed=0, active_at_end=1)") {
 		t.Errorf("M4 infra-pods accounting failed: rows=%v sub=%s", rows, sub)
 	}

@@ -23,6 +23,8 @@ spec:
   backoffLimit: 20
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: sample-queues-setup
         app.kubernetes.io/part-of: kueue-optimizer

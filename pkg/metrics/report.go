@@ -45,6 +45,13 @@ type SingleChamberReportOptions struct {
 	RootDir             string
 	JSONOut             string
 
+	// Optional control-plane fidelity & header diagnostic context supplied by testrunner.
+	Speedup              float64
+	ScrapedAdmissions    int
+	ScrapedSpanSec       float64
+	PlacementWarnings    []string
+	StrippedFeatureGates []string
+
 	// Optional programmatic dependencies (used by runners and unit tests).
 	HostClient        *k8sclient.HostClient
 	HostKubeconfig    string
@@ -54,21 +61,24 @@ type SingleChamberReportOptions struct {
 
 // SingleChamberReportMetadata holds top-level run metadata in single-chamber JSON reports.
 type SingleChamberReportMetadata struct {
-	ChamberNamespace  string  `json:"chamberNamespace"`
-	WorkloadNamespace string  `json:"workloadNamespace"`
-	QueueingStrategy  string  `json:"queueingStrategy"`
-	StartEpoch        float64 `json:"startEpoch"`
-	EndEpoch          float64 `json:"endEpoch"`
-	QueryEndEpoch     float64 `json:"queryEndEpoch"`
-	DurationSec       float64 `json:"durationSec"`
-	StepSec           float64 `json:"stepSec"`
-	JobSetCount       int     `json:"jobsetCount"`
-	TotalPods         int     `json:"totalPods"`
+	ChamberNamespace     string   `json:"chamberNamespace"`
+	WorkloadNamespace    string   `json:"workloadNamespace"`
+	QueueingStrategy     string   `json:"queueingStrategy"`
+	StartEpoch           float64  `json:"startEpoch"`
+	EndEpoch             float64  `json:"endEpoch"`
+	QueryEndEpoch        float64  `json:"queryEndEpoch"`
+	DurationSec          float64  `json:"durationSec"`
+	StepSec              float64  `json:"stepSec"`
+	JobSetCount          int      `json:"jobsetCount"`
+	TotalPods            int      `json:"totalPods"`
+	PlacementWarnings    []string `json:"placementWarnings,omitempty"`
+	StrippedFeatureGates []string `json:"strippedFeatureGates,omitempty"`
 }
 
 // SingleChamberReport holds the structured single-chamber metrics report written when JSONOut is set.
 type SingleChamberReport struct {
 	Metadata           SingleChamberReportMetadata `json:"metadata"`
+	Diagnostics        *ControlPlaneDiagnostics    `json:"diagnostics,omitempty"`
 	GaugeRows          [][]string                  `json:"gaugeRows"`
 	CounterRows        [][]string                  `json:"counterRows"`
 	HistogramRows      [][]string                  `json:"histogramRows"`
@@ -164,6 +174,12 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	_, _ = fmt.Fprintf(out, "  Total Duration          : %.1fs (%dm %02ds)\n", durationSec, mins, secs)
 	_, _ = fmt.Fprintf(out, "  Total Workloads/JobSets : %d\n", opts.JobSetCount)
 	_, _ = fmt.Fprintf(out, "  Total Pods Executed     : %d\n", opts.TotalPods)
+	if len(opts.StrippedFeatureGates) > 0 {
+		_, _ = fmt.Fprintf(out, "  WARNING Stripped Gates  : %s\n", strings.Join(opts.StrippedFeatureGates, "; "))
+	}
+	for _, w := range opts.PlacementWarnings {
+		_, _ = fmt.Fprintf(out, "  WARNING Placement       : %s\n", w)
+	}
 	_, _ = fmt.Fprintln(out, "================================================================================")
 
 	_, _ = fmt.Fprintf(out, "  [1/4] Connecting to Prometheus in namespace '%s'...\n", opts.Namespace)
@@ -200,14 +216,20 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 
 	rangeExpr, endInstantExpr, startHistExpr := BuildCatalogPromQLSelectors(KueueMetricsCatalog)
 	_, _ = fmt.Fprintln(out, "  [2/4] Fetching Gauge & Counter time-series from Prometheus...")
-	allRangeSeries, err := client.QueryRange(ctx, rangeExpr, rangeStart, queryEnd, effectiveStep)
+	allRangeSeries, actualStep, promRangeNotes, err := QueryCatalogRangeWithFallback(
+		ctx, client, KueueMetricsCatalog, rangeExpr, rangeStart, queryEnd, effectiveStep, out,
+	)
 	if err != nil {
 		return err
+	}
+	if actualStep > effectiveStep {
+		effectiveStep = actualStep
+		counterWindowSec = math.Max(windowSec, effectiveStep)
 	}
 	rangeByName := IndexSeriesByName(allRangeSeries)
 
 	_, _ = fmt.Fprintln(out, "  [3/4] Fetching Histogram buckets & counts from Prometheus...")
-	endInstantSeries, err := client.QueryInstant(ctx, endInstantExpr, queryEnd)
+	endInstantSeries, err := client.QueryInstant(ctx, augmentInstantSelectorWithControlPlaneDiagnostics(endInstantExpr), queryEnd)
 	if err != nil {
 		return err
 	}
@@ -224,11 +246,28 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	endHistByName := IndexSeriesByName(endHistSeries)
 	MergeInstantCounterSamples(rangeByName, endCounterSeries)
 
-	startHistSeries, err := client.QueryInstant(ctx, startHistExpr, baselineTime)
+	startHistSeries, err := client.QueryInstant(ctx, augmentInstantSelectorWithControlPlaneDiagnostics(startHistExpr), baselineTime)
 	if err != nil {
 		return err
 	}
 	startHistByName := IndexSeriesByName(startHistSeries)
+
+	cpDiag := ComputeControlPlaneDiagnostics(
+		startHistByName,
+		endHistByName,
+		durationSec,
+		opts.ScrapedAdmissions,
+		opts.ScrapedSpanSec,
+		opts.Speedup,
+	)
+	if cpDiag.HasData() || len(cpDiag.Warnings) > 0 {
+		for _, ln := range FormatControlPlaneDiagnosticsLines(cpDiag) {
+			_, _ = fmt.Fprintln(out, ln)
+		}
+		for _, w := range cpDiag.Warnings {
+			_, _ = fmt.Fprintf(out, "  WARNING Control Plane   : %s\n", w)
+		}
+	}
 
 	_, _ = fmt.Fprintf(
 		out,
@@ -462,7 +501,17 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	_, _ = fmt.Fprintln(out, "================================================================================")
 
 	if strings.TrimSpace(opts.JSONOut) != "" {
-		warnings := make([]string, 0, len(histogramResetWarnings)+len(waitTimeResetWarnings)+1)
+		// Keep report.Warnings scoped to metrics-collection, snapshot, reset, and
+		// feature-gate integrity issues. Advisory host-environment notices
+		// (PlacementWarnings and cpDiag.Warnings) are printed in the header and
+		// preserved in metadata.placementWarnings / diagnostics.warnings so
+		// single-node or CI clusters (e.g. kind) do not falsely fail functional
+		// verification on unavoidable host co-location or runner CPU noise.
+		warnings := make([]string, 0, len(promRangeNotes)+len(opts.StrippedFeatureGates)+len(histogramResetWarnings)+len(waitTimeResetWarnings)+1)
+		warnings = append(warnings, promRangeNotes...)
+		if len(opts.StrippedFeatureGates) > 0 {
+			warnings = append(warnings, "Stripped feature gates: "+strings.Join(opts.StrippedFeatureGates, "; "))
+		}
 		if snapshotErr != nil {
 			warnings = append(warnings, fmt.Sprintf("Failed to capture live cluster snapshot: %s", sanitizeErrorSummary(snapshotErr.Error(), 180)))
 		}
@@ -476,19 +525,26 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 		if fairnessByRes == nil {
 			fairnessByRes = []ResourceFairness{}
 		}
+		var diagOut *ControlPlaneDiagnostics
+		if cpDiag.HasData() || len(cpDiag.Warnings) > 0 {
+			diagOut = cpDiag
+		}
 		report := &SingleChamberReport{
 			Metadata: SingleChamberReportMetadata{
-				ChamberNamespace:  opts.Namespace,
-				WorkloadNamespace: workloadNS,
-				QueueingStrategy:  queueingStrategy,
-				StartEpoch:        opts.StartEpoch,
-				EndEpoch:          opts.EndEpoch,
-				QueryEndEpoch:     queryEnd,
-				DurationSec:       durationSec,
-				StepSec:           effectiveStep,
-				JobSetCount:       opts.JobSetCount,
-				TotalPods:         opts.TotalPods,
+				ChamberNamespace:     opts.Namespace,
+				WorkloadNamespace:    workloadNS,
+				QueueingStrategy:     queueingStrategy,
+				StartEpoch:           opts.StartEpoch,
+				EndEpoch:             opts.EndEpoch,
+				QueryEndEpoch:        queryEnd,
+				DurationSec:          durationSec,
+				StepSec:              effectiveStep,
+				JobSetCount:          opts.JobSetCount,
+				TotalPods:            opts.TotalPods,
+				PlacementWarnings:    opts.PlacementWarnings,
+				StrippedFeatureGates: opts.StrippedFeatureGates,
 			},
+			Diagnostics:        diagOut,
 			GaugeRows:          nonNilRows(gaugeRows),
 			CounterRows:        nonNilRows(counterRows),
 			HistogramRows:      nonNilRows(histogramRows),

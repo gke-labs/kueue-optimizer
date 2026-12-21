@@ -230,7 +230,7 @@ func TestVanillaAndChamberT0ParityBoundPendingAndTerminalPodDeletion(t *testing.
 	}
 }
 
-func TestPR28R2PhaseAPodGroupAndManagementOriginUID(t *testing.T) {
+func TestPhaseAPodGroupAndManagementOriginUID(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	// 1. Phase A PodGroup indexing: duration hints + prebuiltWorkloadToOwner indexed under PodGroup,

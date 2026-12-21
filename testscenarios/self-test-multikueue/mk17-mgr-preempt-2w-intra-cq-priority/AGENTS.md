@@ -1,17 +1,13 @@
-# Agent Execution & Verification Guide — `mk17-mgr-preempt-2w-intra-cq-priority`
+# `mk17-mgr-preempt-2w-intra-cq-priority` — Management Intra-CQ Priority Preemption & Remote Worker Cleanup (`LowerPriority` — Twin of mk16)
 
-> **Management Intra-CQ Priority Preemption & Remote Worker Cleanup (`LowerPriority` — Twin of mk16)**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `2` workers (`worker-01, worker-02`) + `1` management cluster (`3` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `2` workers (`worker-01, worker-02`; `3` chambers total)
+- **Paired Counterpart:** [`mk16-mgr-preempt-2w-disabled-control`](../mk16-mgr-preempt-2w-disabled-control/AGENTS.md)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk17-mgr-preempt-2w-intra-cq-priority --namespace-prefix mk17 --base-port 16610
   ```
-
-- **Paired Cross-Examination Counterpart:** [`mk16-mgr-preempt-2w-disabled-control`](../mk16-mgr-preempt-2w-disabled-control/AGENTS.md)
 
 ## Expected Metrics & Invariants
 

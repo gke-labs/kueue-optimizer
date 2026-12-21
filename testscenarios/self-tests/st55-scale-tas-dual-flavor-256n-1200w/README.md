@@ -4,18 +4,9 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `50s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `75s`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~58%–88% (1,200 completed)` | `47.2%` | `66.6%` |
->
-> Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st55-scale-tas-dual-flavor-256n-1200w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st55 --port 16455`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~50s` vs. `~75s`, cause: control-plane load — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.4`: `47.2%` (`~50s`) -> `66.6%` (`~75s`; target: `~58%–88% (1,200 completed)`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st55-scale-tas-dual-flavor-256n-1200w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st55 --port 16455`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

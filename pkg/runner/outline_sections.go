@@ -74,7 +74,7 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 	accelTotStr := ""
 	if len(ns.totalAccels) > 0 {
 		var parts []string
-		for _, rk := range sortedMapKeys(ns.totalAccels) {
+		for _, rk := range schema.SortedKeys(ns.totalAccels) {
 			parts = append(parts, fmt.Sprintf("%d %s", ns.totalAccels[rk], rk))
 		}
 		accelTotStr = ", " + strings.Join(parts, ", ")
@@ -132,7 +132,7 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 	accelLoadStr := ""
 	if len(ns.totalAccels) > 0 {
 		var parts []string
-		for _, rk := range sortedMapKeys(ns.totalAccels) {
+		for _, rk := range schema.SortedKeys(ns.totalAccels) {
 			totAcc := ns.totalAccels[rk]
 			usedAcc := iu.accelsUsed[rk]
 			parts = append(parts, fmt.Sprintf("%s=%d/%d (%.1f%%)", rk, usedAcc, totAcc, pct(float64(usedAcc), float64(totAcc))))
@@ -159,7 +159,7 @@ func printOutlineNodesAndInitialUsage(w io.Writer, bundle *ScenarioBundle, ns cl
 			finStr = fmt.Sprintf("%d finite (remaining %.1fs .. %.1fs)", len(iu.finiteDurs), minF, maxF)
 		}
 		fmt.Fprintf(w, "      Initial Pod Lifetimes : %s, %d infinite/super-long\n", finStr, iu.infiniteCount)
-		sortedNodes := sortedMapKeys(iu.podsByNode)
+		sortedNodes := schema.SortedKeys(iu.podsByNode)
 		for i, nName := range sortedNodes {
 			if i >= 8 {
 				fmt.Fprintf(w, "        - ... and %d more node(s) with initial pods\n", len(sortedNodes)-8)
@@ -202,7 +202,7 @@ func printOutlineQueuesSection(
 				rfTopo = string(*rf.Spec.TopologyName)
 			}
 			var lParts []string
-			for _, k := range sortedMapKeys(rfLabels) {
+			for _, k := range schema.SortedKeys(rfLabels) {
 				lParts = append(lParts, k+"="+rfLabels[k])
 			}
 			lblS := "any"
@@ -347,7 +347,7 @@ func printOutlineWorkflowsSection(w io.Writer, bundle *ScenarioBundle, ql queueL
 			return "none"
 		}
 		var parts []string
-		for _, k := range sortedMapKeys(m) {
+		for _, k := range schema.SortedKeys(m) {
 			parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
 		}
 		return strings.Join(parts, ", ")

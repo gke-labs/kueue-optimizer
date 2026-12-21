@@ -112,6 +112,15 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 		return "", err
 	}
 
+	if m.SinglePod {
+		m.mu.Lock()
+		keepReg := m.standaloneRegistryStaged
+		m.mu.Unlock()
+		if err := prepareSinglePodDeployDir(baseDst, deployDir, keepReg); err != nil {
+			return "", err
+		}
+	}
+
 	effWFPR, effFG, err := ReconcileWaitForPodsReadyFeatureGates(m.WaitForPodsReady, m.KueueFeatureGates, nil, nil)
 	if err != nil {
 		return "", err
@@ -122,7 +131,11 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	}
 
 	enableFS := m.EnableFairSharing
-	renderedCfg, sanitizedFG, _, err := RenderKueueControllerConfig(baseDst, RenderKueueControllerConfigOptions{
+	pprofAddr := ""
+	if m.EnablePprof {
+		pprofAddr = fmt.Sprintf(":%d", schema.DefaultKueuePprofPort)
+	}
+	renderedCfg, sanitizedFG, _, strippedFG, err := RenderKueueControllerConfigDetailed(baseDst, RenderKueueControllerConfigOptions{
 		EnableFairSharing:               &enableFS,
 		FairSharingStrategies:           m.FairSharingStrategies,
 		SetAFS:                          true,
@@ -135,7 +148,10 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 		FeatureGates:                    effFG,
 		KueueBuildDir:                   m.KueueBuildDir,
 		AllowUnknownFeatureGates:        allowUnknownFG,
+		StrictFeatureGates:              m.StrictFeatureGates,
 		EmitFeatureGateWarnings:         true,
+		SetPprofBindAddress:             m.EnablePprof,
+		PprofBindAddress:                pprofAddr,
 		SetResources:                    true,
 		ResourcesBlock:                  m.KueueResourcesConfig,
 		SetManageJobsWithoutQueue:       true,
@@ -151,6 +167,7 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	m.mu.Lock()
 	m.effectiveWFPRConfig = effWFPR
 	m.effectiveFeatureGates = sanitizedFG
+	m.strippedFeatureGates = slices.Clone(strippedFG)
 	if renderedCfg != "" {
 		m.renderedControllerManagerConfigYAML = renderedCfg
 	}
@@ -168,6 +185,14 @@ func (m *ChamberManager) PrepareTmpDeployDir(ctx context.Context, opts PrepareDe
 	}
 	if err := PatchChamberResourceProfile(baseDst, m.ResourceProfile); err != nil {
 		return "", err
+	}
+	if err := PatchComponentResourceProfiles(baseDst, m.APIServerResourceProfile, m.EtcdResourceProfile, m.KueueResourceProfile); err != nil {
+		return "", err
+	}
+	if m.EnablePprof {
+		if err := PatchKueuePprofManifest(baseDst, schema.DefaultKueuePprofPort); err != nil {
+			return "", err
+		}
 	}
 
 	if len(m.Extensions) > 0 {
@@ -264,7 +289,7 @@ func (m *ChamberManager) ApplyChamberManifests(ctx context.Context, dir string) 
 	if err != nil {
 		return err
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(rendered)
+	docs, err := schema.ParseYAMLUnstructured(rendered)
 	if err != nil {
 		return fmt.Errorf("parse rendered kustomize manifests from %q: %w", dir, err)
 	}
@@ -431,7 +456,7 @@ func (m *ChamberManager) ApplyExtensionVirtualResources(ctx context.Context, tim
 		if err != nil {
 			return err
 		}
-		ordered := OrderNamespacesFirst(subbed)
+		ordered := schema.OrderNamespacesFirst(subbed)
 		m.printf("==> Applying %d extension virtual manifest(s) to kwok-kube-apiserver...\n", len(ordered))
 		// Apply Namespace docs first, then remaining manifests.
 		var nsDocs, restDocs []*unstructured.Unstructured
@@ -608,7 +633,7 @@ func (m *ChamberManager) ApplyKWOKStages(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read %q: %w", stagesPath, err)
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
+	docs, err := schema.ParseYAMLUnstructured(string(raw))
 	if err != nil {
 		return fmt.Errorf("parse %q: %w", stagesPath, err)
 	}

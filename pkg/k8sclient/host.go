@@ -427,8 +427,8 @@ func (h *HostClient) SSAApplyDocs(ctx context.Context, docs []*unstructured.Unst
 			_, patchErr = h.dynamic.Resource(gvr).Patch(ctx, name, types.ApplyPatchType, payload, patchOpts)
 		}
 		if patchErr != nil {
+			hdr := schema.DescribeK8sObjHeader(doc.Object)
 			safeObj := RedactObjForLogging(doc.Object, "", kind == "Secret")
-			hdr := DescribeK8sObjHeader(safeObj)
 			yamlStr := formatRedactedObjAsYAML(safeObj)
 			return annotateGKEAuthError(fmt.Errorf(
 				"SSA apply %s failed: %w\n\n--- Object YAML that caused the issue (%s) ---\n%s\n---",

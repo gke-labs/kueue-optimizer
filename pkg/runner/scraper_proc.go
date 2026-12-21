@@ -76,18 +76,20 @@ func (s *ScraperProcessHandle) Done() <-chan struct{} {
 
 // StartScraperOptions configures StartClusterScraper.
 type StartScraperOptions struct {
-	ScraperBin        string
-	KubeconfigPath    string
-	OutputDir         string
-	IntervalSec       string
-	HashNames         bool
-	FullAnonymization bool
-	HashAllLabels     bool
-	HashLabelKeys     bool
-	AllowPlainLabels  []string
-	DictionaryFile    string
-	ClusterName       string
-	Env               map[string]string
+	ScraperBin          string
+	KubeconfigPath      string
+	OutputDir           string
+	IntervalSec         string
+	HashNames           bool
+	FullAnonymization   bool
+	StrictAnonymization bool
+	HashAllLabels       bool
+	HashLabelKeys       bool
+	AllowPlainLabels    []string
+	DictionaryFile      string
+	LeakReportFile      string
+	ClusterName         string
+	Env                 map[string]string
 }
 
 // ResolveScraperBinary returns the absolute path to cluster-scraper, failing with build instructions if missing.
@@ -187,11 +189,10 @@ func ResolveAndValidateDictionaryPath(dictionaryFile, outputDir string) (string,
 	return dictPath, nil
 }
 
-// MultiKueueClusterDictionaryPath derives a per-cluster dictionary path next to baseDictionary.
-func MultiKueueClusterDictionaryPath(baseDictionary, clusterKey string) (string, error) {
-	rawBase := strings.TrimSpace(baseDictionary)
+func deriveMultiKueueSuffixedPath(basePath, baseLabel, clusterKey string) (string, error) {
+	rawBase := strings.TrimSpace(basePath)
 	if rawBase == "" {
-		return "", errors.New("base_dictionary must not be empty")
+		return "", fmt.Errorf("%s must not be empty", baseLabel)
 	}
 	cleanKey := strings.TrimSpace(clusterKey)
 	if cleanKey == "" {
@@ -207,6 +208,16 @@ func MultiKueueClusterDictionaryPath(baseDictionary, clusterKey string) (string,
 	return filepath.Join(filepath.Dir(resolved), fmt.Sprintf("%s.%s%s", stem, cleanKey, ext)), nil
 }
 
+// MultiKueueClusterDictionaryPath derives a per-cluster dictionary path next to baseDictionary.
+func MultiKueueClusterDictionaryPath(baseDictionary, clusterKey string) (string, error) {
+	return deriveMultiKueueSuffixedPath(baseDictionary, "base_dictionary", clusterKey)
+}
+
+// MultiKueueClusterLeakReportPath derives a per-cluster anonymization leak-report path next to baseLeakReport.
+func MultiKueueClusterLeakReportPath(baseLeakReport, clusterKey string) (string, error) {
+	return deriveMultiKueueSuffixedPath(baseLeakReport, "base_leak_report", clusterKey)
+}
+
 // StartClusterScraper clears stale trace files in OutputDir and starts one cluster-scraper subprocess.
 func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error) {
 	allowEntries := make([]string, 0, len(opts.AllowPlainLabels))
@@ -216,16 +227,17 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 		}
 	}
 	allowlistRequested := opts.HashAllLabels || opts.HashLabelKeys || len(opts.AllowPlainLabels) > 0
-	if allowlistRequested && !(opts.HashNames || opts.FullAnonymization) {
+	hashAny := opts.HashNames || opts.FullAnonymization || opts.StrictAnonymization
+	if allowlistRequested && !hashAny {
 		return nil, errors.New(
 			"--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys " +
-				"require --scrape-hash-names or --scrape-full-anonymization",
+				"require --scrape-hash-names, --scrape-full-anonymization, or --scrape-strict-anonymization",
 		)
 	}
 	dictPath := ""
 	if strings.TrimSpace(opts.DictionaryFile) != "" {
-		if !(opts.HashNames || opts.FullAnonymization) {
-			return nil, errors.New("--scrape-dictionary-file requires --scrape-hash-names or --scrape-full-anonymization")
+		if !hashAny {
+			return nil, errors.New("--scrape-dictionary-file requires --scrape-hash-names, --scrape-full-anonymization, or --scrape-strict-anonymization")
 		}
 		var err error
 		dictPath, err = ResolveAndValidateDictionaryPath(opts.DictionaryFile, opts.OutputDir)
@@ -257,7 +269,9 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 	if opts.ClusterName != "" {
 		args = append(args, "--cluster-name", opts.ClusterName)
 	}
-	if opts.FullAnonymization {
+	if opts.StrictAnonymization {
+		args = append(args, "--strict-anonymization")
+	} else if opts.FullAnonymization {
 		args = append(args, "--full-anonymization")
 	} else if opts.HashNames {
 		args = append(args, "--hash-names")
@@ -273,6 +287,13 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 	}
 	if dictPath != "" {
 		args = append(args, "--dictionary-file", dictPath)
+	}
+	if lr := strings.TrimSpace(opts.LeakReportFile); lr != "" {
+		if err := os.MkdirAll(filepath.Dir(lr), 0o755); err != nil {
+			return nil, err
+		}
+		_ = os.Remove(lr)
+		args = append(args, "--leak-report-file", lr)
 	}
 
 	readyTmp, err := os.CreateTemp("", "kueue-optimizer-scraper-ready-*.ready")
@@ -297,7 +318,7 @@ func StartClusterScraper(opts StartScraperOptions) (*ScraperProcessHandle, error
 	if rawSalt, exists := childEnvMap[HashSaltEnv]; exists {
 		stripped := strings.TrimSpace(rawSalt)
 		if stripped != "" {
-			if (opts.HashNames || opts.FullAnonymization) && len(stripped) < MinHashSaltLen {
+			if hashAny && len(stripped) < MinHashSaltLen {
 				_ = os.Remove(readyFile)
 				return nil, fmt.Errorf(
 					"%s must be at least %d non-whitespace characters (got %d; e.g. openssl rand -hex 32)",
@@ -504,10 +525,6 @@ func waitForScraperT0Barrier(
 				counts["ClusterQueue"] >= expectedByKind["ClusterQueue"] &&
 				counts["MultiKueueCluster"] >= expectedByKind["MultiKueueCluster"]
 			if (!allZeroExpected || totalEvents > 0) && countsMet {
-				if handle.ReadyFile == "" {
-					time.Sleep(250 * time.Millisecond)
-					return nil
-				}
 				if time.Since(lastGrowth) >= jsonlFallbackQuiescence {
 					return nil
 				}

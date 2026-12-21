@@ -24,7 +24,7 @@ import (
 	"testing"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func runCLI(t *testing.T, args ...string) (int, string, string) {
@@ -279,6 +279,22 @@ func TestPairedBoolFlagsAndAliases(t *testing.T) {
 			t.Fatalf("expected invalid choice error")
 		}
 	})
+
+	t.Run("incluster_runner_flags", func(t *testing.T) {
+		opts, _, _, err := parseTestrunnerArgsWithEnv([]string{"--runner-image=busybox:test"}, false)
+		if err != nil {
+			t.Fatalf("--runner-image parse failed: %v", err)
+		}
+		if opts.RunnerImage != "busybox:test" {
+			t.Fatalf("unexpected runner image: %q", opts.RunnerImage)
+		}
+		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--local"}, false); err == nil {
+			t.Fatalf("expected error for removed --local flag")
+		}
+		if _, _, _, err := parseTestrunnerArgsWithEnv([]string{"--execution-mode=local"}, false); err == nil {
+			t.Fatalf("expected error for removed --execution-mode flag")
+		}
+	})
 }
 
 func TestTestrunnerDryRun(t *testing.T) {
@@ -301,9 +317,9 @@ func TestChamberRenderAdhocOnly(t *testing.T) {
 	if strings.Contains(out, "Note:") {
 		t.Fatalf("unexpected Note: line on stdout of chamber render")
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(out)
+	docs, err := schema.ParseYAMLUnstructured(out)
 	if err != nil {
-		t.Fatalf("ParseYAMLDocuments failed: %v", err)
+		t.Fatalf("ParseYAMLUnstructured failed: %v", err)
 	}
 	if len(docs) < 20 {
 		t.Fatalf("expected >= 20 rendered YAML docs, got %d", len(docs))
@@ -477,9 +493,9 @@ func TestUpstreamManifestsRenderKWOKNodes(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("render-kwok-nodes failed (code=%d): stderr=%s", code, errOut)
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(out)
+	docs, err := schema.ParseYAMLUnstructured(out)
 	if err != nil {
-		t.Fatalf("ParseYAMLDocuments: %v", err)
+		t.Fatalf("ParseYAMLUnstructured: %v", err)
 	}
 	if len(docs) != 2 || docs[0] == nil || docs[0].GetKind() != "Node" || docs[1] == nil || docs[1].GetKind() != "Node" {
 		t.Fatalf("expected 2 Node docs, got %d", len(docs))
@@ -620,6 +636,145 @@ func TestVerifyE2ESubcommands(t *testing.T) {
 		code, _, errOut = runCLI(t, "verify", "e2e-mk01", "--metrics-json", metricsPath, "--check-namespaces=false")
 		if code != 1 || !strings.Contains(errOut, "unexpected collectionWarnings") {
 			t.Fatalf("expected e2e-mk01 warnings failure, got code=%d stderr=%q", code, errOut)
+		}
+	})
+}
+
+func TestNewScaleDiagnosticsAndStrictFlags(t *testing.T) {
+	opts, _, _, err := parseTestrunnerArgs([]string{
+		"testscenarios/demo",
+		"--apiserver-resource-profile", "xlarge",
+		"--etcd-resource-profile", "large",
+		"--kueue-resource-profile", "small",
+		"--strict-feature-gates",
+		"--pprof-dir", "/tmp/pprof-out",
+		"--pprof-duration", "45s",
+		"--pprof-delay", "10s",
+		"--scrape-output-dir", "/tmp/scrape-out",
+		"--scrape-strict-anonymization",
+		"--scrape-leak-report-file", "/tmp/leak.txt",
+	})
+	if err != nil {
+		t.Fatalf("parseTestrunnerArgs: %v", err)
+	}
+	if opts.APIServerResourceProfile != "xlarge" || opts.EtcdResourceProfile != "large" || opts.KueueResourceProfile != "small" {
+		t.Fatalf("unexpected component resource profiles: api=%q etcd=%q kueue=%q",
+			opts.APIServerResourceProfile, opts.EtcdResourceProfile, opts.KueueResourceProfile)
+	}
+	if !opts.StrictFeatureGates {
+		t.Fatal("expected StrictFeatureGates=true")
+	}
+	if opts.PprofDir != "/tmp/pprof-out" || opts.PprofDuration != "45s" || opts.PprofDelay != "10s" {
+		t.Fatalf("unexpected pprof opts: dir=%q dur=%q delay=%q", opts.PprofDir, opts.PprofDuration, opts.PprofDelay)
+	}
+	if !opts.ScrapeStrictAnonymization || opts.ScrapeLeakReportFile != "/tmp/leak.txt" {
+		t.Fatalf("unexpected scrape strict opts: strict=%v leak=%q", opts.ScrapeStrictAnonymization, opts.ScrapeLeakReportFile)
+	}
+
+	// Verify chamber render wires component resource profiles, pprof, autoscaler eviction protection, and strict feature gates.
+	code, out, errOut := runCLI(t, "chamber", "render",
+		"--adhoc-only",
+		"--namespace", "test-render-ns",
+		"--apiserver-resource-profile", "large",
+		"--etcd-resource-profile", "xlarge",
+		"--kueue-resource-profile", "small",
+		"--enable-pprof",
+		"--strict-feature-gates",
+	)
+	if code != 0 {
+		t.Fatalf("chamber render failed: code=%d stderr=%s", code, errOut)
+	}
+	for _, want := range []string{
+		"name: pprof",
+		"containerPort: 6060",
+		"port: 6060",
+		"pprofBindAddress: :6060",
+		"podAntiAffinity:",
+		"kube-apiserver-metrics",
+		`cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("chamber render output missing %q", want)
+		}
+	}
+	if gotCount := strings.Count(out, `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`); gotCount != 9 {
+		t.Errorf("expected all 9 chamber base Deployments to carry cluster-autoscaler.kubernetes.io/safe-to-evict=false, got %d", gotCount)
+	}
+
+	// Verify chamber render --strict-feature-gates fails fast on an unrecognized feature gate.
+	code, _, errOut = runCLI(t, "chamber", "render",
+		"--adhoc-only",
+		"--namespace", "test-render-ns",
+		"--kueue-feature-gates", "NonExistentTestGate=true",
+		"--strict-feature-gates",
+	)
+	if code == 0 || !strings.Contains(errOut, "strict feature gate") {
+		t.Fatalf("expected chamber render --strict-feature-gates to fail on unknown gate, got code=%d stderr=%q", code, errOut)
+	}
+}
+
+func TestVerifySelfTestCLI(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		code, out, errOut := runCLI(t, "verify", "self-test", "--list")
+		if code != 0 {
+			t.Fatalf("verify self-test --list failed: code=%d stderr=%q", code, errOut)
+		}
+		for _, want := range []string{
+			"Single-cluster self-tests (101):",
+			"MultiKueue self-tests (30):",
+			"Registered A/B pairs (25):",
+			"131/131 scenarios",
+			"st01",
+			"st101",
+			"mk01",
+			"mk30",
+			"st06:st07",
+			"mk16:mk17",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("verify self-test --list output missing %q", want)
+			}
+		}
+	})
+
+	t.Run("single-pair-and-results-dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		st06Path := filepath.Join(tmp, "st06-metrics.json")
+		st07Path := filepath.Join(tmp, "st07-metrics.json")
+		mustWriteFile(t, st06Path, `{
+			"quotaRows": [["ClusterQueue Quotas (All)", "google.com/tpu", "52.00%", "100.00%", "100.00%", "53.00%", "100.00%", "17 / 32"]],
+			"waitTimeByPriority": [["ALL", "35.0s", "44.0s", "45.0s", "35.5s", "8"]],
+			"evictionsSummary": [["Total Evictions", "kueue_evicted_workloads_total", "0", ""]],
+			"saturationSubtitle": "Qualifying Workloads: 8 (completed=8) | Excluded: 0 | Unadmitted: 0",
+			"saturationRows": [["google.com/tpu", "32", "52.00%", "52.00%", "0.00%", "52.00%", "52 / 100"]]
+		}`, 0o644)
+		mustWriteFile(t, st07Path, `{
+			"quotaRows": [["ClusterQueue Quotas (All)", "google.com/tpu", "70.00%", "100.00%", "100.00%", "71.00%", "100.00%", "23 / 32"]],
+			"waitTimeByPriority": [["ALL", "1.1s", "28.0s", "29.0s", "4.8s", "8"]],
+			"evictionsSummary": [["Total Evictions", "kueue_evicted_workloads_total", "0", ""]],
+			"saturationSubtitle": "Qualifying Workloads: 8 (completed=8) | Excluded: 0 | Unadmitted: 0",
+			"saturationRows": [["google.com/tpu", "32", "70.00%", "70.00%", "0.00%", "70.00%", "70 / 100"]]
+		}`, 0o644)
+
+		code, out, errOut := runCLI(t, "verify", "self-test", "--scenario", "st06", "--metrics-json", st06Path)
+		if code != 0 || !strings.Contains(out, "OK: st06 verified") {
+			t.Fatalf("verify self-test st06 failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		code, out, errOut = runCLI(t, "verify", "self-test-pair", "--pair", "st06:st07", "--a-metrics", st06Path, "--b-metrics", st07Path)
+		if code != 0 || !strings.Contains(out, "OK: st06:st07 verified") {
+			t.Fatalf("verify self-test-pair st06:st07 failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		code, out, errOut = runCLI(t, "verify", "self-test", "--results-dir", tmp)
+		if code != 0 || !strings.Contains(out, "OK: all 3 self-test target(s) passed verification.") {
+			t.Fatalf("verify self-test --results-dir failed: code=%d stdout=%q stderr=%q", code, out, errOut)
+		}
+
+		// Unknown pair returns exit 2.
+		code, _, errOut = runCLI(t, "verify", "self-test-pair", "--pair", "st01:st99", "--a-metrics", st06Path, "--b-metrics", st07Path)
+		if code != 2 || !strings.Contains(errOut, "unknown self-test pair") {
+			t.Fatalf("expected exit 2 on unknown pair, got code=%d stderr=%q", code, errOut)
 		}
 	})
 }

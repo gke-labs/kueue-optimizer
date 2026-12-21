@@ -241,7 +241,7 @@ func fetchSingleChamberPayload(
 		client := openPromClient(ctx, opts.PromClientFactory, clientOpts)
 		func() {
 			defer client.Close()
-			rawRange, err := client.QueryRange(ctx, PromRangeExpr, baselineTime, queryEnd, step)
+			rawRange, _, _, err := QueryRangeWithBackoff(ctx, client, PromRangeExpr, baselineTime, queryEnd, step, opts.LogOut)
 			if err != nil {
 				promErr = err.Error()
 				return
@@ -263,7 +263,7 @@ func fetchSingleChamberPayload(
 			if isOffline && len(rawEndHist) == 0 && queryEnd > baselineTime {
 				// Offline workers past Prometheus's 5m lookback-delta fall back to query_range
 				// (preserving __name__, never using last_over_time which triggers HTTP 422 collisions).
-				rangeHist, err := client.QueryRange(ctx, PromHistExpr, baselineTime, queryEnd, step)
+				rangeHist, _, _, err := QueryRangeWithBackoff(ctx, client, PromHistExpr, baselineTime, queryEnd, step, opts.LogOut)
 				if err != nil {
 					promErr = err.Error()
 					return
@@ -479,7 +479,6 @@ func CollectMultiKueueMetrics(ctx context.Context, opts MultiKueueCollectOptions
 	mgrPayload := results[schema.ManagerSnapshotKey]
 	if mgrPayload != nil && mgrPayload.Snapshot == nil && opts.PreCollectedSnapshots[schema.ManagerSnapshotKey] != nil {
 		mgrPayload.Snapshot = opts.PreCollectedSnapshots[schema.ManagerSnapshotKey]
-		mgrPayload.SnapshotIsStale = true
 	}
 
 	workersMap := make(map[string]*ChamberMetricsPayload, len(opts.WorkerTargets))

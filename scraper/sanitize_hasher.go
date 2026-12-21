@@ -28,13 +28,14 @@ import (
 
 // HasherOptions configures SensitiveDataHasher construction.
 type HasherOptions struct {
-	ExtraLabels        []string
-	AllowPlainLabels   []string
-	LabelAllowlistMode bool
-	HashLabelKeys      bool
-	Salt               []byte
-	FullAnonymization  bool
-	RecordDictionary   bool
+	ExtraLabels         []string
+	AllowPlainLabels    []string
+	LabelAllowlistMode  bool
+	HashLabelKeys       bool
+	Salt                []byte
+	FullAnonymization   bool
+	StrictAnonymization bool
+	RecordDictionary    bool
 }
 
 // SensitiveDataHasher anonymizes workload/pod/job names and sensitive or workload-referencing
@@ -54,6 +55,14 @@ type SensitiveDataHasher interface {
 type FullAnonymizer interface {
 	SensitiveDataHasher
 	IsFullAnonymization() bool
+}
+
+// StrictAnonymizer is an optional extension implemented by SensitiveDataHasher implementations
+// that support --strict-anonymization (default-deny label values, custom key hashing outside
+// kubernetes.io/ and kueue.x-k8s.io/, and WorkloadPriorityClass/PriorityClass/RuntimeClass hashing).
+type StrictAnonymizer interface {
+	SensitiveDataHasher
+	IsStrictAnonymization() bool
 }
 
 // LabelKeyHasher is an optional extension implemented by SensitiveDataHasher implementations
@@ -96,6 +105,13 @@ type dictionaryProvider interface {
 func isFullAnonymization(h SensitiveDataHasher) bool {
 	if fa, ok := h.(FullAnonymizer); ok {
 		return fa.IsFullAnonymization()
+	}
+	return false
+}
+
+func isStrictAnonymization(h SensitiveDataHasher) bool {
+	if sa, ok := h.(StrictAnonymizer); ok {
+		return sa.IsStrictAnonymization()
 	}
 	return false
 }
@@ -278,6 +294,10 @@ func (NoopHasher) IsFullAnonymization() bool {
 	return false
 }
 
+func (NoopHasher) IsStrictAnonymization() bool {
+	return false
+}
+
 func (NoopHasher) IsLabelAllowlistMode() bool {
 	return false
 }
@@ -319,17 +339,18 @@ func (NoopHasher) ShouldHashWorkloadLabel(_ string) bool {
 // cannot be dictionary-guessed while preserving 1-to-1 matching across all scraped objects, names,
 // and label selectors within a capture session.
 type hmacSensitiveDataHasher struct {
-	extraExactLabels   map[string]bool
-	extraLabelPatterns []string
-	labelAllowlistMode bool
-	hashLabelKeys      bool
-	allowPlainPatterns []labelAllowlistPattern
-	salt               []byte
-	fullAnonymization  bool
-	dict               *hashDictionary
-	protected          *protectedValueSet
-	macPool            *sync.Pool
-	errState           *sanitizeErrorState
+	extraExactLabels    map[string]bool
+	extraLabelPatterns  []string
+	labelAllowlistMode  bool
+	hashLabelKeys       bool
+	allowPlainPatterns  []labelAllowlistPattern
+	salt                []byte
+	fullAnonymization   bool
+	strictAnonymization bool
+	dict                *hashDictionary
+	protected           *protectedValueSet
+	macPool             *sync.Pool
+	errState            *sanitizeErrorState
 }
 
 // NewSensitiveDataHasher constructs a per-run HMAC-SHA256 SensitiveDataHasher with normalized
@@ -366,7 +387,8 @@ func NewSensitiveDataHasherWithOptions(opts HasherOptions) SensitiveDataHasher {
 		}
 		exactLabels[entry] = true
 	}
-	allowlistMode := opts.LabelAllowlistMode || opts.HashLabelKeys || len(opts.AllowPlainLabels) > 0
+	fullAnon := opts.FullAnonymization || opts.StrictAnonymization
+	allowlistMode := opts.LabelAllowlistMode || opts.HashLabelKeys || opts.StrictAnonymization || len(opts.AllowPlainLabels) > 0
 	var allowPatterns []labelAllowlistPattern
 	seenAllow := make(map[string]bool)
 	for _, raw := range opts.AllowPlainLabels {
@@ -395,7 +417,7 @@ func NewSensitiveDataHasherWithOptions(opts HasherOptions) SensitiveDataHasher {
 		dict = newHashDictionary()
 	}
 	var protected *protectedValueSet
-	if opts.FullAnonymization {
+	if fullAnon {
 		protected = newProtectedValueSet()
 	}
 	macPool := &sync.Pool{
@@ -404,17 +426,18 @@ func NewSensitiveDataHasherWithOptions(opts HasherOptions) SensitiveDataHasher {
 		},
 	}
 	return &hmacSensitiveDataHasher{
-		extraExactLabels:   exactLabels,
-		extraLabelPatterns: labelPatterns,
-		labelAllowlistMode: allowlistMode,
-		hashLabelKeys:      opts.HashLabelKeys,
-		allowPlainPatterns: allowPatterns,
-		salt:               key,
-		fullAnonymization:  opts.FullAnonymization,
-		dict:               dict,
-		protected:          protected,
-		macPool:            macPool,
-		errState:           &sanitizeErrorState{},
+		extraExactLabels:    exactLabels,
+		extraLabelPatterns:  labelPatterns,
+		labelAllowlistMode:  allowlistMode,
+		hashLabelKeys:       opts.HashLabelKeys,
+		allowPlainPatterns:  allowPatterns,
+		salt:                key,
+		fullAnonymization:   fullAnon,
+		strictAnonymization: opts.StrictAnonymization,
+		dict:                dict,
+		protected:           protected,
+		macPool:             macPool,
+		errState:            &sanitizeErrorState{},
 	}
 }
 
@@ -448,12 +471,16 @@ func (h *hmacSensitiveDataHasher) IsFullAnonymization() bool {
 	return h.fullAnonymization
 }
 
+func (h *hmacSensitiveDataHasher) IsStrictAnonymization() bool {
+	return h.strictAnonymization
+}
+
 func (h *hmacSensitiveDataHasher) IsLabelAllowlistMode() bool {
 	return h.labelAllowlistMode
 }
 
 func (h *hmacSensitiveDataHasher) IsHashLabelKeys() bool {
-	return h.hashLabelKeys
+	return h.hashLabelKeys || h.strictAnonymization
 }
 
 func (h *hmacSensitiveDataHasher) recordSanitizeError(err error) {
@@ -546,10 +573,11 @@ func (h *hmacSensitiveDataHasher) HashName(val string) string {
 	return anon
 }
 
-// ShouldHashLabelKey returns true when --hash-label-keys is enabled and key is neither a built-in
-// required system key nor matched by --allow-plain-labels.
+// ShouldHashLabelKey returns true when --hash-label-keys is enabled (for any non-allowlisted,
+// non-system key) or when --strict-anonymization is enabled (for any custom key outside
+// kubernetes.io/ and kueue.x-k8s.io/ that is not a built-in system key or allowlisted).
 func (h *hmacSensitiveDataHasher) ShouldHashLabelKey(key string) bool {
-	if !h.hashLabelKeys || key == "" {
+	if (!h.hashLabelKeys && !h.strictAnonymization) || key == "" {
 		return false
 	}
 	lowerKey := strings.ToLower(key)
@@ -557,6 +585,9 @@ func (h *hmacSensitiveDataHasher) ShouldHashLabelKey(key string) bool {
 		return false
 	}
 	if h.matchesUserAllowPlainLabel(lowerKey) {
+		return false
+	}
+	if !h.hashLabelKeys && h.strictAnonymization && isStandardK8sOrKueueKeyLower(lowerKey) {
 		return false
 	}
 	return true
@@ -625,6 +656,17 @@ func (h *hmacSensitiveDataHasher) HashNameForKind(kind, name string) string {
 			}
 			return h.HashName(name)
 		case "clusterqueue", "cohort", "localqueue", "resourceflavor", "node", "topology":
+			return h.HashName(name)
+		}
+	}
+	if h.strictAnonymization {
+		switch lowerKind {
+		case "workloadpriorityclass", "runtimeclass":
+			return h.HashName(name)
+		case "priorityclass":
+			if isBuiltInSystemPriorityClass(name) {
+				return name
+			}
 			return h.HashName(name)
 		}
 	}

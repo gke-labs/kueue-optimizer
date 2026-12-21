@@ -4,18 +4,9 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `70s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `115s`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.4` | `~65%–92% (1,088 completed)` | `61.6%` | `71.8%` |
->
-> Cause: with about `1,000` workloads the control plane needs several seconds per admission wave, and that time also varies with how busy the host cluster is.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st51 --port 16451`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~70s` vs. `~115s`, cause: control-plane load — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.4`: `61.6%` (`~70s`) -> `71.8%` (`~115s`; target: `~65%–92% (1,088 completed)`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st51-scale-tas-rack-packing-128n-1088w --no-skip-initial-offset --speedup 0.5 --namespace kueue-optimizer-chamber-st51 --port 16451`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

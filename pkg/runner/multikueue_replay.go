@@ -18,13 +18,11 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -34,12 +32,7 @@ type MultiKueueReplayOptions struct {
 	StatusIntervalSec         float64
 	WaitForCompletion         bool
 	FiniteInitialWorkloadKeys map[string]map[[2]string]bool
-	CachedSnapshots           map[string]*k8sclient.ClusterSnapshot
-	OfflineWorkers            map[string]bool
 	T0State                   *FederationT0State
-	WorkerOutageEpochs        map[string]float64
-	WorkerOutageIntervals     map[string][]metrics.OutageInterval
-	UnreachableWorkers        map[string]bool
 	Speedup                   float64
 	EnableWatchCache          bool
 	Out                       io.Writer
@@ -160,30 +153,9 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 
 	finalizeOutageReport := func() *MultiKueueOutageReport {
 		// Cancel and join all background outage goroutines BEFORE building immutable snapshots
-		// so callers can read OutageReport and mirrored maps with zero race risk.
+		// so callers can read OutageReport with zero race risk.
 		joinOutages()
-		report := s.health.Report()
-		if opts.OfflineWorkers != nil {
-			clear(opts.OfflineWorkers)
-			maps.Copy(opts.OfflineWorkers, report.OfflineWorkers)
-		}
-		if opts.UnreachableWorkers != nil {
-			clear(opts.UnreachableWorkers)
-			maps.Copy(opts.UnreachableWorkers, report.UnreachableWorkers)
-		}
-		if opts.WorkerOutageEpochs != nil {
-			clear(opts.WorkerOutageEpochs)
-			maps.Copy(opts.WorkerOutageEpochs, report.WorkerOutageEpochs)
-		}
-		if opts.WorkerOutageIntervals != nil {
-			clear(opts.WorkerOutageIntervals)
-			maps.Copy(opts.WorkerOutageIntervals, report.WorkerOutageIntervals)
-		}
-		if opts.CachedSnapshots != nil {
-			clear(opts.CachedSnapshots)
-			maps.Copy(opts.CachedSnapshots, report.CachedSnapshots)
-		}
-		return report
+		return s.health.Report()
 	}
 	failResult := func(err error) (ReplayResult, map[string][]k8sclient.NodeCapacityPoint, error) {
 		return ReplayResult{
@@ -341,7 +313,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 
 		ranCreate := false
 		interruptedCreate := false
-		for _, key := range sortedMapKeys(s.createHeaps) {
+		for _, key := range schema.SortedKeys(s.createHeaps) {
 			h := s.createHeaps[key]
 			if h.Len() == 0 || wallElapsed < s.fifoGateByCluster[key] {
 				continue

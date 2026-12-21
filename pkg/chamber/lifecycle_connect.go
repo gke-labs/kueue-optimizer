@@ -57,15 +57,6 @@ func newNoProxyHTTPTransport() *http.Transport {
 	return tr
 }
 
-var sharedNoProxyTransport = newNoProxyHTTPTransport()
-
-func noProxyHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: sharedNoProxyTransport,
-	}
-}
-
 func (m *ChamberManager) getHTTPTransport() *http.Transport {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -97,6 +88,11 @@ func (m *ChamberManager) WriteLocalKubeconfig(ctx context.Context, preferCluster
 		"https://kwok-kube-apiserver:6443",
 		fmt.Sprintf("https://127.0.0.1:%d", m.APIServerPort),
 	)
+	kcText = strings.ReplaceAll(
+		kcText,
+		"https://127.0.0.1:6443",
+		fmt.Sprintf("https://127.0.0.1:%d", m.APIServerPort),
+	)
 	kcBytes := []byte(kcText)
 	if err := WriteFileMode(m.KubeconfigPath, kcBytes, 0o600); err != nil {
 		return "", err
@@ -108,8 +104,33 @@ func (m *ChamberManager) WriteLocalKubeconfig(ctx context.Context, preferCluster
 	return m.KubeconfigPath, nil
 }
 
+// EffectivePrometheusURL returns the active HTTP base URL for querying chamber Prometheus
+// (in-cluster service DNS when m.InCluster is set, otherwise localhost:<EffectivePrometheusPort>).
+func (m *ChamberManager) EffectivePrometheusURL() string {
+	if m == nil {
+		return ""
+	}
+	if u := strings.TrimRight(strings.TrimSpace(m.promBaseURLOverride), "/"); u != "" {
+		return u
+	}
+	if m.InCluster {
+		if u := strings.TrimRight(strings.TrimSpace(m.InClusterPrometheusURL), "/"); u != "" {
+			return u
+		}
+		if m.SinglePod {
+			return "http://127.0.0.1:9090"
+		}
+		return fmt.Sprintf("http://prometheus.%s.svc:9090", m.ChamberNamespace)
+	}
+	if port := m.EffectivePrometheusPort(); port > 0 {
+		return fmt.Sprintf("http://127.0.0.1:%d", port)
+	}
+	return ""
+}
+
 // EnsureKWOKConnection writes the local chamber kubeconfig, establishes an in-process SPDY
-// ServicePortForward to svc/kwok-kube-apiserver:6443, and returns a ready ChamberClient.
+// ServicePortForward to svc/kwok-kube-apiserver:6443 (or connects directly in-cluster),
+// and returns a ready ChamberClient.
 func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFallback bool) (*k8sclient.ChamberClient, error) {
 	startGen := m.closeGen.Load()
 	m.pfMu.Lock()
@@ -136,6 +157,10 @@ func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFal
 		return existingCC, nil
 	}
 
+	if m.InCluster {
+		return m.connectDirectInClusterLocked(ctx, startGen, 60*time.Second)
+	}
+
 	kcPath, err := m.WriteLocalKubeconfig(ctx, true, allowAdhocFallback)
 	if err != nil {
 		return nil, err
@@ -147,6 +172,67 @@ func (m *ChamberManager) EnsureKWOKConnection(ctx context.Context, allowAdhocFal
 	kcDigest := m.kubeconfigDigest
 	m.mu.Unlock()
 	return m.startOrRestartAPIServerPFLocked(ctx, kcPath, kcDigest, nil, startGen, 60*time.Second)
+}
+
+func (m *ChamberManager) connectDirectInClusterLocked(ctx context.Context, startGen uint64, timeout time.Duration) (*k8sclient.ChamberClient, error) {
+	kcPath := strings.TrimSpace(m.KubeconfigPath)
+	if kcPath == "" {
+		return nil, fmt.Errorf("in-cluster chamber %q has empty kubeconfig path", m.ChamberNamespace)
+	}
+	kcBytes, err := os.ReadFile(kcPath)
+	if err != nil {
+		return nil, fmt.Errorf("read in-cluster kubeconfig %q for chamber %q: %w", kcPath, m.ChamberNamespace, err)
+	}
+	sum := sha256.Sum256(kcBytes)
+	kcDigest := hex.EncodeToString(sum[:])
+
+	newCC, err := k8sclient.NewChamberClientFromKubeconfig(kcPath, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build in-cluster chamber client for %q: %w", m.ChamberNamespace, err)
+	}
+	newCC.SetWorkloadNamespace(m.WorkloadNamespace)
+
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	step := m.effectivePollInterval(300 * time.Millisecond)
+	ready, pErr := probeUntilReady(ctx, deadline, 0, step, func(probeCtx context.Context, rem time.Duration) bool {
+		return newCC.ProbeReadyz(probeCtx, min(2*time.Second, rem))
+	})
+	if pErr != nil {
+		newCC.Close()
+		return nil, pErr
+	}
+	if !ready {
+		newCC.Close()
+		return nil, fmt.Errorf("timed out waiting for in-cluster kwok-kube-apiserver /readyz in chamber %q", m.ChamberNamespace)
+	}
+	if m.closeGen.Load() != startGen {
+		newCC.Close()
+		return nil, fmt.Errorf("chamber manager closed during in-cluster apiserver setup")
+	}
+
+	m.mu.Lock()
+	oldCC := m.chamberClient
+	oldWC := m.watchCache
+	if oldCC != nil && oldCC != newCC {
+		m.watchCache = nil
+	} else {
+		oldCC = nil
+		oldWC = nil
+	}
+	m.chamberClient = newCC
+	m.kubeconfigDigest = kcDigest
+	m.clientKubeconfigDigest = kcDigest
+	m.mu.Unlock()
+	if oldCC != nil {
+		oldCC.Close()
+	}
+	if oldWC != nil {
+		oldWC.Stop()
+	}
+	return newCC, nil
 }
 
 func probeHTTPReadyWithClient(ctx context.Context, client *http.Client, baseURL, path string, timeout time.Duration) bool {
@@ -166,10 +252,6 @@ func probeHTTPReadyWithClient(ctx context.Context, client *http.Client, baseURL,
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
-}
-
-func probeHTTPReady(ctx context.Context, baseURL, path string, timeout time.Duration) bool {
-	return probeHTTPReadyWithClient(ctx, noProxyHTTPClient(0), baseURL, path, timeout)
 }
 
 func probeUntilReady(
@@ -509,7 +591,8 @@ func (m *ChamberManager) startOrRestartAPIServerPFLocked(
 	return readyCC, nil
 }
 
-// EnsurePrometheusConnection establishes an in-process SPDY ServicePortForward to svc/prometheus:9090,
+// EnsurePrometheusConnection establishes an in-process SPDY ServicePortForward to svc/prometheus:9090
+// (or directly probes the in-cluster Prometheus Service when m.InCluster is set),
 // falling back to an OS-assigned ephemeral local port (0) if the default derived port is occupied.
 func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout time.Duration) (int, error) {
 	if m.promBaseURLOverride != "" {
@@ -517,6 +600,22 @@ func (m *ChamberManager) EnsurePrometheusConnection(ctx context.Context, timeout
 	}
 	if timeout <= 0 {
 		timeout = 15 * time.Second
+	}
+	if m.InCluster {
+		baseURL := m.EffectivePrometheusURL()
+		client := m.noProxyClient(0)
+		deadline := time.Now().Add(timeout)
+		step := m.effectivePollInterval(500 * time.Millisecond)
+		ready, err := probeUntilReady(ctx, deadline, 0, step, func(probeCtx context.Context, rem time.Duration) bool {
+			return probeHTTPReadyWithClient(probeCtx, client, baseURL, "/-/ready", min(1500*time.Millisecond, rem))
+		})
+		if err != nil {
+			return 0, err
+		}
+		if !ready {
+			return 0, fmt.Errorf("timed out waiting for in-cluster Prometheus %s/-/ready in chamber %q", baseURL, m.ChamberNamespace)
+		}
+		return 9090, nil
 	}
 
 	startGen := m.closeGen.Load()
@@ -645,10 +744,7 @@ func (m *ChamberManager) WaitForPrometheusScrape(ctx context.Context, targetEpoc
 
 	client := m.noProxyClient(0)
 	getLastScrapeTS := func(rem time.Duration) (float64, float64) {
-		baseURL := m.promBaseURLOverride
-		if baseURL == "" {
-			baseURL = fmt.Sprintf("http://127.0.0.1:%d", m.EffectivePrometheusPort())
-		}
+		baseURL := m.EffectivePrometheusURL()
 		var rawBytes []byte
 		httpTimeout := min(3*time.Second, rem)
 		if httpTimeout <= 0 {

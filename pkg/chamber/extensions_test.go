@@ -145,7 +145,7 @@ func TestMockAdmissionCheckExtensionAndOfflineKustomize(t *testing.T) {
 		if err != nil {
 			t.Fatalf("offline kubectl kustomize failed: %v", err)
 		}
-		docs, err := k8sclient.ParseYAMLDocuments(yamlOut)
+		docs, err := schema.ParseYAMLUnstructured(yamlOut)
 		if err != nil {
 			t.Fatalf("parse kustomize output: %v", err)
 		}
@@ -252,12 +252,12 @@ spec:
 		t.Errorf("missing host Service SAN in %v", sans)
 	}
 
-	// OrderNamespacesFirst + RenderExtensionBootstrapYAML.
+	// schema.OrderNamespacesFirst + RenderExtensionBootstrapYAML.
 	bootDocs := []*unstructured.Unstructured{
 		{Object: map[string]any{"apiVersion": "v1", "kind": "Service", "metadata": map[string]any{"name": "s", "namespace": "ns-a"}, "caBundle": "__KWOK_CA_BUNDLE__"}},
 		{Object: map[string]any{"apiVersion": "v1", "kind": "Namespace", "metadata": map[string]any{"name": "ns-a"}}},
 	}
-	ordered := OrderNamespacesFirst(bootDocs)
+	ordered := schema.OrderNamespacesFirst(bootDocs)
 	if ordered[0].GetKind() != "Namespace" {
 		t.Errorf("expected Namespace first, got %v", ordered[0].GetKind())
 	}

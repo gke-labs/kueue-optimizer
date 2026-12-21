@@ -275,6 +275,51 @@ func ComparePriorityClassWithValues(a, b string, priorityValues map[string]int32
 	}
 }
 
+// BuildCatalogRangeChunkSelectors groups non-histogram catalog metrics by section into
+// smaller PromQL selectors for HTTP 422 sample-cap fallback chunking.
+func BuildCatalogRangeChunkSelectors(catalog []MetricSpec) []struct {
+	Section string
+	Metrics []string
+	Expr    string
+} {
+	if len(catalog) == 0 {
+		catalog = KueueMetricsCatalog
+	}
+	var order []string
+	bySection := make(map[string][]string)
+	for _, spec := range catalog {
+		if spec.MetricType == MetricTypeHistogram {
+			continue
+		}
+		if _, seen := bySection[spec.Section]; !seen {
+			order = append(order, spec.Section)
+		}
+		bySection[spec.Section] = append(bySection[spec.Section], spec.Name)
+	}
+	out := make([]struct {
+		Section string
+		Metrics []string
+		Expr    string
+	}, 0, len(order))
+	for _, sec := range order {
+		names := bySection[sec]
+		escaped := make([]string, len(names))
+		for i, n := range names {
+			escaped[i] = regexp.QuoteMeta(n)
+		}
+		out = append(out, struct {
+			Section string
+			Metrics []string
+			Expr    string
+		}{
+			Section: sec,
+			Metrics: names,
+			Expr:    fmt.Sprintf(`{__name__=~"%s"}`, strings.Join(escaped, "|")),
+		})
+	}
+	return out
+}
+
 // BuildCatalogPromQLSelectors derives batch PromQL range, end-instant, and start-histogram
 // selectors dynamically from catalog (defaults to KueueMetricsCatalog when nil/empty).
 func BuildCatalogPromQLSelectors(catalog []MetricSpec) (rangeExpr, endInstantExpr, startHistExpr string) {

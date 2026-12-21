@@ -4,19 +4,10 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `35s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `3 min`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.1` | `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)` | `AVG 43.1%` | `AVG 55.6%` |
-> | `Section 5.4` | `~50%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)` | `34.3%` | `50.9%` |
->
-> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st61 --port 16461`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~35s` vs. `~3 min`, cause: `Job` pod-failure back-off — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.1`: `AVG 43.1%` (`~35s`) -> `AVG 55.6%` (`~3 min`; target: `~54%–60% (58.0% theoretical: 408 / 704 TPU-s; 24/32 TPUs peak, quota of finished pods is returned)`)
+> - `Section 5.4`: `34.3%` (`~35s`) -> `50.9%` (`~3 min`; target: `~50%–55% (54.5% theoretical: 384 / 704 TPU-s; 2 completed, 0 evicted)`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st61-tas-single-node-failure-hotswap-same-rack --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st61 --port 16461`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

@@ -205,7 +205,8 @@ func isSafeProtectedMatchValue(val string) bool {
 
 func isProtectedValueKind(kind string) bool {
 	switch kind {
-	case "Namespace", "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor", "Node", "Topology":
+	case "Namespace", "ClusterQueue", "Cohort", "LocalQueue", "ResourceFlavor", "Node", "Topology",
+		"WorkloadPriorityClass", "PriorityClass", "RuntimeClass":
 		return true
 	}
 	return false

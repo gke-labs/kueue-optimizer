@@ -200,6 +200,13 @@ func SanitizePodSpec(spec *corev1.PodSpec, pauseImage string, hasher SensitiveDa
 	if spec.NodeName != "" {
 		spec.NodeName = hashKindName(hasher, "Node", spec.NodeName)
 	}
+	if spec.PriorityClassName != "" {
+		spec.PriorityClassName = hashKindName(hasher, "PriorityClass", spec.PriorityClassName)
+	}
+	if spec.RuntimeClassName != nil && *spec.RuntimeClassName != "" {
+		hashedRC := hashKindName(hasher, "RuntimeClass", *spec.RuntimeClassName)
+		spec.RuntimeClassName = &hashedRC
+	}
 	spec.NodeSelector = SanitizeNodeLabels(spec.NodeSelector, hasher)
 	spec.Tolerations = SanitizeTolerations(spec.Tolerations, hasher)
 	spec.Affinity = SanitizeAffinity(spec.Affinity, hasher)

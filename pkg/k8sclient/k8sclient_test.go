@@ -113,17 +113,18 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 		if gvr.Group != wantGroup || gvr.Version != wantVersion || gvr.Resource != tc.resource || namespaced != tc.namespaced {
 			t.Errorf("resolveGVR(\"\", %q) = (%+v, %v), want (%s/%s %s, %v)", tc.kind, gvr, namespaced, wantGroup, wantVersion, tc.resource, tc.namespaced)
 		}
-		gotPath, err := resourceRESTPath("", tc.kind, "team-a", "n1")
+		gotPath, err := buildAPIPath(gvr, namespaced, "team-a", "n1", "default")
 		if err != nil {
-			t.Fatalf("resourceRESTPath(%q): %v", tc.kind, err)
+			t.Fatalf("buildAPIPath(%q): %v", tc.kind, err)
 		}
 		if gotPath != tc.wantPath {
-			t.Errorf("resourceRESTPath(%q) = %q, want %q", tc.kind, gotPath, tc.wantPath)
+			t.Errorf("buildAPIPath(%q) = %q, want %q", tc.kind, gotPath, tc.wantPath)
 		}
 	}
 
 	// API version override on known kind.
-	gotOverride, err := resourceRESTPath("kueue.x-k8s.io/v1beta1", "Workload", "", "w1")
+	overrideGVR, overrideNS := resolveGVR("kueue.x-k8s.io/v1beta1", "Workload")
+	gotOverride, err := buildAPIPath(overrideGVR, overrideNS, "", "w1", "default")
 	if err != nil || gotOverride != "/apis/kueue.x-k8s.io/v1beta1/namespaces/default/workloads/w1" {
 		t.Fatalf("version override = %q, err=%v", gotOverride, err)
 	}
@@ -136,10 +137,10 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 		t.Fatalf("lookupResourceAPIInfoByGK(kueue.x-k8s.io/v1beta1, Workload) = (%+v, %v)", info, ok)
 	}
 
-	// URL path escaping in resourceRESTPath / buildAPIPath.
-	escapedPath, err := resourceRESTPath("v1", "Pod", "team/a?x=1", "a/b?c")
+	// URL path escaping in buildAPIPath.
+	escapedPath, err := buildAPIPath(PodsV1GVR, true, "team/a?x=1", "a/b?c", "default")
 	if err != nil || escapedPath != "/api/v1/namespaces/team%2Fa%3Fx=1/pods/a%2Fb%3Fc" {
-		t.Fatalf("escaped resourceRESTPath = %q (err=%v)", escapedPath, err)
+		t.Fatalf("escaped buildAPIPath = %q (err=%v)", escapedPath, err)
 	}
 
 	// English pluralization fallbacks (unknown kinds default to namespaced + default namespace).
@@ -164,51 +165,15 @@ func TestResolveGVRAndRESTPathAll36KindsAndFallback(t *testing.T) {
 		if gvr.Resource != fb.wantRes || !ns {
 			t.Errorf("fallback resolveGVR(%q) = (%q, %v), want (%q, true)", fb.kind, gvr.Resource, ns, fb.wantRes)
 		}
-		p, err := resourceRESTPath("custom.io/v1", fb.kind, fb.ns, "p1")
+		p, err := buildAPIPath(gvr, ns, fb.ns, "p1", "default")
 		if err != nil || p != fb.wantPath {
-			t.Errorf("fallback resourceRESTPath(%q) = %q (err=%v), want %q", fb.kind, p, err, fb.wantPath)
+			t.Errorf("fallback buildAPIPath(%q) = %q (err=%v), want %q", fb.kind, p, err, fb.wantPath)
 		}
 	}
 
-	if _, err := resourceRESTPath("v1", "Pod", "default", "  "); err == nil {
+	if _, err := buildAPIPath(PodsV1GVR, true, "default", "  ", "default"); err == nil {
 		t.Error("expected error for empty resource name")
 	}
-}
-
-func TestParseYAMLDocuments(t *testing.T) {
-	raw := `
-# leading comment
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: cm1
-  creationTimestamp: 2026-05-01T12:00:00Z
-data:
-  count: 42
----
-# empty doc
----
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: ns1
-`
-	docs, err := ParseYAMLDocuments(raw)
-	if err != nil {
-		t.Fatalf("ParseYAMLDocuments: %v", err)
-	}
-	if len(docs) != 2 {
-		t.Fatalf("len(docs) = %d, want 2", len(docs))
-	}
-	if docs[0].GetKind() != "ConfigMap" || docs[0].GetName() != "cm1" {
-		t.Fatalf("unexpected docs[0]: %s/%s", docs[0].GetKind(), docs[0].GetName())
-	}
-	if count, _, _ := unstructured.NestedInt64(docs[0].Object, "data", "count"); count != 42 {
-		t.Fatalf("docs[0].data.count = %d, want 42", count)
-	}
-	// Verify deep copy safety with unstructured.Unstructured (rejects int and time.Time).
-	_ = docs[0].DeepCopy()
 }
 
 func TestSecretRedactionAndFormatAPIError(t *testing.T) {
@@ -220,31 +185,22 @@ func TestSecretRedactionAndFormatAPIError(t *testing.T) {
 			"name":      "kwok-pki",
 			"namespace": "chamber-1",
 			"annotations": map[string]any{
-				"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"tls.key":"` + secretVal + `"}}`,
-				"other": "keep-me",
+				lastAppliedAnnotation: `{"data":{"tls.key":"` + secretVal + `"}}`,
+				"other":               "keep-me",
 			},
 		},
 		"data":       map[string]any{"tls.key": secretVal},
 		"stringData": map[string]any{"password": secretVal},
 	}
 
-	redacted := RedactObjForLogging(origSecret, "", false).(map[string]any)
-	// Caller input must remain unmutated.
+	if got := RedactObjForLogging(origSecret, "", false); got != redactedSecretPayload {
+		t.Fatalf("RedactObjForLogging(Secret) = %#v, want %q", got, redactedSecretPayload)
+	}
 	if origSecret["data"].(map[string]any)["tls.key"] != secretVal {
 		t.Fatal("RedactObjForLogging mutated caller's map")
 	}
-	if redacted["data"].(map[string]any)["tls.key"] != "<REDACTED>" {
-		t.Errorf("Secret data not redacted: %+v", redacted["data"])
-	}
-	if redacted["stringData"].(map[string]any)["password"] != "<REDACTED>" {
-		t.Errorf("Secret stringData not redacted: %+v", redacted["stringData"])
-	}
-	anns := redacted["metadata"].(map[string]any)["annotations"].(map[string]any)
-	if anns["kubectl.kubernetes.io/last-applied-configuration"] != "<REDACTED>" || anns["other"] != "keep-me" {
-		t.Errorf("unexpected redacted annotations: %+v", anns)
-	}
 
-	// SecretList without per-item kind.
+	// SecretList without per-item kind fails closed to redactedSecretPayload.
 	secList := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "SecretList",
@@ -252,12 +208,11 @@ func TestSecretRedactionAndFormatAPIError(t *testing.T) {
 			map[string]any{"metadata": map[string]any{"name": "s1"}, "data": map[string]any{"k": secretVal}},
 		},
 	}
-	redSecList := RedactObjForLogging(secList, "", false).(map[string]any)
-	if strings.Contains(FormatObjAsYAML(redSecList), secretVal) {
-		t.Fatal("SecretList leaked secret value")
+	if got := RedactObjForLogging(secList, "", false); got != redactedSecretPayload {
+		t.Fatalf("RedactObjForLogging(SecretList) = %#v, want %q", got, redactedSecretPayload)
 	}
 
-	// Mixed List: ConfigMap kept, Secret redacted.
+	// Mixed List: ConfigMap kept, Secret replaced with redactedSecretPayload.
 	mixedList := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "List",
@@ -266,36 +221,40 @@ func TestSecretRedactionAndFormatAPIError(t *testing.T) {
 			map[string]any{"kind": "Secret", "metadata": map[string]any{"name": "s2"}, "data": map[string]any{"k": secretVal}},
 		},
 	}
-	redMixedYAML := FormatObjAsYAML(RedactObjForLogging(mixedList, "", false))
-	if strings.Contains(redMixedYAML, secretVal) || !strings.Contains(redMixedYAML, "public-val") {
+	redMixedYAML := formatRedactedObjAsYAML(RedactObjForLogging(mixedList, "", false))
+	if strings.Contains(redMixedYAML, secretVal) || !strings.Contains(redMixedYAML, "public-val") || !strings.Contains(redMixedYAML, redactedSecretPayload) {
 		t.Fatalf("unexpected mixed List redaction:\n%s", redMixedYAML)
 	}
 
 	// Path-based redaction even when kind is omitted.
 	kindless := map[string]any{"metadata": map[string]any{"name": "s3"}, "data": map[string]any{"k": secretVal}}
-	if strings.Contains(FormatObjAsYAML(RedactObjForLogging(kindless, "/api/v1/namespaces/ns/secrets/s3?force=true", false)), secretVal) {
-		t.Fatal("path-based /secrets redaction leaked secret value")
+	if got := RedactObjForLogging(kindless, "/api/v1/namespaces/ns/secrets/s3?force=true", false); got != redactedSecretPayload {
+		t.Fatalf("path-based /secrets redaction = %#v, want %q", got, redactedSecretPayload)
 	}
 
-	// Raw YAML & malformed text containing kind: Secret.
+	// Raw YAML & malformed text containing kind: Secret fail closed.
 	rawYAML := "apiVersion: v1\nkind: Secret\nmetadata:\n  name: s4\ndata:\n  token: " + secretVal + "\n"
-	outYAML := RedactRawTextForLogging(rawYAML, "", false)
-	if strings.Contains(outYAML, secretVal) || !strings.Contains(outYAML, "<REDACTED>") {
-		t.Fatalf("raw YAML secret redaction failed:\n%s", outYAML)
+	if got := RedactRawTextForLogging(rawYAML, "", false); got != redactedSecretPayload {
+		t.Fatalf("raw YAML secret redaction = %q, want %q", got, redactedSecretPayload)
 	}
 	malformed := `{"kind": "Secret", "data": {"k": "` + secretVal + `"` // unclosed JSON
-	outMalformed := RedactRawTextForLogging(malformed, "", false)
-	if outMalformed != "<REDACTED Secret payload>" {
-		t.Fatalf("malformed secret text = %q, want <REDACTED Secret payload>", outMalformed)
+	if got := RedactRawTextForLogging(malformed, "", false); got != redactedSecretPayload {
+		t.Fatalf("malformed secret text = %q, want %q", got, redactedSecretPayload)
 	}
 
-	// FormatAPIError parses Status causes and redacts both submitted & server objects.
+	// FormatAPIError parses Status causes, preserves Secret heading, and redacts the body.
 	statusBody := []byte(`{"kind":"Status","reason":"Invalid","message":"bad field","details":{"causes":[{"field":"data","reason":"FieldValueInvalid","message":"invalid base64"}]}}`)
-	formatted := FormatAPIError("SSA PATCH", "/api/v1/namespaces/chamber-1/secrets/kwok-pki", 422, statusBody, origSecret, origSecret)
+	formatted := FormatAPIError("SSA PATCH", "/api/v1/namespaces/chamber-1/secrets/kwok-pki", 422, statusBody, origSecret)
 	if strings.Contains(formatted, secretVal) {
 		t.Fatalf("FormatAPIError leaked secret:\n%s", formatted)
 	}
-	for _, want := range []string{"Reason : Invalid", "Message: bad field", "[data] FieldValueInvalid: invalid base64", "Existing Object YAML on API Server"} {
+	for _, want := range []string{
+		"Reason : Invalid",
+		"Message: bad field",
+		"[data] FieldValueInvalid: invalid base64",
+		"Object YAML that caused the issue (Secret chamber-1/kwok-pki)",
+		redactedSecretPayload,
+	} {
 		if !strings.Contains(formatted, want) {
 			t.Errorf("FormatAPIError missing %q in:\n%s", want, formatted)
 		}
@@ -417,7 +376,7 @@ func TestChamberTransportRetriesReconnectAndFastFail(t *testing.T) {
 	if got := reconnectCalls.Load(); got != defaultChamberRetryAttempts-1 {
 		t.Fatalf("reconnect calls = %d, want %d", got, defaultChamberRetryAttempts-1)
 	}
-	if strings.Contains(err.Error(), "SECRET_VAL_99") || !strings.Contains(err.Error(), "<REDACTED>") {
+	if strings.Contains(err.Error(), "SECRET_VAL_99") || !strings.Contains(err.Error(), redactedSecretPayload) {
 		t.Fatalf("transport error leaked secret:\n%v", err)
 	}
 
@@ -704,7 +663,7 @@ func TestHostClientOperationsWithFakes(t *testing.T) {
 	err = hc.SSAApplyDocs(ctx, []*unstructured.Unstructured{
 		{Object: map[string]any{"apiVersion": "v1", "kind": "Secret", "metadata": map[string]any{"name": "fail-secret", "namespace": "ch2"}, "data": map[string]any{"k": "TOP_SECRET"}}},
 	}, "test-fm")
-	if err == nil || strings.Contains(err.Error(), "TOP_SECRET") || !strings.Contains(err.Error(), "<REDACTED>") {
+	if err == nil || strings.Contains(err.Error(), "TOP_SECRET") || !strings.Contains(err.Error(), redactedSecretPayload) || !strings.Contains(err.Error(), "Secret ch2/fail-secret") {
 		t.Fatalf("SSAApplyDocs secret error redaction failed: %v", err)
 	}
 }

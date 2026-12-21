@@ -67,7 +67,7 @@ func FilterCQAdmissionChecks(cq *kueuev1beta2.ClusterQueue, allowedChecks map[st
 	for _, s := range stripped {
 		strippedSet[s] = true
 	}
-	return sortedMapKeys(strippedSet)
+	return schema.SortedKeys(strippedSet)
 }
 
 // AttachCQAdmissionChecks merges extension AdmissionCheck attach rules into a ClusterQueue's
@@ -194,7 +194,7 @@ func mergeStrippedAdmissionChecksAnnotation(existing string, stripped []string) 
 			mergedSet[st] = true
 		}
 	}
-	return strings.Join(sortedMapKeys(mergedSet), ",")
+	return strings.Join(schema.SortedKeys(mergedSet), ",")
 }
 
 func filterUnstructuredCQAdmissionChecks(doc *unstructured.Unstructured, cqSpec map[string]any, allowedChecks map[string]bool) {
@@ -238,6 +238,23 @@ func filterUnstructuredCQAdmissionChecks(doc *unstructured.Unstructured, cqSpec 
 	}
 }
 
+// migrateLegacyCQFlavorFungibility upgrades legacy Kueue v1beta1 flavorFungibility
+// enum values (Borrow, Preempt — defaulted server-side in Kueue <= 0.14) to the
+// v1beta2 equivalent MayStopSearch, matching upstream Convert_v1beta1_ClusterQueueSpec_To_v1beta2_ClusterQueueSpec.
+func migrateLegacyCQFlavorFungibility(cqSpec map[string]any) {
+	ff := schema.AsMap(cqSpec["flavorFungibility"])
+	if ff == nil {
+		return
+	}
+	for _, field := range []string{"whenCanBorrow", "whenCanPreempt"} {
+		switch strings.TrimSpace(schema.FormatScalar(ff[field])) {
+		case "Borrow", "Preempt":
+			ff[field] = string(kueuev1beta2.MayStopSearch)
+		}
+	}
+	cqSpec["flavorFungibility"] = ff
+}
+
 func prepareKueueOrNSDoc(
 	obj *unstructured.Unstructured,
 	overrideNamespace string,
@@ -253,6 +270,10 @@ func prepareKueueOrNSDoc(
 	doc = ensureUnstructuredObject(doc)
 	delete(doc.Object, "status")
 	cleanUnstructuredMetadata(doc, true)
+	// Upgrade legacy Kueue v1beta1 / v1alpha1 API versions from older scrapes to v1beta2.
+	if apiVer := doc.GetAPIVersion(); apiVer == "kueue.x-k8s.io/v1beta1" || apiVer == "kueue.x-k8s.io/v1alpha1" {
+		doc.SetAPIVersion(kueuev1beta2.SchemeGroupVersion.String())
+	}
 	kind := doc.GetKind()
 	if overrideNamespace != "" && kind == "LocalQueue" {
 		doc.SetNamespace(overrideNamespace)
@@ -277,6 +298,7 @@ func prepareKueueOrNSDoc(
 		}
 		delete(cqSpec, "cohort")
 		migrateLegacyCQAdmissionChecks(cqSpec)
+		migrateLegacyCQFlavorFungibility(cqSpec)
 		if allowedAdmissionChecks != nil || !preserveMultiKueue {
 			filterUnstructuredCQAdmissionChecks(doc, cqSpec, allowedAdmissionChecks)
 		}

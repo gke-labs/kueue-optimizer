@@ -675,8 +675,3 @@ func SummarizeWorkloadsIntoSnapshot(
 		snap.WorkloadsEvicted = evictedCnt
 	}
 }
-
-// IsFailedFinishCondition reports whether a Kueue Finished=True condition indicates workload failure.
-func IsFailedFinishCondition(finReason, finMsg string) bool {
-	return schema.IsFailedFinishCondition(finReason, finMsg)
-}

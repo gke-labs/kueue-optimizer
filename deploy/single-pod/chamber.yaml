@@ -1,0 +1,1165 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Opt-In Single-Pod Chamber Deployment (--single-pod):
+# Co-locates all chamber control-plane components (etcd, kube-apiserver,
+# kube-controller-manager, kube-scheduler, kwok-controller, jobset, kueue,
+# prometheus, registry, and the in-cluster testrunner container) into one Pod
+# using Kubernetes Native Sidecars (KEP-753, GA in K8s >= 1.29) to guarantee
+# same-node placement, strict 1:1 node isolation, and loopback (127.0.0.1)
+# inter-component traffic.
+#
+# Sized for 8-vCPU / 32 GiB host nodes (e.g. e2-standard-8, 7910m / 29.15 GiB allocatable):
+#   Total steady-state Pod requests = 6400m CPU, 10622Mi (10.37 GiB) RAM.
+#   - Fits alongside host system DaemonSets (~750m CPU) while strictly preventing
+#     two single-pod chambers from sharing one 8-vCPU node (2 x 6400m > 7910m).
+#   - Use --resource-profile small on constrained clusters (850m / 1344Mi).
+
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kueue-optimizer-testrunner
+  labels:
+    app.kubernetes.io/name: kueue-optimizer-testrunner
+    app.kubernetes.io/part-of: kueue-optimizer
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-etcd
+  labels:
+    app.kubernetes.io/component: etcd
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: client
+    port: 2379
+    targetPort: 2379
+    protocol: TCP
+  - name: peer
+    port: 2380
+    targetPort: 2380
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-kube-apiserver
+  labels:
+    app.kubernetes.io/component: kube-apiserver
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: https
+    port: 6443
+    targetPort: 6443
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-controller
+  labels:
+    app.kubernetes.io/component: kwok-controller
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: http
+    port: 10247
+    targetPort: 10247
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-jobset
+  labels:
+    app.kubernetes.io/component: jobset-controller-manager
+    app.kubernetes.io/name: jobset
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: webhook
+    port: 9443
+    targetPort: 9444
+    protocol: TCP
+  - name: metrics
+    port: 8443
+    targetPort: 8444
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-kueue
+  labels:
+    app.kubernetes.io/component: kueue-controller-manager
+    app.kubernetes.io/name: kueue
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: webhook
+    port: 9443
+    targetPort: 9443
+    protocol: TCP
+  - name: visibility
+    port: 8082
+    targetPort: 8082
+    protocol: TCP
+  - name: metrics
+    port: 8443
+    targetPort: 8443
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  labels:
+    app.kubernetes.io/component: prometheus
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: http
+    port: 9090
+    targetPort: 9090
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-prometheus
+  labels:
+    app.kubernetes.io/component: prometheus
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: http
+    port: 9090
+    targetPort: 9090
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kwok-registry
+  labels:
+    app.kubernetes.io/component: registry
+    app.kubernetes.io/name: kwok-registry
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  type: NodePort
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: http
+    port: 5000
+    targetPort: 5000
+    nodePort: 30500
+    protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  labels:
+    app.kubernetes.io/component: registry
+    app.kubernetes.io/name: kwok-registry
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  selector:
+    app.kubernetes.io/component: chamber
+  ports:
+  - name: http
+    port: 5000
+    targetPort: 5000
+    protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kwok-chamber
+  labels:
+    app.kubernetes.io/component: chamber
+    app.kubernetes.io/part-of: kueue-optimizer
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: chamber
+  template:
+    metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+        kubectl.kubernetes.io/default-container: manager
+      labels:
+        app.kubernetes.io/component: chamber
+        app.kubernetes.io/part-of: kueue-optimizer
+    spec:
+      serviceAccountName: kueue-optimizer-testrunner
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      # 1. Native sidecar: memory-only etcd (fsync kept enabled) starts first and passes /health.
+      - name: etcd
+        image: registry.k8s.io/etcd:3.6.10-0
+        imagePullPolicy: IfNotPresent
+        restartPolicy: Always
+        command:
+        - etcd
+        args:
+        - --name=node0
+        - --data-dir=/etcd-data
+        - --auto-compaction-retention=1
+        - --quota-backend-bytes=5368709120
+        - --initial-advertise-peer-urls=http://127.0.0.1:2380
+        - --listen-peer-urls=http://0.0.0.0:2380
+        - --advertise-client-urls=http://127.0.0.1:2379
+        - --listen-client-urls=http://0.0.0.0:2379
+        - --initial-cluster=node0=http://127.0.0.1:2380
+        - --initial-cluster-state=new
+        - --log-level=error
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 3GiB
+        ports:
+        - name: etcd-client
+          containerPort: 2379
+          protocol: TCP
+        - name: etcd-peer
+          containerPort: 2380
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 2379
+            scheme: HTTP
+          initialDelaySeconds: 1
+          periodSeconds: 1
+          timeoutSeconds: 3
+          failureThreshold: 30
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 2379
+            scheme: HTTP
+          initialDelaySeconds: 1
+          periodSeconds: 2
+          timeoutSeconds: 5
+          failureThreshold: 15
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 2379
+            scheme: HTTP
+          initialDelaySeconds: 10
+          periodSeconds: 15
+          timeoutSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 600m
+            memory: 1382Mi
+          limits:
+            memory: 11059Mi
+        volumeMounts:
+        - name: etcd-data
+          mountPath: /etcd-data
+
+      # 2. Native sidecar: kube-apiserver connects to etcd over loopback and passes /readyz before CRD bootstrap.
+      - name: kube-apiserver
+        image: registry.k8s.io/kube-apiserver:v1.36.4
+        imagePullPolicy: IfNotPresent
+        restartPolicy: Always
+        command:
+        - kube-apiserver
+        args:
+        - --etcd-prefix=/registry
+        - --etcd-servers=http://127.0.0.1:2379
+        - --allow-privileged=true
+        - --endpoint-reconciler-type=none
+        - --bind-address=0.0.0.0
+        - --secure-port=6443
+        - --authorization-mode=Node,RBAC
+        - --tls-cert-file=/etc/kubernetes/pki/admin.crt
+        - --tls-private-key-file=/etc/kubernetes/pki/admin.key
+        - --client-ca-file=/etc/kubernetes/pki/ca.crt
+        - --token-auth-file=/etc/kubernetes/pki/token.csv
+        - --service-account-key-file=/etc/kubernetes/pki/admin.key
+        - --service-account-signing-key-file=/etc/kubernetes/pki/admin.key
+        - --service-account-issuer=https://kubernetes.default.svc.cluster.local
+        - --proxy-client-key-file=/etc/kubernetes/pki/admin.key
+        - --proxy-client-cert-file=/etc/kubernetes/pki/admin.crt
+        - --requestheader-client-ca-file=/etc/kubernetes/pki/ca.crt
+        - --requestheader-allowed-names=kwok-ca,kwok-admin
+        - --requestheader-username-headers=X-Remote-User
+        - --requestheader-group-headers=X-Remote-Group
+        - --requestheader-extra-headers-prefix=X-Remote-Extra-
+        - --max-requests-inflight=0
+        - --max-mutating-requests-inflight=0
+        - --enable-priority-and-fairness=false
+        - --v=0
+        - --http2-max-streams-per-connection=2000
+        - --feature-gates=ConcurrentWatchObjectDecode=true
+        - --profiling=false
+        - --event-ttl=10m
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 9GiB
+        ports:
+        - name: apiserver-https
+          containerPort: 6443
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+            add:
+            - NET_BIND_SERVICE
+        startupProbe:
+          httpGet:
+            path: /readyz
+            port: 6443
+            scheme: HTTPS
+          initialDelaySeconds: 1
+          periodSeconds: 1
+          timeoutSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 6443
+            scheme: HTTPS
+          initialDelaySeconds: 2
+          periodSeconds: 2
+          timeoutSeconds: 10
+          failureThreshold: 15
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: 6443
+            scheme: HTTPS
+          initialDelaySeconds: 15
+          periodSeconds: 15
+          timeoutSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 1250m
+            memory: 2765Mi
+          limits:
+            memory: 21Gi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+
+      # 3. One-shot CRD + bootstrap installers running directly over 127.0.0.1:6443.
+      - name: apply-crds
+        image: registry.k8s.io/kubectl:v1.36.4
+        imagePullPolicy: IfNotPresent
+        args:
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --cache-dir=/tmp/kube-cache
+        - apply
+        - --server-side
+        - --force-conflicts
+        - -f
+        - /etc/manifests/kwok-crds/
+        - -f
+        - /etc/manifests/jobset-crds/
+        - -f
+        - /etc/manifests/kueue-crds/
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            memory: 256Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: kwok-crds
+          mountPath: /etc/manifests/kwok-crds
+          readOnly: true
+        - name: jobset-crds
+          mountPath: /etc/manifests/jobset-crds
+          readOnly: true
+        - name: kueue-crds
+          mountPath: /etc/manifests/kueue-crds
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+
+      - name: wait-crds
+        image: registry.k8s.io/kubectl:v1.36.4
+        imagePullPolicy: IfNotPresent
+        args:
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --cache-dir=/tmp/kube-cache
+        - wait
+        - --for=condition=Established
+        - --timeout=120s
+        - -f
+        - /etc/manifests/kwok-crds/
+        - -f
+        - /etc/manifests/jobset-crds/
+        - -f
+        - /etc/manifests/kueue-crds/
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            memory: 256Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: kwok-crds
+          mountPath: /etc/manifests/kwok-crds
+          readOnly: true
+        - name: jobset-crds
+          mountPath: /etc/manifests/jobset-crds
+          readOnly: true
+        - name: kueue-crds
+          mountPath: /etc/manifests/kueue-crds
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+
+      - name: apply-bootstrap
+        image: registry.k8s.io/kubectl:v1.36.4
+        imagePullPolicy: IfNotPresent
+        args:
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --cache-dir=/tmp/kube-cache
+        - apply
+        - --server-side
+        - --force-conflicts
+        - -f
+        - /etc/manifests/kwok-bootstrap/
+        - -f
+        - /etc/manifests/jobset-bootstrap/
+        - -f
+        - /etc/manifests/kueue-bootstrap/
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            memory: 256Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: kwok-bootstrap
+          mountPath: /etc/manifests/kwok-bootstrap
+          readOnly: true
+        - name: jobset-bootstrap
+          mountPath: /etc/manifests/jobset-bootstrap
+          readOnly: true
+        - name: kueue-bootstrap
+          mountPath: /etc/manifests/kueue-bootstrap
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+
+      containers:
+      - name: kube-controller-manager
+        image: registry.k8s.io/kube-controller-manager:v1.36.4
+        imagePullPolicy: IfNotPresent
+        command:
+        - kube-controller-manager
+        args:
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --leader-elect=false
+        - --bind-address=0.0.0.0
+        - --secure-port=10257
+        - --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics
+        - --root-ca-file=/etc/kubernetes/pki/ca.crt
+        - --service-account-private-key-file=/etc/kubernetes/pki/admin.key
+        - --kube-api-qps=5000
+        - --kube-api-burst=10000
+        - --concurrent-job-syncs=96
+        - --concurrent-gc-syncs=64
+        - --concurrent-deployment-syncs=20
+        - --concurrent-replicaset-syncs=20
+        - --concurrent-statefulset-syncs=20
+        - --concurrent-ttl-after-finished-syncs=20
+        - --profiling=false
+        - --v=0
+        - --controllers=*,-persistentvolume-attach-detach-controller,-persistentvolume-binder-controller,-persistentvolume-expander-controller,-persistentvolume-protection-controller,-persistentvolumeclaim-protection-controller,-ephemeral-volume-controller,-volumeattributesclass-protection-controller,-cloud-node-lifecycle-controller,-node-ipam-controller,-node-route-controller,-service-lb-controller,-service-cidr-controller,-horizontal-pod-autoscaler-controller,-cronjob-controller,-daemonset-controller,-certificatesigningrequest-approving-controller,-certificatesigningrequest-cleaner-controller,-certificatesigningrequest-signing-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-podcertificaterequest-cleaner-controller,-device-taint-eviction-controller,-resourceclaim-controller,-resourcepoolstatusrequest-controller,-endpoints-controller,-endpointslice-controller,-endpointslice-mirroring-controller
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 1536MiB
+        ports:
+        - name: kcm-https
+          containerPort: 10257
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 10257
+            scheme: HTTPS
+          initialDelaySeconds: 2
+          periodSeconds: 2
+          timeoutSeconds: 10
+          failureThreshold: 15
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 10257
+            scheme: HTTPS
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 480m
+            memory: 691Mi
+          limits:
+            memory: 5530Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+
+      - name: kube-scheduler
+        image: registry.k8s.io/kube-scheduler:v1.36.4
+        imagePullPolicy: IfNotPresent
+        command:
+        - kube-scheduler
+        args:
+        - --bind-address=0.0.0.0
+        - --secure-port=10259
+        - --authorization-always-allow-paths=/healthz,/readyz,/livez,/metrics
+        - --v=0
+        - --feature-gates=SchedulerAsyncAPICalls=true
+        - --config=/etc/kubernetes/scheduler/kube-scheduler-config.yaml
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 768MiB
+        ports:
+        - name: sched-https
+          containerPort: 10259
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 10259
+            scheme: HTTPS
+          initialDelaySeconds: 2
+          periodSeconds: 2
+          timeoutSeconds: 10
+          failureThreshold: 15
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 10259
+            scheme: HTTPS
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 480m
+            memory: 691Mi
+          limits:
+            memory: 5530Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: kube-scheduler-config
+          mountPath: /etc/kubernetes/scheduler
+          readOnly: true
+
+      - name: kwok-controller
+        image: registry.k8s.io/kwok/kwok:v0.8.0
+        imagePullPolicy: IfNotPresent
+        command:
+        - kwok
+        args:
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --config=/etc/kwok/kwok.yaml
+        - --manage-nodes-with-annotation-selector=kwok.x-k8s.io/node=fake
+        - --tls-cert-file=/etc/kubernetes/pki/admin.crt
+        - --tls-private-key-file=/etc/kubernetes/pki/admin.key
+        - --node-ip=$(POD_IP)
+        - --node-name=kwok-controller
+        - --node-port=10247
+        - --server-address=0.0.0.0:10247
+        - --node-lease-duration-seconds=40
+        - --v=ERROR
+        env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 768MiB
+        ports:
+        - name: kwok-http
+          containerPort: 10247
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 10247
+            scheme: HTTP
+          initialDelaySeconds: 2
+          periodSeconds: 2
+          timeoutSeconds: 10
+          failureThreshold: 15
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 10247
+            scheme: HTTP
+          initialDelaySeconds: 15
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 480m
+            memory: 691Mi
+          limits:
+            memory: 5530Mi
+        volumeMounts:
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: kwok-config
+          mountPath: /etc/kwok/kwok.yaml
+          subPath: kwok.yaml
+          readOnly: true
+
+      # JobSet uses dedicated ports (9444 webhook, 8444 metrics, 8083 health) to avoid collision with Kueue.
+      - name: jobset
+        image: us-central1-docker.pkg.dev/k8s-staging-images/jobset/jobset:main@sha256:92fdd953b31d7b4333f3668d5e36fab825f82013d0ce360fb14995b77c7d3744
+        imagePullPolicy: IfNotPresent
+        command:
+        - /manager
+        args:
+        - --config=/controller_manager_config.yaml
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --zap-devel=false
+        - --zap-log-level=error
+        - --zap-stacktrace-level=panic
+        - --kube-api-qps=5000
+        - --kube-api-burst=10000
+        env:
+        - name: NAMESPACE
+          value: jobset-system
+        - name: KUBECONFIG
+          value: /etc/kubernetes/pki/kubeconfig
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 1536MiB
+        ports:
+        - name: jobset-webhook
+          containerPort: 9444
+          protocol: TCP
+        - name: jobset-metrics
+          containerPort: 8444
+          protocol: TCP
+        - name: jobset-health
+          containerPort: 8083
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8083
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 10
+          failureThreshold: 6
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8083
+          initialDelaySeconds: 2
+          periodSeconds: 2
+          timeoutSeconds: 10
+          failureThreshold: 15
+        resources:
+          requests:
+            cpu: 1200m
+            memory: 1382Mi
+          limits:
+            memory: 11059Mi
+        volumeMounts:
+        - name: jobset-manager-config
+          mountPath: /controller_manager_config.yaml
+          subPath: jobset_controller_manager_config.yaml
+          readOnly: true
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: tls-certs
+          mountPath: /tmp/k8s-webhook-server/serving-certs
+          readOnly: true
+        - name: tls-certs
+          mountPath: /tmp/k8s-metrics-server/serving-certs
+          readOnly: true
+
+      # Kueue retains container name "manager" and ports 9443/8082/8443/8081.
+      - name: manager
+        image: us-central1-docker.pkg.dev/k8s-staging-images/kueue/kueue:main@sha256:689c862a73a247156da7b9c8781e637dd9fad69c127a25b0e47316427c68a1eb
+        imagePullPolicy: IfNotPresent
+        command:
+        - /manager
+        args:
+        - --config=/controller_manager_config.yaml
+        - --kubeconfig=/etc/kubernetes/pki/kubeconfig
+        - --zap-devel=false
+        - --zap-log-level=error
+        - --zap-stacktrace-level=panic
+        env:
+        - name: NAMESPACE
+          value: kueue-system
+        - name: KUBECONFIG
+          value: /etc/kubernetes/pki/kubeconfig
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 2560MiB
+        ports:
+        - name: kueue-webhook
+          containerPort: 9443
+          protocol: TCP
+        - name: kueue-vis
+          containerPort: 8082
+          protocol: TCP
+        - name: kueue-metrics
+          containerPort: 8443
+          protocol: TCP
+        - name: kueue-health
+          containerPort: 8081
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 10
+          failureThreshold: 6
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8081
+          initialDelaySeconds: 2
+          periodSeconds: 2
+          timeoutSeconds: 10
+          failureThreshold: 15
+        resources:
+          requests:
+            cpu: 1250m
+            memory: 1382Mi
+          limits:
+            memory: 11059Mi
+        volumeMounts:
+        - name: kueue-manager-config
+          mountPath: /controller_manager_config.yaml
+          subPath: controller_manager_config.yaml
+          readOnly: true
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: tls-certs
+          mountPath: /tmp/k8s-webhook-server/serving-certs
+          readOnly: true
+        - name: tls-certs
+          mountPath: /etc/kueue/metrics/certs
+          readOnly: true
+        - name: tls-certs
+          mountPath: /visibility
+          readOnly: true
+
+      - name: prometheus
+        image: quay.io/prometheus/prometheus:v3.15.1
+        imagePullPolicy: IfNotPresent
+        args:
+        - --config.file=/etc/prometheus/prometheus.yaml
+        - --storage.tsdb.path=/prometheus
+        - --storage.tsdb.retention.time=24h
+        - --web.listen-address=0.0.0.0:9090
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 512MiB
+        ports:
+        - name: prom-http
+          containerPort: 9090
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: 9090
+            scheme: HTTP
+          initialDelaySeconds: 2
+          periodSeconds: 2
+        livenessProbe:
+          httpGet:
+            path: /-/healthy
+            port: 9090
+            scheme: HTTP
+          initialDelaySeconds: 15
+          periodSeconds: 15
+        resources:
+          requests:
+            cpu: 240m
+            memory: 691Mi
+          limits:
+            memory: 4Gi
+        volumeMounts:
+        - name: prometheus-config
+          mountPath: /etc/prometheus
+          readOnly: true
+        - name: prom-pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: prometheus-storage
+          mountPath: /prometheus
+
+      - name: registry
+        image: mirror.gcr.io/library/registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: REGISTRY_HTTP_ADDR
+          value: 0.0.0.0:5000
+        - name: REGISTRY_STORAGE_FILESYSTEM_ROOTDIRECTORY
+          value: /var/lib/registry
+        - name: REGISTRY_STORAGE_DELETE_ENABLED
+          value: "true"
+        - name: OTEL_TRACES_EXPORTER
+          value: none
+        ports:
+        - name: reg-http
+          containerPort: 5000
+          protocol: TCP
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        readinessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+            scheme: HTTP
+          initialDelaySeconds: 1
+          periodSeconds: 2
+          timeoutSeconds: 3
+          failureThreshold: 15
+        livenessProbe:
+          httpGet:
+            path: /v2/
+            port: 5000
+            scheme: HTTP
+          initialDelaySeconds: 5
+          periodSeconds: 15
+          timeoutSeconds: 5
+          failureThreshold: 6
+        resources:
+          requests:
+            cpu: 220m
+            memory: 691Mi
+          limits:
+            memory: 4Gi
+        volumeMounts:
+        - name: registry-storage
+          mountPath: /var/lib/registry
+
+      - name: testrunner
+        image: mirror.gcr.io/library/busybox:1.37@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/sh
+        - -c
+        - >-
+          if [ -f /workspace/.testrunner-started ]; then
+            echo "ERROR: single-pod testrunner container restarted after replay already started; refusing duplicate replay" >&2;
+            mkdir -p /workspace/out;
+            [ -f /workspace/out/.exit-code ] || echo "1" > /workspace/out/.exit-code;
+            echo "__KUEUE_OPTIMIZER_WORKER_EXITED__:1";
+            while true; do sleep 3600; done;
+          fi;
+          until [ -f /workspace/test-upload-complete ]; do sleep 1; done;
+          : > /workspace/.testrunner-started;
+          rm -f /workspace/test-upload-complete;
+          /workspace/bin/kueue-optimizer testrunner --in-cluster-worker --in-cluster-config=/workspace/worker-config.json;
+          rc=$?;
+          mkdir -p /workspace/out;
+          echo "$rc" > /workspace/out/.exit-code;
+          echo "__KUEUE_OPTIMIZER_WORKER_EXITED__:$rc";
+          while true; do sleep 3600; done
+        env:
+        - name: TMPDIR
+          value: /tmp
+        - name: HOME
+          value: /tmp
+        - name: KUEUE_OPTIMIZER_ROOT
+          value: /workspace
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 1536MiB
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL
+        resources:
+          requests:
+            cpu: 200m
+            memory: 256Mi
+          limits:
+            memory: 4Gi
+        volumeMounts:
+        - name: runner-workspace
+          mountPath: /workspace
+        - name: runner-tmp
+          mountPath: /tmp
+        - name: pki
+          mountPath: /etc/kubernetes/pki
+          readOnly: true
+        - name: host-sa-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+
+      volumes:
+      - name: host-sa-token
+        projected:
+          defaultMode: 0420
+          sources:
+          - serviceAccountToken:
+              expirationSeconds: 7200
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - key: ca.crt
+                path: ca.crt
+          - downwardAPI:
+              items:
+              - fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.namespace
+                path: namespace
+      - name: etcd-data
+        emptyDir:
+          medium: Memory
+          sizeLimit: 6Gi
+      - name: tmp
+        emptyDir: {}
+      - name: runner-workspace
+        emptyDir: {}
+      - name: runner-tmp
+        emptyDir: {}
+      # Maps loopback-kubeconfig -> kubeconfig inside kwok-chamber while leaving
+      # Secret/kwok-pki's kubeconfig at https://kwok-kube-apiserver:6443 for external Pods.
+      - name: pki
+        secret:
+          secretName: kwok-pki
+          defaultMode: 0440
+          items:
+          - key: ca.crt
+            path: ca.crt
+          - key: ca.key
+            path: ca.key
+          - key: admin.crt
+            path: admin.crt
+          - key: admin.key
+            path: admin.key
+          - key: loopback-kubeconfig
+            path: kubeconfig
+          - key: external-kubeconfig
+            path: external-kubeconfig
+          - key: token.csv
+            path: token.csv
+          - key: metrics-reader-token
+            path: metrics-reader-token
+      - name: prom-pki
+        secret:
+          secretName: kwok-pki
+          defaultMode: 0440
+          items:
+          - key: ca.crt
+            path: ca.crt
+          - key: metrics-reader-token
+            path: metrics-reader-token
+      - name: tls-certs
+        secret:
+          secretName: kwok-pki
+          defaultMode: 0440
+          items:
+          - key: ca.crt
+            path: ca.crt
+          - key: admin.crt
+            path: tls.crt
+          - key: admin.key
+            path: tls.key
+      - name: kwok-config
+        configMap:
+          name: kwok-config
+      - name: kwok-crds
+        configMap:
+          name: kwok-crds
+      - name: kwok-bootstrap
+        configMap:
+          name: kwok-bootstrap
+      - name: jobset-manager-config
+        configMap:
+          name: jobset-manager-config
+      - name: jobset-crds
+        configMap:
+          name: jobset-crds
+      - name: jobset-bootstrap
+        configMap:
+          name: jobset-bootstrap
+      - name: kueue-manager-config
+        configMap:
+          name: kueue-manager-config
+      - name: kueue-crds
+        projected:
+          sources:
+          - configMap:
+              name: kueue-crds
+          - configMap:
+              name: kueue-workloads-crd
+      - name: kueue-bootstrap
+        configMap:
+          name: kueue-bootstrap
+      - name: prometheus-config
+        configMap:
+          name: prometheus-config
+      - name: kube-scheduler-config
+        configMap:
+          name: kube-scheduler-config
+      - name: prometheus-storage
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi
+      - name: registry-storage
+        emptyDir:
+          medium: Memory
+          sizeLimit: 3584Mi

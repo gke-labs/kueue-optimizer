@@ -268,22 +268,14 @@ func ExtractCohortParent(cohort *kueuev1beta2.Cohort) string {
 	return strings.TrimSpace(string(cohort.Spec.ParentName))
 }
 
-// extractCQFlavorsAndCohortFromUnstructured decodes cohort and flavor references from an
-// unstructured ClusterQueue, falling back to direct map reads if full typed decoding fails
-// (e.g. due to a malformed unrelated sibling field) or if legacy spec.cohort is used.
+// extractCQFlavorsAndCohortFromUnstructured reads cohort and flavor references directly from an
+// unstructured ClusterQueue, supporting both spec.cohortName and legacy spec.cohort.
 func extractCQFlavorsAndCohortFromUnstructured(u *unstructured.Unstructured) (string, map[string]bool) {
+	flavors := make(map[string]bool)
 	if u == nil || u.Object == nil {
-		return "", make(map[string]bool)
+		return "", flavors
 	}
 	spec := schema.AsMap(u.Object["spec"])
-	if cq, err := schema.FromUnstructured[kueuev1beta2.ClusterQueue](u); err == nil && cq != nil {
-		cohort, flavors := ExtractCQFlavorsAndCohort(cq)
-		if cohort == "" {
-			cohort = strings.TrimSpace(schema.FormatScalar(spec["cohort"]))
-		}
-		return cohort, flavors
-	}
-	flavors := make(map[string]bool)
 	cohort := strings.TrimSpace(schema.FormatScalar(spec["cohortName"]))
 	if cohort == "" {
 		cohort = strings.TrimSpace(schema.FormatScalar(spec["cohort"]))
@@ -299,19 +291,13 @@ func extractCQFlavorsAndCohortFromUnstructured(u *unstructured.Unstructured) (st
 	return cohort, flavors
 }
 
-// extractCohortParentFromUnstructured decodes the parent cohort name from an unstructured Cohort,
-// falling back to direct map reads if full typed decoding fails or if legacy spec.parent is used.
+// extractCohortParentFromUnstructured reads the parent cohort name directly from an unstructured
+// Cohort, supporting both spec.parentName and legacy spec.parent.
 func extractCohortParentFromUnstructured(u *unstructured.Unstructured) string {
 	if u == nil || u.Object == nil {
 		return ""
 	}
 	spec := schema.AsMap(u.Object["spec"])
-	if cohort, err := schema.FromUnstructured[kueuev1beta2.Cohort](u); err == nil && cohort != nil {
-		if parent := ExtractCohortParent(cohort); parent != "" {
-			return parent
-		}
-		return strings.TrimSpace(schema.FormatScalar(spec["parent"]))
-	}
 	parent := strings.TrimSpace(schema.FormatScalar(spec["parentName"]))
 	if parent == "" {
 		parent = strings.TrimSpace(schema.FormatScalar(spec["parent"]))

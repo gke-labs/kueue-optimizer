@@ -762,10 +762,6 @@ func prepareUpgradeConfig(restCfg *rest.Config, stopCh <-chan struct{}) (*rest.C
 	return cfgCopy, dialTimeout, nil
 }
 
-func newPortForwardDialer(restCfg *rest.Config, reqURL *url.URL) (httpstream.Dialer, error) {
-	return newPortForwardDialerWithStop(restCfg, reqURL, nil)
-}
-
 func newPortForwardDialerWithStop(restCfg *rest.Config, reqURL *url.URL, stopCh <-chan struct{}) (httpstream.Dialer, error) {
 	cfgCopy, dialTimeout, err := prepareUpgradeConfig(restCfg, stopCh)
 	if err != nil {

@@ -118,7 +118,7 @@ func TestRunShutdownFlushesPendingUnmanagedNodeAggregate(t *testing.T) {
 	}
 }
 
-func TestScrapeOnceAppliesKueueConfigBeforeNamespaceScope(t *testing.T) {
+func TestInitialInfraScrapeAppliesKueueConfigBeforeNamespaceScope(t *testing.T) {
 	kueueCM := testKueueConfigMap(`apiVersion: config.kueue.x-k8s.io/v1beta2
 kind: Configuration
 managedJobsNamespaceSelector:
@@ -133,11 +133,11 @@ managedJobsNamespaceSelector:
 		testNS("excluded-ns", map[string]string{"kueue.x-k8s.io/exclude": "true"}),
 	)
 	s := newTestScraper(t, Config{}, kubeClient, kueuefake.NewSimpleClientset(), nil)
-	s.ScrapeOnce(context.Background())
+	scrapeOnceForTest(context.Background(), s)
 
 	rawInfra := string(mustReadFile(t, s.cfg.InfraFile))
 	if strings.Contains(rawInfra, "excluded-ns") {
-		t.Fatalf("ScrapeOnce leaked excluded-ns before reading Kueue Config:\n%s", rawInfra)
+		t.Fatalf("initial infra scrape leaked excluded-ns before reading Kueue Config:\n%s", rawInfra)
 	}
 	if !strings.Contains(rawInfra, `"name":"team-a"`) {
 		t.Fatalf("expected team-a Namespace in infra.json, got:\n%s", rawInfra)
@@ -146,7 +146,7 @@ managedJobsNamespaceSelector:
 	latchedExcluded := s.inScopeNamespaces["excluded-ns"]
 	s.mu.Unlock()
 	if latchedExcluded {
-		t.Fatalf("excluded-ns was erroneously latched into inScopeNamespaces during ScrapeOnce")
+		t.Fatalf("excluded-ns was erroneously latched into inScopeNamespaces during initial infra scrape")
 	}
 }
 
@@ -441,7 +441,7 @@ func TestScrapePeriodicOnlyRescrapesNamespacesWhenScopeSelectorChanges(t *testin
 		}, kubeClient, kueuefake.NewSimpleClientset(), nil)
 
 		ctx := context.Background()
-		s.scrapeOnceAt(ctx, t0, nil)
+		scrapeOnceAtForTest(ctx, s, t0)
 		s.setWatchActive("Namespace", true)
 
 		seenNamespaces := func() map[string]bool {
@@ -504,7 +504,7 @@ func TestScrapePeriodicOnlyRescrapesNamespacesWhenScopeSelectorChanges(t *testin
 		}, kubeClient, kueuefake.NewSimpleClientset(), nil)
 
 		ctx := context.Background()
-		s.scrapeOnceAt(ctx, t0, nil)
+		scrapeOnceAtForTest(ctx, s, t0)
 		s.setWatchActive("Namespace", true)
 
 		var nsListCalls atomic.Int32

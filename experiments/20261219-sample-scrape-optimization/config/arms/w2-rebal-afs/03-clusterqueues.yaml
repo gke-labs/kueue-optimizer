@@ -1,0 +1,614 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# w2-rebal-afs: Rebalanced quotas (176/110/34n), BestEffortFIFO, low-churn preemption
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-01
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '13888'
+      - name: memory
+        nominalQuota: 59520Gi
+      - name: google.com/tpu
+        nominalQuota: '248'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-02
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '9408'
+      - name: memory
+        nominalQuota: 40320Gi
+      - name: google.com/tpu
+        nominalQuota: '168'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-03
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '7168'
+      - name: memory
+        nominalQuota: 30720Gi
+      - name: google.com/tpu
+        nominalQuota: '128'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-04
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '3136'
+      - name: memory
+        nominalQuota: 13440Gi
+      - name: google.com/tpu
+        nominalQuota: '56'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-05
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '2912'
+      - name: memory
+        nominalQuota: 12480Gi
+      - name: google.com/tpu
+        nominalQuota: '52'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-06
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '1568'
+      - name: memory
+        nominalQuota: 6720Gi
+      - name: google.com/tpu
+        nominalQuota: '28'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-alpha-07
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-alpha
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '1344'
+      - name: memory
+        nominalQuota: 5760Gi
+      - name: google.com/tpu
+        nominalQuota: '24'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-01
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '11200'
+      - name: memory
+        nominalQuota: 48000Gi
+      - name: google.com/tpu
+        nominalQuota: '200'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-02
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '4928'
+      - name: memory
+        nominalQuota: 21120Gi
+      - name: google.com/tpu
+        nominalQuota: '88'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-03
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '2912'
+      - name: memory
+        nominalQuota: 12480Gi
+      - name: google.com/tpu
+        nominalQuota: '52'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-04
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '2016'
+      - name: memory
+        nominalQuota: 8640Gi
+      - name: google.com/tpu
+        nominalQuota: '36'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-05
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '2016'
+      - name: memory
+        nominalQuota: 8640Gi
+      - name: google.com/tpu
+        nominalQuota: '36'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-06
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '1120'
+      - name: memory
+        nominalQuota: 4800Gi
+      - name: google.com/tpu
+        nominalQuota: '20'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-beta-07
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-beta
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '448'
+      - name: memory
+        nominalQuota: 1920Gi
+      - name: google.com/tpu
+        nominalQuota: '8'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-gamma-01
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-gamma
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '2464'
+      - name: memory
+        nominalQuota: 10560Gi
+      - name: google.com/tpu
+        nominalQuota: '44'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-gamma-02
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-gamma
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '2464'
+      - name: memory
+        nominalQuota: 10560Gi
+      - name: google.com/tpu
+        nominalQuota: '44'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-gamma-03
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-gamma
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '896'
+      - name: memory
+        nominalQuota: 3840Gi
+      - name: google.com/tpu
+        nominalQuota: '16'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-gamma-04
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-gamma
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '672'
+      - name: memory
+        nominalQuota: 2880Gi
+      - name: google.com/tpu
+        nominalQuota: '12'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-gamma-05
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-gamma
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '672'
+      - name: memory
+        nominalQuota: 2880Gi
+      - name: google.com/tpu
+        nominalQuota: '12'
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata:
+  name: cq-gamma-06
+spec:
+  namespaceSelector: {}
+  queueingStrategy: BestEffortFIFO
+  cohortName: cohort-gamma
+  fairSharing:
+    weight: '1'
+  preemption:
+    withinClusterQueue: LowerPriority
+    reclaimWithinCohort: LowerPriority
+    borrowWithinCohort:
+      policy: Never
+  resourceGroups:
+  - coveredResources:
+    - cpu
+    - memory
+    - google.com/tpu
+    flavors:
+    - name: tpu-v7x-flavor
+      resources:
+      - name: cpu
+        nominalQuota: '448'
+      - name: memory
+        nominalQuota: 1920Gi
+      - name: google.com/tpu
+        nominalQuota: '8'

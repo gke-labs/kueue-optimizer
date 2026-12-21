@@ -23,6 +23,8 @@ import (
 	"time"
 
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func (s *multiKueueReplaySession) hasOnlineDeferredDeletes() bool {
@@ -40,7 +42,7 @@ func (s *multiKueueReplaySession) drainDeferredOfflineDeletes(ctx context.Contex
 	if onlyKey != "" {
 		keys = []string{onlyKey}
 	} else {
-		keys = sortedMapKeys(s.deferredOfflineDeletes)
+		keys = schema.SortedKeys(s.deferredOfflineDeletes)
 	}
 	drainedAny := false
 	for _, key := range keys {
@@ -211,7 +213,7 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 		isWorker bool
 	}
 	var targets []target
-	for _, key := range sortedMapKeys(s.progress) {
+	for _, key := range schema.SortedKeys(s.progress) {
 		prog := s.progress[key]
 		isWorker := key != ManagementClusterKey
 		if offlineNow[key] {
@@ -289,7 +291,7 @@ func (s *multiKueueReplaySession) observeProgress(ctx context.Context) error {
 	downNow := s.downSnapshot()
 	mgrProg := s.progress[ManagementClusterKey]
 	var activeTplWorkers []string
-	for _, w := range sortedMapKeys(s.t0HeldTemplateWorkers) {
+	for _, w := range schema.SortedKeys(s.t0HeldTemplateWorkers) {
 		if downNow[w] {
 			continue
 		}

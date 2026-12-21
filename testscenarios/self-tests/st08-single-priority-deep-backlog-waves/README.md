@@ -4,21 +4,10 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `55s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `105s`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.2` | `AVG ~18s, P90 ~36s` | `AVG 21.7s` | `AVG 19.8s` |
-> | `Section 5.4` | `91%–99%` | `85.0%` | `91.8%` |
->
-> Cause: each admission wave costs about `2s` of fixed control-plane latency (pod completion -> `Job` -> `JobSet` -> Kueue quota release -> next admission -> pod start), which is a larger share of a short run.
->
-> Wait times in the table are scenario seconds. The report of a slowed-down run prints wall-clock seconds, which are `1 / --speedup` times larger, so divide them by that factor before comparing.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~55s` vs. `~105s`, cause: admission-wave latency — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.2` (scenario seconds): `AVG 21.7s` (`~55s`) -> `AVG 19.8s` (`~105s`; target: `AVG ~18s, P90 ~36s`)
+> - `Section 5.4`: `85.0%` (`~55s`) -> `91.8%` (`~105s`; target: `91%–99%`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st08-single-priority-deep-backlog-waves --speedup 0.5 --namespace kueue-optimizer-chamber-st08 --port 16408`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

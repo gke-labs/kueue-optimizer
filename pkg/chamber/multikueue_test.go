@@ -15,11 +15,8 @@
 package chamber
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -146,26 +143,10 @@ func TestAllocateFederationPortsAndTopologyNaming(t *testing.T) {
 	}
 }
 
-func TestMultiKueueManifestsFederationAndRegistryPorts(t *testing.T) {
+func TestMultiKueueFederationAndRegistryPorts(t *testing.T) {
 	topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 2, NodesPerWorker: 4, NodeCPU: 4, NodeMemoryGB: 16})
 	if err != nil {
 		t.Fatal(err)
-	}
-	wNodes, wQueues, err := BuildWorkerChamberManifests(topo, topo.Workers[0], true, nil)
-	if err != nil {
-		t.Fatalf("BuildWorkerChamberManifests: %v", err)
-	}
-	if len(wNodes) != 4 || len(wQueues) != 4 {
-		t.Errorf("worker manifests: nodes=%d queues=%d, want 4/4", len(wNodes), len(wQueues))
-	}
-
-	mkDocs, mQueues, err := BuildManagerChamberManifests(topo, nil, true, nil)
-	if err != nil {
-		t.Fatalf("BuildManagerChamberManifests: %v", err)
-	}
-	// 2*(Secret+MultiKueueCluster) + MultiKueueConfig + AdmissionCheck = 6 docs.
-	if len(mkDocs) != 6 || len(mQueues) != 4 {
-		t.Errorf("manager manifests: mkDocs=%d queues=%d, want 6/4", len(mkDocs), len(mQueues))
 	}
 
 	// CreateMultiKueueFederation validates unknown worker override keys & sets 5 default frameworks.
@@ -291,12 +272,6 @@ func TestMultiKueueConnectivityStatusAnd5WaveCleanup(t *testing.T) {
 	defer fed.Close()
 	fed.Manager.chamberClient = mgrCC
 	fed.Manager.pollInterval = 10 * time.Millisecond
-
-	// WaitForMultiKueueReady succeeds immediately when all Active=True.
-	rep, err := WaitForMultiKueueReady(ctx, fed, 5*time.Second)
-	if err != nil || !rep.AllReady {
-		t.Fatalf("WaitForMultiKueueReady: rep=%+v err=%v", rep, err)
-	}
 
 	// QueryMultiKueueStatus counts only confirmed status.clusterName, never nominatedClusterNames,
 	// and excludes failed finishes (including spaced failure tokens like "backoff limit").
@@ -454,7 +429,7 @@ func TestCleanupChamberWaitsForTopologiesAndCohortsFinalizers(t *testing.T) {
 	}
 }
 
-func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
+func TestWaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 	var getCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -526,189 +501,4 @@ func TestPass8WaitCollectionEmptyExpiredSharedDeadline(t *testing.T) {
 	if got := getCalls.Load(); got > 2 {
 		t.Fatalf("expected <= 2 GET calls across 5 namespaces under expired shared deadlines (pods + workloads), got %d", got)
 	}
-}
-
-func TestPass8ConfigureMultiKueueFederationCancelAndFastFailDiag(t *testing.T) {
-	allCRDs := make([]any, 0, len(schema.RequiredKWOKCRDs)+len(schema.MultiKueueCRDs))
-	for _, name := range append(slices.Clone(schema.RequiredKWOKCRDs), schema.MultiKueueCRDs...) {
-		allCRDs = append(allCRDs, map[string]any{
-			"apiVersion": "apiextensions.k8s.io/v1",
-			"kind":       "CustomResourceDefinition",
-			"metadata":   map[string]any{"name": name},
-			"status": map[string]any{
-				"conditions": []any{map[string]any{"type": "Established", "status": "True"}},
-			},
-		})
-	}
-	newMockCRDAndWriteHandler := func(onReq func(http.ResponseWriter, *http.Request) bool) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if onReq != nil && onReq(w, r) {
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.URL.Path == "/readyz":
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("ok"))
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/apiextensions.k8s.io/v1/customresourcedefinitions":
-				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinitionList", "items": allCRDs})
-			case r.Method == http.MethodGet:
-				writeEmptyK8sList(w, r.URL.Path)
-			default:
-				body, _ := io.ReadAll(r.Body)
-				w.WriteHeader(http.StatusOK)
-				if len(bytes.TrimSpace(body)) > 0 {
-					_, _ = w.Write(body)
-				} else {
-					_, _ = w.Write([]byte(`{}`))
-				}
-			}
-		}
-	}
-
-	setupFed := func(t *testing.T, prefix string, mgrHandler http.HandlerFunc, reconnectFn func(context.Context) error) *MultiKueueFederation {
-		t.Helper()
-		topo, err := BuildMultiKueueTopology(MultiKueueTopologyOptions{WorkerCount: 1, NamespacePrefix: prefix})
-		if err != nil {
-			t.Fatal(err)
-		}
-		fed, err := CreateMultiKueueFederation(topo, CreateMultiKueueFederationOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { fed.Close() })
-
-		wrkSrv := httptest.NewServer(newMockCRDAndWriteHandler(nil))
-		t.Cleanup(wrkSrv.Close)
-		wrkCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: wrkSrv.URL}, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { wrkCC.Close() })
-
-		mgrSrv := httptest.NewServer(mgrHandler)
-		t.Cleanup(mgrSrv.Close)
-		mgrCC, err := k8sclient.NewChamberClientFromConfig(&rest.Config{Host: mgrSrv.URL}, reconnectFn)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { mgrCC.Close() })
-
-		host := k8sclient.NewHostClientFromClients(nil, fake.NewClientset(), nil)
-		for _, m := range fed.AllManagers() {
-			m.hostClient = host
-			m.out = &bytes.Buffer{}
-			m.errOut = &bytes.Buffer{}
-		}
-		fed.Manager.chamberClient = mgrCC
-		fed.Workers[topo.Workers[0].ClusterName].chamberClient = wrkCC
-		return fed
-	}
-
-	// 1. Canceled context skips connectivity diagnostics completely and returns promptly.
-	t.Run("canceled_context_skips_diagnostics", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		var diagCalls, reconnectCalls atomic.Int32
-		fed := setupFed(t, "mk-cancel", newMockCRDAndWriteHandler(func(w http.ResponseWriter, r *http.Request) bool {
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/clusterqueues":
-				cancel()
-				select {
-				case <-r.Context().Done():
-				case <-time.After(5 * time.Second):
-				}
-				return true
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters":
-				diagCalls.Add(1)
-				select {
-				case <-r.Context().Done():
-				case <-time.After(5 * time.Second):
-				}
-				return true
-			}
-			return false
-		}), func(context.Context) error {
-			reconnectCalls.Add(1)
-			return errors.New("unexpected reconnect")
-		})
-		start := time.Now()
-		_, err := ConfigureMultiKueueFederation(ctx, fed, ConfigureMultiKueueFederationOptions{
-			AllowAdhocFallback: true,
-			ReadinessTimeout:   5 * time.Second,
-			WorkerManifestsByCluster: map[string]WorkerManifestBundle{
-				fed.Topology.Workers[0].ClusterName: {},
-			},
-		})
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-		if diagCalls.Load() != 0 {
-			t.Fatalf("expected 0 diagnostic calls after context.Canceled, got %d", diagCalls.Load())
-		}
-		if reconnectCalls.Load() != 0 {
-			t.Fatalf("expected 0 reconnect calls, got %d", reconnectCalls.Load())
-		}
-		if elapsed := time.Since(start); elapsed > 3*time.Second {
-			t.Fatalf("canceled ConfigureMultiKueueFederation took %v", elapsed)
-		}
-	})
-
-	// 2. Non-canceled ApplyAndWaitQueues failure runs fast-fail, non-reconnecting diagnostics once.
-	t.Run("non_canceled_error_uses_fast_fail_diagnostics", func(t *testing.T) {
-		var diagClusterCalls, diagACCalls, reconnectCalls atomic.Int32
-		fed := setupFed(t, "mk-fastdiag", newMockCRDAndWriteHandler(func(w http.ResponseWriter, r *http.Request) bool {
-			// Prevent http.DefaultTransport from pooling prior responses so net/http does not
-			// synthesize transparent retries for an idle-connection EOF on the hijacked GET below.
-			w.Header().Set("Connection", "close")
-			switch {
-			case r.Method != http.MethodGet && strings.Contains(r.URL.Path, "/clusterqueues/"):
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnprocessableEntity)
-				_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","reason":"Invalid","message":"bad cq","code":422}`))
-				return true
-			case r.Method == http.MethodGet && r.URL.Path == "/apis/kueue.x-k8s.io/v1beta2/multikueueclusters":
-				diagClusterCalls.Add(1)
-				if hj, ok := w.(http.Hijacker); ok {
-					if conn, _, hErr := hj.Hijack(); hErr == nil {
-						_ = conn.Close()
-						return true
-					}
-				}
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return true
-			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/admissionchecks/"):
-				diagACCalls.Add(1)
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return true
-			case r.Method == http.MethodGet && (strings.Contains(r.URL.Path, "/clusterqueues/") || strings.Contains(r.URL.Path, "/localqueues/")):
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return true
-			}
-			return false
-		}), func(context.Context) error {
-			reconnectCalls.Add(1)
-			return errors.New("unexpected reconnect")
-		})
-		start := time.Now()
-		_, err := ConfigureMultiKueueFederation(context.Background(), fed, ConfigureMultiKueueFederationOptions{
-			AllowAdhocFallback: true,
-			ReadinessTimeout:   5 * time.Second,
-			WorkerManifestsByCluster: map[string]WorkerManifestBundle{
-				fed.Topology.Workers[0].ClusterName: {},
-			},
-		})
-		if err == nil || !strings.Contains(err.Error(), "MultiKueue diagnostics on") {
-			t.Fatalf("expected error annotated with MultiKueue diagnostics, got %v", err)
-		}
-		if diagClusterCalls.Load() != 1 || diagACCalls.Load() != 1 {
-			t.Fatalf("expected single fast-fail diagnostic attempt per endpoint, got clusters=%d ac=%d", diagClusterCalls.Load(), diagACCalls.Load())
-		}
-		if reconnectCalls.Load() != 0 {
-			t.Fatalf("expected 0 reconnect calls during fast-fail diagnostics, got %d", reconnectCalls.Load())
-		}
-		if elapsed := time.Since(start); elapsed > 3*time.Second {
-			t.Fatalf("fast-fail diagnostic ConfigureMultiKueueFederation took %v", elapsed)
-		}
-	})
 }

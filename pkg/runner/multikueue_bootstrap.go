@@ -181,7 +181,7 @@ func applyHeldT0Pods(
 	if err := k8sclient.ApplySliceParallel(ctx, client, podDocs, 16, ""); err != nil {
 		return heldPods, err
 	}
-	if err := client.WaitForPodsRunning(ctx, podKeys, 120*time.Second, false); err != nil {
+	if err := client.WaitForPodsRunning(ctx, podKeys, InitialPodsRunningTimeout(len(podKeys)), false); err != nil {
 		return heldPods, err
 	}
 	return heldPods, nil
@@ -557,7 +557,7 @@ func SetupAndActivateFederation(
 		}
 	}
 	expectedCQs := make(map[string]bool)
-	expectedLQs := make(map[[2]string]bool)
+	lqTargets := make(map[[2]string]string)
 	for _, d := range queueDocs {
 		kind := runtimeObjectKind(d)
 		n, ns := mkRuntimeObjNameNamespace(d)
@@ -570,10 +570,33 @@ func SetupAndActivateFederation(
 			if ns == "" {
 				ns = "default"
 			}
-			expectedLQs[[2]string{ns, n}] = true
+			lqTargets[[2]string{ns, n}] = k8sclient.ExtractLocalQueueClusterQueue(d)
 		}
 	}
-	if err := waitForFederationActive(ctx, mgr, expectedClusters, expectedACs, expectedCQs, expectedLQs, timeout); err != nil {
+	expectedLQs := make(map[[2]string]bool, len(lqTargets))
+	var danglingMgrLQs []string
+	for lqK, targetCQ := range lqTargets {
+		if len(expectedCQs) > 0 && targetCQ != "" && !expectedCQs[targetCQ] {
+			danglingMgrLQs = append(danglingMgrLQs, fmt.Sprintf("%s/%s->%s", lqK[0], lqK[1], targetCQ))
+			continue
+		}
+		expectedLQs[lqK] = true
+	}
+	if len(danglingMgrLQs) > 0 && out != nil {
+		slices.Sort(danglingMgrLQs)
+		sample := danglingMgrLQs
+		suffix := ""
+		if len(sample) > 5 {
+			sample = sample[:5]
+			suffix = fmt.Sprintf(", ... (+%d more)", len(danglingMgrLQs)-5)
+		}
+		fmt.Fprintf(
+			out,
+			"WARNING: Skipping Active readiness wait for %d dangling management LocalQueue(s) referencing non-existent ClusterQueue(s): %s%s\n",
+			len(danglingMgrLQs), strings.Join(sample, ", "), suffix,
+		)
+	}
+	if err := waitForFederationActive(ctx, mgr, expectedClusters, expectedACs, expectedCQs, expectedLQs, k8sclient.ScaleQueueReadinessTimeout(timeout, len(expectedLQs))); err != nil {
 		setupErr = err
 		return state, err
 	}

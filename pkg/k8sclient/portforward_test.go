@@ -395,8 +395,8 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 
 	// WebSocket+SPDY fallback helpers construct cleanly and recognize UpgradeFailureError.
 	cfg := &rest.Config{Host: "https://127.0.0.1:6443"}
-	if _, err := newPortForwardDialer(cfg, u); err != nil {
-		t.Fatalf("newPortForwardDialer: %v", err)
+	if _, err := newPortForwardDialerWithStop(cfg, u, nil); err != nil {
+		t.Fatalf("newPortForwardDialerWithStop: %v", err)
 	}
 	if _, err := newRemoteCommandExecutor(cfg, u); err != nil {
 		t.Fatalf("newRemoteCommandExecutor: %v", err)
@@ -412,7 +412,7 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	}
 
 	// Real HTTP server rejecting WebSocket upgrades must trigger SPDY fallback for both
-	// newPortForwardDialer and newRemoteCommandExecutor (client-go emits streaming httpstream errors).
+	// newPortForwardDialerWithStop and newRemoteCommandExecutor (client-go emits streaming httpstream errors).
 	var (
 		reqMu     sync.Mutex
 		reqProtos []string
@@ -433,9 +433,9 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fbDialer, err := newPortForwardDialer(wsRejectCfg, pfURL)
+	fbDialer, err := newPortForwardDialerWithStop(wsRejectCfg, pfURL, nil)
 	if err != nil {
-		t.Fatalf("newPortForwardDialer(wsReject): %v", err)
+		t.Fatalf("newPortForwardDialerWithStop(wsReject): %v", err)
 	}
 	if conn, _, dErr := fbDialer.Dial("portforward.k8s.io"); dErr == nil {
 		_ = conn.Close()
@@ -486,9 +486,9 @@ func TestLockedBufferTruncationAndBuildPodSubresourceURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dialer, err := newPortForwardDialer(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, hangURL)
+	dialer, err := newPortForwardDialerWithStop(&rest.Config{Host: "http://" + ln.Addr().String(), Timeout: 120 * time.Millisecond}, hangURL, nil)
 	if err != nil {
-		t.Fatalf("newPortForwardDialer(timeout): %v", err)
+		t.Fatalf("newPortForwardDialerWithStop(timeout): %v", err)
 	}
 	dialStart := time.Now()
 	if conn, _, dErr := dialer.Dial("portforward.k8s.io"); dErr == nil {
@@ -520,7 +520,7 @@ func (c *deadlineRecordingConn) Close() error {
 	return c.Conn.Close()
 }
 
-func TestPass8PortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
+func TestPortForwardUpgradeHandshakeBoundsAndStopCh(t *testing.T) {
 	readUpgradeHeader := func(c net.Conn) string {
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		req, err := http.ReadRequest(bufio.NewReader(c))
@@ -930,7 +930,7 @@ func newTestSPDYDialer(t *testing.T, cfg *rest.Config, reqURL *url.URL, stopCh <
 	return transport, spdy.NewDialer(upgrader, &http.Client{Transport: transport}, http.MethodPost, reqURL)
 }
 
-func TestPass9PortForwardProxyAndExecAndClose(t *testing.T) {
+func TestPortForwardProxyAndExecAndClose(t *testing.T) {
 	const spdy101 = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n"
 
 	serveConnectThenSPDY := func(conn net.Conn, done <-chan struct{}) (target, proxyAuth string, err error) {

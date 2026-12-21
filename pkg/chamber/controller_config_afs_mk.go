@@ -359,7 +359,7 @@ func ResolveMultiKueueConfig(opts ResolveMultiKueueConfigOptions) (*MultiKueueCo
 				if _, isBool := ss.(bool); isBool {
 					return nil, fmt.Errorf("multiKueue.incrementalDispatcherConfig.stepSize must be an integer >= 1, got %v", ss)
 				}
-				iv, ok := exactInt(ss)
+				iv, ok := schema.AsIntExact(ss)
 				if !ok || iv < 1 {
 					return nil, fmt.Errorf("multiKueue.incrementalDispatcherConfig.stepSize must be an integer >= 1, got %v", ss)
 				}

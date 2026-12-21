@@ -26,7 +26,7 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func TestPR28MultiKueueFailoverUIDReuseAndSameSecondReadmission(t *testing.T) {
+func TestMultiKueueFailoverUIDReuseAndSameSecondReadmission(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	s := newTestScraper(t, Config{ClusterName: "management"}, nil, nil, nil)
 
@@ -109,7 +109,7 @@ func TestPR28MultiKueueFailoverUIDReuseAndSameSecondReadmission(t *testing.T) {
 	}
 }
 
-func TestPR28R2MultiKueueEvictionClearingGracefulAndUIDMismatch(t *testing.T) {
+func TestMultiKueueEvictionClearingGracefulAndUIDMismatch(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 
 	// 1. Management standalone Pod graceful eviction (Evicted=True with ClusterName still set,

@@ -26,5 +26,5 @@ metrics:
 webhook:
   port: 9443
 clientConnection:
-  qps: 1000
-  burst: 2000
+  qps: 5000
+  burst: 10000

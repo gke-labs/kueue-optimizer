@@ -388,6 +388,9 @@ func DecodeInfraEvent(raw map[string]any) InfraEvent {
 		ClusterName: FormatScalar(raw["clusterName"]),
 	}
 	if pl := AsMap(raw["payload"]); pl != nil {
+		if ev.ClusterName == "" {
+			ev.ClusterName = FormatScalar(pl["clusterName"])
+		}
 		ev.Payload = &unstructured.Unstructured{Object: pl}
 	}
 	return ev
@@ -406,6 +409,9 @@ func decodeWorkflowEvent(raw map[string]any) WorkflowEvent {
 	pl := AsMap(raw["payload"])
 	if pl == nil {
 		return ev
+	}
+	if ev.ClusterName == "" {
+		ev.ClusterName = FormatScalar(pl["clusterName"])
 	}
 	ev.HasPayload = true
 	wp := WorkflowPayload{

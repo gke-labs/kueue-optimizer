@@ -216,7 +216,7 @@ func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
 		done <- scraper.Run(ctx)
 	}()
 
-	// Wait briefly for the synchronous startup barrier + initial ScrapeOnce to flush, then stop Run().
+	// Wait briefly for the synchronous startup barrier + initial infra scrape to flush, then stop Run().
 	waitFor(t, 3*time.Second, "startup infra and exec logs", func() bool {
 		return scraper.infraLog.Count() >= 6 && scraper.execTimeLog.Count() >= 3
 	})
@@ -338,7 +338,7 @@ func TestRunStartupBarrierLinksKueuePodsAndSeparatesInfraPods(t *testing.T) {
 	}
 }
 
-func TestPR28TwoPhaseT0OrderingAndReadyMarker(t *testing.T) {
+func TestTwoPhaseT0OrderingAndReadyMarker(t *testing.T) {
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 	kubeClient := kubefake.NewSimpleClientset(

@@ -91,7 +91,7 @@ func t0PlacementHosts(iwl InitialWorkloadPodGroup, nodesByName map[string]*corev
 		}
 		hostSet[h] = true
 	}
-	return sortedMapKeys(hostSet)
+	return schema.SortedKeys(hostSet)
 }
 
 func prepareT0Parent(doc *unstructured.Unstructured, kind string, onManagement bool) {
@@ -555,7 +555,7 @@ func waitForWorkerAdoption(ctx context.Context, client *k8sclient.ChamberClient,
 		nsSet[it.Namespace()] = true
 		expectedPods[i] = expectedPodCountForLink(it)
 	}
-	namespaces := sortedMapKeys(nsSet)
+	namespaces := schema.SortedKeys(nsSet)
 	adopted := make(map[int]bool, len(items))
 	podsByItem := make(map[int][]*corev1.Pod, len(items))
 	baseCtx := ensureContext(ctx)
@@ -657,7 +657,7 @@ func resolveCQFromCatalog(cat *clusterResourceCatalog, candidates []string) (str
 		}
 	}
 	if len(cat.CQsByName) > 0 {
-		names := sortedMapKeys(cat.CQsByName)
+		names := schema.SortedKeys(cat.CQsByName)
 		return names[0], cat.CQsByName[names[0]]
 	}
 	for _, c := range candidates {

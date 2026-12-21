@@ -66,6 +66,7 @@ spec:
   template:
     metadata:
       annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
         kubectl.kubernetes.io/default-container: registry
       labels:
         app.kubernetes.io/component: registry
@@ -126,7 +127,6 @@ spec:
             cpu: 270m
             memory: 691Mi
           limits:
-            cpu: 2700m
             memory: 4Gi
         volumeMounts:
         - name: storage

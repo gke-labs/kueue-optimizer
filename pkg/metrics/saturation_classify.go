@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strings"
@@ -104,7 +105,7 @@ func classifyTypedWorkloadForSaturation(
 		finReason = strings.ToLower(cFinished.Reason)
 		finMsg = strings.ToLower(cFinished.Message)
 	}
-	isFailedFinish := IsFailedFinishCondition(finReason, finMsg)
+	isFailedFinish := schema.IsFailedFinishCondition(finReason, finMsg)
 
 	hasSuccessMsg := false
 	for _, tok := range succeededFinishMsgTokens {
@@ -358,7 +359,7 @@ func accumulateTypedKueueWorkloads(
 	startEpoch, endEpoch float64,
 ) {
 	for _, wl := range iterDeduplicatedTypedWorkloads(workloads) {
-		wlNS := defaultNamespace(wl.Namespace)
+		wlNS := cmp.Or(wl.Namespace, schema.DefaultNamespace)
 		wlName := wl.Name
 
 		var rawAssoc []*corev1.Pod
@@ -440,7 +441,7 @@ func accumulateTypedInfraPods(acc *SaturationAccumulator, infraPods []*corev1.Po
 		if pod == nil {
 			continue
 		}
-		if defaultNamespace(pod.Namespace) != schema.ChamberInfraNamespace {
+		if cmp.Or(pod.Namespace, schema.DefaultNamespace) != schema.ChamberInfraNamespace {
 			continue
 		}
 		perPodRes := schema.ExtractTypedPodResources(pod, false)

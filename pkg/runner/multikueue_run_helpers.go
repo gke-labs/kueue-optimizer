@@ -193,7 +193,7 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 		return nil, err
 	}
 	var env map[string]string
-	if opts.ScrapeHashNames || opts.ScrapeFullAnonymization {
+	if opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization {
 		env, err = SharedHashSaltEnv(nil, false)
 		if err != nil {
 			return nil, err
@@ -225,7 +225,18 @@ func startMultiKueueScrapers(ctx context.Context, opts TestrunnerOptions, federa
 				return nil, dErr
 			}
 		}
-		handle, sErr := StartClusterScraper(buildStartScraperOptions(opts, scraperBin, cMgr.KubeconfigPath, filepath.Join(scrapeRoot, nb.ClusterKey), dictForCluster, nb.ClusterKey, env))
+		leakForCluster := ""
+		if strings.TrimSpace(opts.ScrapeLeakReportFile) != "" {
+			derivedLeak, lErr := MultiKueueClusterLeakReportPath(opts.ScrapeLeakReportFile, nb.ClusterKey)
+			if lErr != nil {
+				cleanupOnErr()
+				return nil, lErr
+			}
+			leakForCluster = derivedLeak
+		}
+		startOpts := buildStartScraperOptions(opts, scraperBin, cMgr.KubeconfigPath, filepath.Join(scrapeRoot, nb.ClusterKey), dictForCluster, nb.ClusterKey, env)
+		startOpts.LeakReportFile = leakForCluster
+		handle, sErr := StartClusterScraper(startOpts)
 		if sErr != nil {
 			cleanupOnErr()
 			return nil, sErr
@@ -313,6 +324,8 @@ func reportMultiKueueMetrics(
 	workerOutageEpochs map[string]float64,
 	workerOutageIntervals map[string][]metrics.OutageInterval,
 	t0WorkloadCount int,
+	placementWarnings []string,
+	strippedGates []string,
 	out, errOut io.Writer,
 ) error {
 	out, errOut = schema.NewSyncWriterPair(out, errOut)
@@ -341,7 +354,7 @@ func reportMultiKueueMetrics(
 	queryEnd := replayResult.EndEpoch
 	if err := runParallel(ctx, len(allMgrs), len(allMgrs), func(c context.Context, i int) {
 		m := allMgrs[i]
-		if port, err := m.EnsurePrometheusConnection(c, 30*time.Second); err == nil && port > 0 {
+		if _, err := m.EnsurePrometheusConnection(c, 30*time.Second); err == nil {
 			if ts, err := m.WaitForPrometheusScrape(c, replayResult.EndEpoch); err == nil && float64(ts) > 0 {
 				scrapeEndMu.Lock()
 				if float64(ts) > queryEnd {
@@ -361,10 +374,8 @@ func reportMultiKueueMetrics(
 			ClusterName:      wName,
 			ChamberNamespace: ow.Spec.ChamberNamespace,
 			KubeconfigPath:   ow.Manager.KubeconfigPath,
+			PrometheusURL:    ow.Manager.EffectivePrometheusURL(),
 			Snapshot:         preCollected[wName],
-		}
-		if promPort := ow.Manager.EffectivePrometheusPort(); promPort > 0 {
-			wt.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", promPort)
 		}
 		workerTargets = append(workerTargets, wt)
 	}
@@ -372,10 +383,8 @@ func reportMultiKueueMetrics(
 		ClusterName:      ManagementClusterKey,
 		ChamberNamespace: federation.Manager.ChamberNamespace,
 		KubeconfigPath:   federation.Manager.KubeconfigPath,
+		PrometheusURL:    federation.Manager.EffectivePrometheusURL(),
 		Snapshot:         lookupManagerSnapshot(preCollected),
-	}
-	if mgrPromPort := federation.Manager.EffectivePrometheusPort(); mgrPromPort > 0 {
-		mgrTarget.PrometheusURL = fmt.Sprintf("http://127.0.0.1:%d", mgrPromPort)
 	}
 
 	hostClient, _ := federation.Manager.EnsureHostClient()
@@ -386,6 +395,8 @@ func reportMultiKueueMetrics(
 	reportOpts.JobSetCount = replayResult.SubmittedCount + t0WorkloadCount
 	reportOpts.TotalPods = replayResult.TotalPods
 	reportOpts.JSONOutPath = strings.TrimSpace(opts.MetricsJSONOut)
+	reportOpts.PlacementWarnings = placementWarnings
+	reportOpts.StrippedFeatureGates = strippedGates
 
 	_, err := metrics.RunMultiKueueReport(ctx, metrics.MultiKueueCollectOptions{
 		WorkerTargets:         workerTargets,

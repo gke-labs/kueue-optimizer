@@ -37,9 +37,6 @@ func runParallel(ctx context.Context, n, maxWorkers int, fn func(c context.Conte
 		idxs[i] = i
 	}
 	return schema.RunBounded(ctx, idxs, maxWorkers, func(c context.Context, i int) error {
-		if c.Err() != nil {
-			return c.Err()
-		}
 		fn(c, i)
 		return nil
 	})

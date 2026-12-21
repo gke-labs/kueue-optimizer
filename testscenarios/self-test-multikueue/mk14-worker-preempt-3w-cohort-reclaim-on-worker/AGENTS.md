@@ -1,12 +1,9 @@
-# Agent Execution & Verification Guide — `mk14-worker-preempt-3w-cohort-reclaim-on-worker`
+# `mk14-worker-preempt-3w-cohort-reclaim-on-worker` — Worker-Level Cohort Borrow & Reclaim Preempting MultiKueue With Sibling Failover
 
-> **Worker-Level Cohort Borrow & Reclaim Preempting MultiKueue With Sibling Failover**
+> Auto-generated via `make self-tests-multikueue`. See [`../AGENTS.md`](../AGENTS.md) for chamber isolation, port-stride, and concurrency rules; setup & cluster links in [`README.md`](README.md).
 
-## Isolation & Run Instructions
-
-- **Worker Count:** `3` workers (`worker-01, worker-02, worker-03`) + `1` management cluster (`4` isolated `kueue-optimizer` chambers total).
-- **Chamber Naming:** Always pass unique `--namespace-prefix` and disjoint `--base-port` (stride `>= 1 + workers`, typically `10`) when running concurrently (keep at most `8` total concurrent active chambers within host cluster capacity; see `DETAILS.md#prerequisites`).
-- **Recommended Command:**
+- **Topology:** `1` management + `3` workers (`worker-01, worker-02, worker-03`; `4` chambers total)
+- **Run:**
   ```bash
   ./bin/kueue-optimizer testrunner testscenarios/self-test-multikueue/mk14-worker-preempt-3w-cohort-reclaim-on-worker --namespace-prefix mk14 --base-port 16580
   ```

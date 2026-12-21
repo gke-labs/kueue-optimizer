@@ -29,7 +29,6 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
-	"github.com/gke-labs/kueue-optimizer/pkg/metrics"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -493,27 +492,6 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 		lastPolledWorkloads:          make(map[string][]*kueuev1beta2.Workload),
 		workerOutageCh:               make(map[string]chan struct{}),
 	}
-	for k, v := range opts.CachedSnapshots {
-		if v != nil {
-			s.health.SetSnapshot(k, v.Clone())
-		}
-	}
-	for k, v := range opts.OfflineWorkers {
-		if v {
-			s.health.offline[k] = true
-		}
-	}
-	for k, v := range opts.UnreachableWorkers {
-		if v {
-			s.health.unreachable[k] = true
-		}
-	}
-	for k, v := range opts.WorkerOutageEpochs {
-		s.health.outageEpochs[k] = v
-	}
-	for k, ivs := range opts.WorkerOutageIntervals {
-		s.health.outageIntervals[k] = append([]metrics.OutageInterval(nil), ivs...)
-	}
 	if opts.T0State != nil {
 		for w := range opts.T0State.T0HeldTemplateWorkers {
 			s.t0HeldTemplateWorkers[w] = true
@@ -644,7 +622,7 @@ func newMultiKueueReplaySession(federation *chamber.MultiKueueFederation, mkBund
 	}
 	s.infraHeap = newMinHeap(infraEntries, lessMKEntry[ScheduledInfraEvent])
 	s.deleteHeap = newMinHeap(deleteEntries, lessMKEntry[ScheduledWorkflowDeletion])
-	s.allWorkloadNamespaces = sortedMapKeys(allNSSet)
+	s.allWorkloadNamespaces = schema.SortedKeys(allNSSet)
 	_, t0Pods := countT0WorkloadsAndPods(mkBundle, opts.T0State)
 	s.totalPodsSubmitted = t0Pods
 	s.pollIntervalSec = 0.5

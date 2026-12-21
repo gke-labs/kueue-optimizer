@@ -30,19 +30,21 @@ import (
 
 // MultiKueueReportMetadata holds top-level metadata in the MultiKueue JSON report schema.
 type MultiKueueReportMetadata struct {
-	ManagerNamespace   string            `json:"managerNamespace"`
-	WorkerNamespaces   map[string]string `json:"workerNamespaces"`
-	WorkloadNamespace  string            `json:"workloadNamespace"`
-	QueueingStrategy   string            `json:"queueingStrategy"`
-	WorkerCount        int               `json:"workerCount"`
-	JobSetCount        int               `json:"jobsetCount"`
-	TotalPods          int               `json:"totalPods"`
-	StartEpoch         float64           `json:"startEpoch"`
-	EndEpoch           float64           `json:"endEpoch"`
-	QueryEndEpoch      float64           `json:"queryEndEpoch"`
-	DurationSec        float64           `json:"durationSec"`
-	StepSec            float64           `json:"stepSec"`
-	CollectionWarnings []string          `json:"collectionWarnings"`
+	ManagerNamespace     string            `json:"managerNamespace"`
+	WorkerNamespaces     map[string]string `json:"workerNamespaces"`
+	WorkloadNamespace    string            `json:"workloadNamespace"`
+	QueueingStrategy     string            `json:"queueingStrategy"`
+	WorkerCount          int               `json:"workerCount"`
+	JobSetCount          int               `json:"jobsetCount"`
+	TotalPods            int               `json:"totalPods"`
+	StartEpoch           float64           `json:"startEpoch"`
+	EndEpoch             float64           `json:"endEpoch"`
+	QueryEndEpoch        float64           `json:"queryEndEpoch"`
+	DurationSec          float64           `json:"durationSec"`
+	StepSec              float64           `json:"stepSec"`
+	PlacementWarnings    []string          `json:"placementWarnings,omitempty"`
+	StrippedFeatureGates []string          `json:"strippedFeatureGates,omitempty"`
+	CollectionWarnings   []string          `json:"collectionWarnings"`
 }
 
 // MultiKueueReport holds the structured JSON output schema for MultiKueue metrics reports (`--json-out`).
@@ -63,12 +65,14 @@ type MultiKueueReport struct {
 
 // MultiKueueReportOptions configures ComputeMultiKueueReport and RunMultiKueueReport.
 type MultiKueueReportOptions struct {
-	ManagerNamespace  string
-	WorkloadNamespace string
-	QueueingStrategy  string
-	JobSetCount       int
-	TotalPods         int
-	JSONOutPath       string
+	ManagerNamespace     string
+	WorkloadNamespace    string
+	QueueingStrategy     string
+	JobSetCount          int
+	TotalPods            int
+	JSONOutPath          string
+	PlacementWarnings    []string
+	StrippedFeatureGates []string
 }
 
 // DefaultMultiKueueReportOptions returns options initialized with CLI defaults.
@@ -111,6 +115,9 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 		}
 	}
 	collectionWarnings = append(collectionWarnings, saturation.Warnings...)
+	if len(opts.StrippedFeatureGates) > 0 {
+		collectionWarnings = append(collectionWarnings, "Stripped feature gates: "+strings.Join(opts.StrippedFeatureGates, "; "))
+	}
 
 	mgrNS := opts.ManagerNamespace
 	if mgrNS == "" && bundle.Manager != nil {
@@ -124,19 +131,21 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 	evalDur, _ := validEvalWindow(bundle.StartEpoch, bundle.EndEpoch)
 	return &MultiKueueReport{
 		Metadata: MultiKueueReportMetadata{
-			ManagerNamespace:   mgrNS,
-			WorkerNamespaces:   workerNSMap,
-			WorkloadNamespace:  opts.WorkloadNamespace,
-			QueueingStrategy:   opts.QueueingStrategy,
-			WorkerCount:        len(bundle.Workers),
-			JobSetCount:        opts.JobSetCount,
-			TotalPods:          opts.TotalPods,
-			StartEpoch:         bundle.StartEpoch,
-			EndEpoch:           bundle.EndEpoch,
-			QueryEndEpoch:      bundle.QueryEndEpoch,
-			DurationSec:        evalDur,
-			StepSec:            bundle.Step,
-			CollectionWarnings: collectionWarnings,
+			ManagerNamespace:     mgrNS,
+			WorkerNamespaces:     workerNSMap,
+			WorkloadNamespace:    opts.WorkloadNamespace,
+			QueueingStrategy:     opts.QueueingStrategy,
+			WorkerCount:          len(bundle.Workers),
+			JobSetCount:          opts.JobSetCount,
+			TotalPods:            opts.TotalPods,
+			StartEpoch:           bundle.StartEpoch,
+			EndEpoch:             bundle.EndEpoch,
+			QueryEndEpoch:        bundle.QueryEndEpoch,
+			DurationSec:          evalDur,
+			StepSec:              bundle.Step,
+			PlacementWarnings:    opts.PlacementWarnings,
+			StrippedFeatureGates: opts.StrippedFeatureGates,
+			CollectionWarnings:   collectionWarnings,
 		},
 		DispatchRows:              nonNilRows(dispatchRows),
 		DispatchSummary:           dispatchSummary,
@@ -194,6 +203,9 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	}
 	_, _ = fmt.Fprintf(out, "Eval Window:          %s -> %s (%.1fs)\n", startISO, endISO, meta.DurationSec)
 	_, _ = fmt.Fprintf(out, "Prometheus Query End: %s (step=%.6gs)\n", qEndISO, meta.StepSec)
+	for _, warning := range meta.PlacementWarnings {
+		_, _ = fmt.Fprintf(out, "WARNING Placement:    %s\n", warning)
+	}
 	for _, warning := range meta.CollectionWarnings {
 		_, _ = fmt.Fprintf(out, "WARNING: %s\n", warning)
 	}

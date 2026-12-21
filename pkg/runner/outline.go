@@ -160,7 +160,7 @@ func summarizeNodeGroups(nodes []*corev1.Node) clusterNodeSummary {
 		}
 
 		var selParts []string
-		for _, k := range sortedMapKeys(labels) {
+		for _, k := range schema.SortedKeys(labels) {
 			if !ignoreNodeLabelKeys[k] {
 				selParts = append(selParts, k+"="+labels[k])
 			}
@@ -517,7 +517,7 @@ func printOutlineTimelineAndIndex(w io.Writer, bundle *ScenarioBundle, speedup f
 			}
 			acTag := ""
 			if len(acSet) > 0 {
-				acTag = fmt.Sprintf(" [AdmissionChecks: %s]", strings.Join(sortedMapKeys(acSet), ", "))
+				acTag = fmt.Sprintf(" [AdmissionChecks: %s]", strings.Join(schema.SortedKeys(acSet), ", "))
 			}
 			extParts = append(extParts, fmt.Sprintf("%s (%d dep(s), %d CRD(s)%s)", ext.Name, len(ext.DeploymentNames), len(ext.CRDNames), acTag))
 		}
@@ -557,7 +557,7 @@ func printOutlineTimelineAndIndex(w io.Writer, bundle *ScenarioBundle, speedup f
 			}
 		}
 		var rParts []string
-		for _, k := range sortedMapKeys(reasonsTally) {
+		for _, k := range schema.SortedKeys(reasonsTally) {
 			rParts = append(rParts, fmt.Sprintf("%s=%d", k, reasonsTally[k]))
 		}
 		var polDesc string
@@ -582,7 +582,7 @@ func printOutlineTimelineAndIndex(w io.Writer, bundle *ScenarioBundle, speedup f
 			kindDesc = "Node lifecycle event(s)"
 		} else {
 			var parts []string
-			for _, k := range sortedMapKeys(kindCounts) {
+			for _, k := range schema.SortedKeys(kindCounts) {
 				parts = append(parts, fmt.Sprintf("%s=%d", k, kindCounts[k]))
 			}
 			kindDesc = fmt.Sprintf("infrastructure lifecycle event(s) (%s)", strings.Join(parts, ", "))

@@ -76,43 +76,9 @@ kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig apply -f my-jobset.y
 kubectl --kubeconfig=kwok-kueue-optimizer-mk-mgr.kubeconfig -n mk-workloads get jobsets,workloads -w
 ```
 
-### Option B: Programmatic Go API (`pkg/chamber`)
+### Option B: Programmatic Orchestration (`pkg/runner` & `pkg/chamber`)
 
-For Go test harnesses or custom federation tools inside this repository, import `github.com/gke-labs/kueue-optimizer/pkg/chamber`:
-
-```go
-topology, err := chamber.BuildMultiKueueTopology(chamber.MultiKueueTopologyOptions{
-    WorkerCount:    3,
-    NodesPerWorker: 8,
-    NodeCPU:        4,
-    NodeMemoryGB:   16,
-})
-federation, err := chamber.CreateMultiKueueFederation(topology, chamber.CreateMultiKueueFederationOptions{})
-defer federation.Close()
-
-workerNodes := make(map[string][]*corev1.Node, len(topology.Workers))
-weight := resource.MustParse("1")
-for _, w := range topology.Workers {
-    nodes, _, err := chamber.BuildWorkerChamberManifests(topology, w, true, &weight)
-    if err != nil {
-        return err
-    }
-    workerNodes[w.ClusterName] = nodes
-}
-
-res, err := chamber.DeployMultiKueueFederation(ctx, federation, chamber.DeployFederationOptions{
-    WorkerInitialNodes: workerNodes,
-})
-defer res.Cleanup()
-defer federation.CleanupChambers(ctx, true, 0)
-if err != nil {
-    return err
-}
-
-conn, err := chamber.ConfigureMultiKueueFederation(ctx, federation, chamber.ConfigureMultiKueueFederationOptions{})
-// Submit JobSets via k8sclient.ApplySliceParallel(ctx, federation.Manager.ChamberClient(), jobSetDocs, 16, "")
-// Monitor dispatch across workers via chamber.QueryMultiKueueStatus(ctx, federation, ...)
-```
+For Go harnesses or custom federation tools inside this repository, use the MultiKueue runner orchestration in `pkg/runner` (`RunMultiKueueTestrunner` / `SetupAndActivateFederation`) together with `pkg/chamber` federation primitives (`BuildMultiKueueTopology`, `CreateMultiKueueFederation`, `DeployMultiKueueFederation`, `ExtractWorkerExternalKubeconfig`, `QueryMultiKueueStatus`, `CaptureFederationEndSnapshots`), or invoke `./bin/kueue-optimizer testrunner` directly as shown in Option A.
 
 ---
 
@@ -155,7 +121,7 @@ If scraping chambers left alive by `--no-cleanup`, restart `make port-forward` f
 
 ### Replaying Multi-Cluster Scenarios with `kueue-optimizer testrunner` (`testscenarios/self-test-multikueue/`)
 
-Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `./bin/kueue-optimizer testrunner`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers, accepts `--base-prometheus-port` and `--base-registry-port` aliases, bootstraps `t0` paired workloads/pods across management and workers, replays timed arrivals/outages/node failures, optionally captures synchronized scrapes (`--scrape-output-dir` alongside `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, plus optional per-cluster `--scrape-dictionary-file` resolved relative to `cwd` outside `--scrape-output-dir` as `<stem>.<cluster><suffix>`), and reports fleet + per-worker metrics (`--metrics-json-out`).
+Pass any multi-cluster scenario directory (containing `management/infra.json` plus `2`–`4` worker subdirectories such as `testscenarios/self-test-multikueue/mk01-...`) directly to `./bin/kueue-optimizer testrunner`. It automatically detects MultiKueue layout, deploys `1 + N` isolated `kueue-optimizer` chambers (supporting independent `--apiserver-resource-profile` / `--etcd-resource-profile` / `--kueue-resource-profile` sizing, `--strict-feature-gates`, and host-node placement checks surfaced alongside any stripped feature gates in the MultiKueue report header), accepts `--base-prometheus-port` and `--base-registry-port` aliases, bootstraps `t0` paired workloads/pods across management and workers (scaling readiness timeouts and skipping dangling `LocalQueue`s with a warning), replays timed arrivals/outages/node failures, optionally captures steady-state `pprof` profiles per cluster (`--pprof-dir <dir>`, writing `<dir>/<cluster>/`) and synchronized scrapes (`--scrape-output-dir` alongside `--scrape-hash-names`, `--scrape-full-anonymization`, `--scrape-strict-anonymization`, `--scrape-leak-report-file`, `--scrape-hash-all-labels`, `--scrape-allow-plain-labels`, `--scrape-hash-label-keys`, plus optional per-cluster `--scrape-dictionary-file` resolved relative to `cwd` outside `--scrape-output-dir` as `<stem>.<cluster><suffix>`), and reports fleet + per-worker metrics (`--metrics-json-out`, with automatic Prometheus HTTP `422` sample-cap step backoff and chunking).
 
 - **Prometheus scrape interval**: Just like single-chamber runs, `kueue-optimizer testrunner` auto-selects `2s` scraping on MultiKueue scenario directories when the planned replay is `<= 120s`, neither `--scrape-interval` nor `PROMETHEUS_SCRAPE_INTERVAL` is explicitly set, and `--skip-chamber-deploy` is not used (longer replays keep `10s`; reused chambers keep their deployed interval).
 
@@ -181,7 +147,7 @@ For full CLI flags, controller-config precedence, `--no-cleanup` port-forwarding
 
 ## 4. Host Resource Sizing, Cleanup & Troubleshooting
 
-- **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber requests exact **`6,885m` (`6.89 vCPU`)** and **`10,366Mi` (`10.12 GiB`)** under `--resource-profile default` (`1` manager + `3` workers = `4` chambers = `27.54 vCPU` / `40.49 GiB` requested), or **`750m` (`0.75 vCPU`)** and **`1,216Mi` (`1.19 GiB`)** under `--resource-profile small` for local `kind` / CI host clusters (see [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)). Keep at most **`8` total concurrent active chambers** across single-cluster and MultiKueue runs within host allocatable CPU/memory.
+- **Host Cluster Resource Budget**: Each `kueue-optimizer` chamber runs in default multi-pod mode (opt-in `--single-pod` is single-cluster only because MultiKueue outage tests scale `kwok-kube-apiserver` independently) with memory-only `etcd`, error-only logs, `GOGC=600` + `GOMEMLIMIT`, and Kubernetes throughput tuning, requesting **`6,885m` (`6.89 vCPU`)** and **`10,366Mi` (`10.12 GiB`)** under `--resource-profile default` (budget `~8 vCPU / ~28–32 GiB` RAM per medium-scale chamber; `1` manager + `3` workers = `4` chambers), or **`750m` (`0.75 vCPU`)** and **`1,216Mi` (`1.19 GiB`)** under `--resource-profile small` for local `kind` / CI host clusters (see [`SPEEDUP.md#scaling-chamber-cpu--memory-by-test-dimensions`](../../SPEEDUP.md#scaling-chamber-cpu--memory-by-test-dimensions) and [`DETAILS.md#prerequisites`](../../DETAILS.md#prerequisites)). Keep concurrent active chambers within host allocatable CPU/memory.
 - **Registry Port Range**: Ensure **both** Kubernetes `NodePort` bounds hold: `30000 <= 30500 + (base_port - 16443)` and `30500 + (base_port - 16443) + workers <= 32767` so every chamber receives a unique `NodePort` for `svc/kwok-registry`.
 - **Local Workspaces (`my-scrapes/` & `my-experiments/`)**: Store local multi-cluster captures in gitignored [`my-scrapes/`](../../my-scrapes/README.md) (with per-cluster `--scrape-dictionary-file` outputs placed outside `--scrape-output-dir`, e.g. in `my-experiments/`), and stage multi-cluster experiment reports, configs, and patches under `my-experiments/<YYYYMMDD>-<short-kebab-slug>/` following [`my-experiments/AGENTS.md`](../../my-experiments/AGENTS.md).
 - **Mandatory Post-Run Hygiene**:

@@ -402,8 +402,13 @@ func SanitizeWorkloadPriorityClass(wpc *kueuev1beta2.WorkloadPriorityClass, hash
 	if wpc == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := wpc.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: kueuev1beta2.SchemeGroupVersion.String(), Kind: "WorkloadPriorityClass"}
+	if isStrictAnonymization(hasher) {
+		registerProtectedName(hasher, "WorkloadPriorityClass", cp.Name)
+		cp.Name = hashKindName(hasher, "WorkloadPriorityClass", cp.Name)
+	}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Description = ""
 	return toMapWithoutStatus(cp)
@@ -486,8 +491,13 @@ func SanitizePriorityClass(pc *schedulingv1.PriorityClass, hasher SensitiveDataH
 	if pc == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := pc.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: schedulingv1.SchemeGroupVersion.String(), Kind: "PriorityClass"}
+	if isStrictAnonymization(hasher) && !isBuiltInSystemPriorityClass(cp.Name) {
+		registerProtectedName(hasher, "PriorityClass", cp.Name)
+		cp.Name = hashKindName(hasher, "PriorityClass", cp.Name)
+	}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	cp.Description = ""
 	return toMapWithoutStatus(cp)
@@ -499,8 +509,16 @@ func SanitizeRuntimeClass(rc *nodev1.RuntimeClass, hasher SensitiveDataHasher) m
 	if rc == nil {
 		return nil
 	}
+	hasher = effectiveHasher(hasher)
 	cp := rc.DeepCopy()
 	cp.TypeMeta = metav1.TypeMeta{APIVersion: nodev1.SchemeGroupVersion.String(), Kind: "RuntimeClass"}
+	if isStrictAnonymization(hasher) {
+		registerProtectedName(hasher, "RuntimeClass", cp.Name)
+		cp.Name = hashKindName(hasher, "RuntimeClass", cp.Name)
+		if cp.Handler != "" {
+			cp.Handler = hasher.HashName(cp.Handler)
+		}
+	}
 	sanitizeInfraObjectMeta(&cp.ObjectMeta, hasher)
 	if cp.Scheduling != nil {
 		// RuntimeClass scheduling.nodeSelector is a plain labels map (map[string]string) and does

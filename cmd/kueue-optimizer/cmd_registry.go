@@ -309,7 +309,14 @@ func runRegistryStatusWithManager(ctx context.Context, mgr *chamber.ChamberManag
 		if !apierrors.IsNotFound(depErr) {
 			return emitErr(fmt.Sprintf("failed to query kwok-registry deployment in namespace '%s': %v", mgr.ChamberNamespace, depErr))
 		}
-		dep = nil
+		spCtx, spCancel := context.WithTimeout(ctx, 15*time.Second)
+		spDep, spErr := host.GetDeployment(spCtx, mgr.ChamberNamespace, schema.SinglePodChamberDeploymentName)
+		spCancel()
+		if spErr == nil {
+			dep = spDep
+		} else {
+			dep = nil
+		}
 	}
 	if dep == nil {
 		msg := fmt.Sprintf("No per-chamber registry found in namespace '%s'.", mgr.ChamberNamespace)

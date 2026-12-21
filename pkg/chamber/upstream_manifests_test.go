@@ -23,7 +23,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -43,7 +42,7 @@ func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
 	if !strings.HasPrefix(three, "# Copyright 2026 Google LLC") {
 		t.Errorf("missing Apache header")
 	}
-	nodeDocs, err := k8sclient.ParseYAMLDocuments(three)
+	nodeDocs, err := schema.ParseYAMLUnstructured(three)
 	if err != nil || len(nodeDocs) != 3 {
 		t.Fatalf("parsed nodes = %d, err=%v", len(nodeDocs), err)
 	}
@@ -58,8 +57,12 @@ func TestUpstreamRenderNodesPatchConfigAndHeartbeat(t *testing.T) {
 		t.Fatalf("PatchKWOKConfig: %v", err)
 	}
 	gotCfg, _ := os.ReadFile(cfgPath)
-	if !strings.Contains(string(gotCfg), "podPlayStageParallelism: 64") || !strings.HasPrefix(string(gotCfg), "# Copyright 2026 Google LLC") {
-		t.Errorf("unexpected kwok.yaml:\n%s", gotCfg)
+	cfgStr := string(gotCfg)
+	if !strings.Contains(cfgStr, "podPlayStageParallelism: 256") ||
+		!strings.Contains(cfgStr, "podsOnNodeSyncParallelism: 64") ||
+		!strings.Contains(cfgStr, "enableDebuggingHandlers: false") ||
+		!strings.HasPrefix(cfgStr, "# Copyright 2026 Google LLC") {
+		t.Errorf("unexpected kwok.yaml:\n%s", cfgStr)
 	}
 
 	// 3. UpdateKWOKHeartbeat preserves custom stages, comments, and literal block scalars.

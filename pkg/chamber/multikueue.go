@@ -19,45 +19,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
-	"strconv"
 	"strings"
-
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/runtime"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const maxFederationPoolWorkers = 8
-
-// PlaceholderWorkerKubeconfigTemplate is embedded in dry-run MultiKueue worker Secrets.
-const PlaceholderWorkerKubeconfigTemplate = "apiVersion: v1\n" +
-	"kind: Config\n" +
-	"clusters:\n" +
-	"- cluster:\n" +
-	"    certificate-authority-data: <worker-ca-cert-populated-at-runtime>\n" +
-	"    server: https://kwok-kube-apiserver.%s.svc:6443\n" +
-	"  name: kwok-%s\n" +
-	"contexts:\n" +
-	"- context:\n" +
-	"    cluster: kwok-%s\n" +
-	"    user: kwok-%s-admin\n" +
-	"  name: kwok-%s\n" +
-	"current-context: kwok-%s\n" +
-	"users:\n" +
-	"- name: kwok-%s-admin\n" +
-	"  user:\n" +
-	"    client-certificate-data: <worker-admin-cert-populated-at-runtime>\n" +
-	"    client-key-data: <worker-admin-key-populated-at-runtime>\n"
-
-func formatPlaceholderWorkerKubeconfig(chamberNamespace string) string {
-	return fmt.Sprintf(
-		PlaceholderWorkerKubeconfigTemplate,
-		chamberNamespace, chamberNamespace, chamberNamespace,
-		chamberNamespace, chamberNamespace, chamberNamespace, chamberNamespace,
-	)
-}
 
 func sha256Prefix8(s string) string {
 	sum := sha256.Sum256([]byte(s))
@@ -230,15 +197,6 @@ type WorkerChamberSpec struct {
 	NodePods         int
 }
 
-// TotalCPU returns total CPU cores across all simulated nodes on this worker.
-func (w WorkerChamberSpec) TotalCPU() int { return w.NodeCount * w.NodeCPU }
-
-// TotalMemoryGB returns total memory GiB across all simulated nodes on this worker.
-func (w WorkerChamberSpec) TotalMemoryGB() int { return w.NodeCount * w.NodeMemoryGB }
-
-// TotalPods returns total pod capacity across all simulated nodes on this worker.
-func (w WorkerChamberSpec) TotalPods() int { return w.NodeCount * w.NodePods }
-
 // MultiKueueTopology specifies 1 management chamber + N worker chambers.
 type MultiKueueTopology struct {
 	ManagerNamespace      string
@@ -258,25 +216,6 @@ type MultiKueueTopology struct {
 
 // WorkerCount returns the number of worker chambers.
 func (t *MultiKueueTopology) WorkerCount() int { return len(t.Workers) }
-
-func (t *MultiKueueTopology) sumWorkers(fn func(WorkerChamberSpec) int) int {
-	sum := 0
-	for _, w := range t.Workers {
-		sum += fn(w)
-	}
-	return sum
-}
-
-// TotalCPU returns aggregate CPU cores across all worker chambers.
-func (t *MultiKueueTopology) TotalCPU() int { return t.sumWorkers(WorkerChamberSpec.TotalCPU) }
-
-// TotalMemoryGB returns aggregate memory GiB across all worker chambers.
-func (t *MultiKueueTopology) TotalMemoryGB() int {
-	return t.sumWorkers(WorkerChamberSpec.TotalMemoryGB)
-}
-
-// TotalPods returns aggregate pod capacity across all worker chambers.
-func (t *MultiKueueTopology) TotalPods() int { return t.sumWorkers(WorkerChamberSpec.TotalPods) }
 
 // MultiKueueTopologyOptions configures BuildMultiKueueTopology.
 type MultiKueueTopologyOptions struct {
@@ -482,105 +421,4 @@ func BuildMultiKueueTopology(opts MultiKueueTopologyOptions) (*MultiKueueTopolog
 		QueueingStrategy:      normStrategy,
 		RegistryPortExplicit:  opts.BaseRegistryPort != nil,
 	}, nil
-}
-
-func buildChamberQueueBundleDocs(
-	topology *MultiKueueTopology,
-	totalCPU, totalMemoryGB, totalPods int,
-	enableFairSharing bool,
-	fairSharingWeight *resource.Quantity,
-	admissionChecks []string,
-) ([]runtime.Object, error) {
-	var docs []runtime.Object
-	if topology.WorkloadNamespace != "default" {
-		docs = append(docs, BuildNamespaceManifest(topology.WorkloadNamespace, schema.MultiKueuePartOfLabelValue, false, nil))
-	}
-	docs = append(docs, BuildResourceFlavorManifest(topology.ResourceFlavorName, nil))
-	cqDoc, err := BuildClusterQueueManifest(ClusterQueueOptions{
-		Name:       topology.ClusterQueueName,
-		FlavorName: topology.ResourceFlavorName,
-		Resources: []ClusterQueueResource{
-			{Name: "cpu", NominalQuota: strconv.Itoa(totalCPU)},
-			{Name: "memory", NominalQuota: fmt.Sprintf("%dGi", totalMemoryGB)},
-			{Name: "pods", NominalQuota: strconv.Itoa(totalPods)},
-		},
-		QueueingStrategy:  topology.QueueingStrategy,
-		EnablePreemption:  true,
-		EnableFairSharing: enableFairSharing,
-		FairSharingWeight: fairSharingWeight,
-		AdmissionChecks:   admissionChecks,
-	})
-	if err != nil {
-		return nil, err
-	}
-	docs = append(docs, cqDoc)
-	docs = append(docs, BuildLocalQueueManifest(topology.LocalQueueName, topology.WorkloadNamespace, topology.ClusterQueueName))
-	return docs, nil
-}
-
-// BuildWorkerChamberManifests builds (nodeDocs, queueDocs) for a single MultiKueue worker chamber.
-func BuildWorkerChamberManifests(
-	topology *MultiKueueTopology,
-	worker WorkerChamberSpec,
-	enableFairSharing bool,
-	fairSharingWeight *resource.Quantity,
-) ([]*corev1.Node, []runtime.Object, error) {
-	nodeDocs := make([]*corev1.Node, 0, worker.NodeCount)
-	for i := 0; i < worker.NodeCount; i++ {
-		nodeDocs = append(nodeDocs, BuildKWOKNodeManifest(KWOKNodeOptions{
-			Name:          fmt.Sprintf("kwok-node-%d", i),
-			NodeIdx:       i,
-			CPU:           worker.NodeCPU,
-			MemGi:         worker.NodeMemoryGB,
-			Pods:          worker.NodePods,
-			Role:          "agent",
-			UseLegacyCIDR: true,
-		}))
-	}
-	queueDocs, err := buildChamberQueueBundleDocs(
-		topology, worker.TotalCPU(), worker.TotalMemoryGB(), worker.TotalPods(),
-		enableFairSharing, fairSharingWeight, nil,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return nodeDocs, queueDocs, nil
-}
-
-// BuildManagerChamberManifests builds (multikueueDocs, queueDocs) for the MultiKueue management chamber.
-func BuildManagerChamberManifests(
-	topology *MultiKueueTopology,
-	workerKubeconfigs map[string]string,
-	enableFairSharing bool,
-	fairSharingWeight *resource.Quantity,
-) ([]runtime.Object, []runtime.Object, error) {
-	var mkDocs []runtime.Object
-	clusterNames := make([]string, 0, len(topology.Workers))
-	for _, w := range topology.Workers {
-		clusterNames = append(clusterNames, w.ClusterName)
-		kcText := ""
-		if workerKubeconfigs != nil {
-			kcText = workerKubeconfigs[w.ClusterName]
-		}
-		if kcText == "" {
-			kcText = formatPlaceholderWorkerKubeconfig(w.ChamberNamespace)
-		}
-		mkDocs = append(mkDocs, BuildMultiKueueKubeconfigSecretManifest(w.SecretName, kcText, "kueue-system"))
-		mkDocs = append(mkDocs, BuildMultiKueueClusterManifest(w.ClusterName, w.SecretName))
-	}
-	mkCfg, err := BuildMultiKueueConfigManifest(topology.MultiKueueConfigName, clusterNames)
-	if err != nil {
-		return nil, nil, err
-	}
-	mkDocs = append(mkDocs, mkCfg)
-	mkDocs = append(mkDocs, BuildMultiKueueAdmissionCheckManifest(topology.AdmissionCheckName, topology.MultiKueueConfigName, ""))
-
-	queueDocs, err := buildChamberQueueBundleDocs(
-		topology, topology.TotalCPU(), topology.TotalMemoryGB(), topology.TotalPods(),
-		enableFairSharing, fairSharingWeight, []string{topology.AdmissionCheckName},
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	return mkDocs, queueDocs, nil
 }

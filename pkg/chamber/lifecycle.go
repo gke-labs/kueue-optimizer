@@ -71,6 +71,12 @@ type ChamberOptions struct {
 	RegistryPortSet              bool
 	RegistryMemoryLimit          string
 	ResourceProfile              string
+	APIServerResourceProfile     string
+	EtcdResourceProfile          string
+	KueueResourceProfile         string
+	StrictFeatureGates           bool
+	EnablePprof                  bool
+	SinglePod                    bool
 	KueueImage                   string
 	KueueBuildDir                string
 	EnableFairSharing            *bool
@@ -88,6 +94,9 @@ type ChamberOptions struct {
 	DeployDir                    string
 	RootDir                      string
 	HostKubeconfigPath           string
+	InCluster                    bool
+	InClusterPKIDir              string
+	InClusterPrometheusURL       string
 	HostClient                   *k8sclient.HostClient
 	ChamberClient                *k8sclient.ChamberClient
 	Out                          io.Writer
@@ -104,6 +113,12 @@ type ChamberManager struct {
 	RegistryPort                 int
 	RegistryMemoryLimit          string
 	ResourceProfile              string
+	APIServerResourceProfile     string
+	EtcdResourceProfile          string
+	KueueResourceProfile         string
+	StrictFeatureGates           bool
+	EnablePprof                  bool
+	SinglePod                    bool
 	KueueImage                   string
 	KueueBuildDir                string
 	EnableFairSharing            bool
@@ -122,6 +137,9 @@ type ChamberManager struct {
 	DeployDir                    string
 	RootDir                      string
 	HostKubeconfigPath           string
+	InCluster                    bool
+	InClusterPKIDir              string
+	InClusterPrometheusURL       string
 
 	explicitPrometheusPort *int
 	explicitRegistryPort   *int
@@ -154,8 +172,10 @@ type ChamberManager struct {
 	renderedControllerManagerConfigYAML string
 	effectiveWFPRConfig                 *WaitForPodsReadyConfig
 	effectiveFeatureGates               map[string]bool
+	strippedFeatureGates                []string
 	pendingKueueRestart                 bool
 	createdNamespaceInThisRun           bool
+	standaloneRegistryStaged            bool
 	tmpDeployDir                        string
 	tmpPKIDir                           string
 	pkiSource                           string
@@ -296,6 +316,18 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	apiProfile, err := schema.NormalizeComponentResourceProfile(opts.APIServerResourceProfile, "--apiserver-resource-profile")
+	if err != nil {
+		return nil, err
+	}
+	etcdProfile, err := schema.NormalizeComponentResourceProfile(opts.EtcdResourceProfile, "--etcd-resource-profile")
+	if err != nil {
+		return nil, err
+	}
+	kueueProfile, err := schema.NormalizeComponentResourceProfile(opts.KueueResourceProfile, "--kueue-resource-profile")
+	if err != nil {
+		return nil, err
+	}
 
 	enableFS := true
 	if opts.EnableFairSharing != nil {
@@ -360,7 +392,27 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		}
 	}
 
-	kcPath := schema.ResolveKubeconfigPath(chamberNS, opts.KubeconfigOut, rootDir, opts.ScopeKubeconfigByNamespace)
+	var kcPath string
+	inClusterPKIDir := strings.TrimSpace(opts.InClusterPKIDir)
+	inClusterPromURL := strings.TrimRight(strings.TrimSpace(opts.InClusterPrometheusURL), "/")
+	if opts.InCluster {
+		kcPath = strings.TrimSpace(opts.KubeconfigOut)
+		if kcPath == "" && inClusterPKIDir != "" {
+			kcPath = filepath.Join(inClusterPKIDir, "kubeconfig")
+		}
+		if kcPath == "" {
+			kcPath = ChamberKubeconfigPath
+		}
+		if inClusterPromURL == "" {
+			if opts.SinglePod {
+				inClusterPromURL = "http://127.0.0.1:9090"
+			} else {
+				inClusterPromURL = fmt.Sprintf("http://prometheus.%s.svc:9090", chamberNS)
+			}
+		}
+	} else {
+		kcPath = schema.ResolveKubeconfigPath(chamberNS, opts.KubeconfigOut, rootDir, opts.ScopeKubeconfigByNamespace)
+	}
 
 	var expProm, expReg *int
 	if opts.PrometheusPort != nil {
@@ -383,6 +435,12 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		RegistryPort:                 regPort,
 		RegistryMemoryLimit:          regMemLimit,
 		ResourceProfile:              profile,
+		APIServerResourceProfile:     apiProfile,
+		EtcdResourceProfile:          etcdProfile,
+		KueueResourceProfile:         kueueProfile,
+		StrictFeatureGates:           opts.StrictFeatureGates,
+		EnablePprof:                  opts.EnablePprof,
+		SinglePod:                    opts.SinglePod,
 		KueueImage:                   strings.TrimSpace(opts.KueueImage),
 		KueueBuildDir:                buildDir,
 		EnableFairSharing:            enableFS,
@@ -401,6 +459,9 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		DeployDir:                    deployDir,
 		RootDir:                      rootDir,
 		HostKubeconfigPath:           opts.HostKubeconfigPath,
+		InCluster:                    opts.InCluster,
+		InClusterPKIDir:              inClusterPKIDir,
+		InClusterPrometheusURL:       inClusterPromURL,
 		explicitPrometheusPort:       expProm,
 		explicitRegistryPort:         expReg,
 		out:                          opts.Out,
@@ -415,6 +476,17 @@ func NewChamberManager(opts ChamberOptions) (*ChamberManager, error) {
 		mgr.chamberClient.SetWorkloadNamespace(workloadNS)
 	}
 	return mgr, nil
+}
+
+// StrippedFeatureGates returns a copy of all Kueue feature gates stripped or omitted during
+// pre-deploy config rendering or startup crash recovery.
+func (m *ChamberManager) StrippedFeatureGates() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.strippedFeatureGates)
 }
 
 func (m *ChamberManager) printf(format string, args ...any) {
@@ -432,7 +504,7 @@ func (m *ChamberManager) getDockerRunner() DockerCmdRunner {
 	if r != nil {
 		return r
 	}
-	return dockerCmdRunner
+	return defaultDockerCmdRunner
 }
 
 // SetWatchCache attaches (or clears when nil) a client-go SharedInformer cache for fast status reads,
@@ -549,8 +621,18 @@ func (m *ChamberManager) ExtensionDeploymentNames() []string {
 
 // HealthComponents maps component/key -> Deployment name monitored during chamber replay health checks.
 func (m *ChamberManager) HealthComponents() map[string]string {
-	comps := make(map[string]string, len(schema.ChamberCoreHealthComponents)+len(m.Extensions))
-	maps.Copy(comps, schema.ChamberCoreHealthComponents)
+	core := schema.ChamberCoreHealthComponents
+	if m.SinglePod {
+		core = schema.SinglePodChamberCoreHealthComponents
+	}
+	comps := make(map[string]string, len(core)+len(m.Extensions)+1)
+	maps.Copy(comps, core)
+	m.mu.Lock()
+	hasStandaloneReg := m.standaloneRegistryStaged
+	m.mu.Unlock()
+	if m.SinglePod && hasStandaloneReg {
+		comps["registry"] = "kwok-registry"
+	}
 	for _, dep := range m.ExtensionDeploymentNames() {
 		if _, exists := comps[dep]; !exists {
 			comps[dep] = dep
@@ -778,6 +860,9 @@ func (m *ChamberManager) ensureTempDir(slot *string, prefix, label string) (stri
 
 // EnsurePKI obtains chamber PKI from host Secret/kwok-pki or generates ad-hoc pure-Go PKI.
 func (m *ChamberManager) EnsurePKI(ctx context.Context, preferCluster, allowAdhocFallback bool) (string, error) {
+	if strings.TrimSpace(m.InClusterPKIDir) != "" {
+		return m.InClusterPKIDir, nil
+	}
 	pkiDir, err := m.ensureTempDir(&m.tmpPKIDir, "kueue-optimizer-pki-", "PKI")
 	if err != nil {
 		return "", err

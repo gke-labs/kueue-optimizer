@@ -251,7 +251,7 @@ func discoverClusterDirs(scenarioDir string, mgrInfraEvents []schema.InfraEvent)
 		)
 	}
 
-	for _, cName := range sortedMapKeys(workerDirsByName) {
+	for _, cName := range schema.SortedKeys(workerDirsByName) {
 		if !seenNames[cName] {
 			seenNames[cName] = true
 			orderedNames = append(orderedNames, cName)
@@ -652,7 +652,7 @@ func LoadMultiKueueScenarioBundle(scenarioDir string, opts LoadMultiKueueOptions
 		acName = mkACCands[0]
 	}
 
-	mkCfgNames := sortedMapKeys(mgrBundle.MultiKueueConfigs)
+	mkCfgNames := schema.SortedKeys(mgrBundle.MultiKueueConfigs)
 	cfgName := schema.DefaultMultiKueueConfigName
 	if len(mkCfgNames) > 0 {
 		cfgName = mkCfgNames[0]

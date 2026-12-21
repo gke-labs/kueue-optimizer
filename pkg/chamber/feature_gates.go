@@ -15,6 +15,7 @@
 package chamber
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -25,6 +26,20 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
+
+// ErrStrictFeatureGateRejected is returned when --strict-feature-gates is enabled and a
+// requested Kueue feature gate is unrecognized, deprecated, locked to a conflicting value,
+// dependency-conflicting, or rejected at runtime by the chamber Kueue image.
+var ErrStrictFeatureGateRejected = errors.New("strict feature gate check failed")
+
+// SanitizeFeatureGatesResult provides structured details about sanitized feature gates,
+// including which gates were stripped and which violations are fatal under --strict-feature-gates.
+type SanitizeFeatureGatesResult struct {
+	Cleaned          map[string]bool
+	Warnings         []string
+	Stripped         []string
+	StrictViolations []string
+}
 
 // KnownKueueFeatureGates lists known Kueue feature gates (synced with sigs.k8s.io/kueue v0.21.0)
 // used to strip unrecognized or graduated/removed gates scraped from older clusters.
@@ -486,8 +501,19 @@ func SanitizeKueueFeatureGates(
 	kueueBuildDir string,
 	allowUnknown bool,
 ) (map[string]bool, []string) {
+	res := SanitizeKueueFeatureGatesDetailed(featureGates, kueueBuildDir, allowUnknown)
+	return res.Cleaned, res.Warnings
+}
+
+// SanitizeKueueFeatureGatesDetailed returns sanitized feature gates along with warnings,
+// concise stripped-gate summaries (for report headers), and strict-mode violation messages.
+func SanitizeKueueFeatureGatesDetailed(
+	featureGates map[string]bool,
+	kueueBuildDir string,
+	allowUnknown bool,
+) SanitizeFeatureGatesResult {
 	if len(featureGates) == 0 {
-		return map[string]bool{}, nil
+		return SanitizeFeatureGatesResult{Cleaned: map[string]bool{}}
 	}
 
 	knownGates := KnownKueueFeatureGates
@@ -503,7 +529,7 @@ func SanitizeKueueFeatureGates(
 	}
 
 	cleaned := make(map[string]bool)
-	var warnings []string
+	var warnings, stripped, strictViolations []string
 
 	for _, rawK := range schema.SortedKeys(featureGates) {
 		k := strings.TrimSpace(rawK)
@@ -513,26 +539,30 @@ func SanitizeKueueFeatureGates(
 		v := featureGates[rawK]
 		if lockedVal, isLocked := lockedGates[k]; isLocked {
 			if v != lockedVal {
-				warnings = append(warnings, fmt.Sprintf(
-					"Dropping GA-locked Kueue featureGate '%s=%t' (locked to %t in Kueue)", k, v, lockedVal,
-				))
+				msg := fmt.Sprintf("Dropping GA-locked Kueue featureGate '%s=%t' (locked to %t in Kueue)", k, v, lockedVal)
+				warnings = append(warnings, msg)
+				stripped = append(stripped, fmt.Sprintf("%s=%t (GA-locked to %t)", k, v, lockedVal))
+				strictViolations = append(strictViolations, msg)
 			} else {
 				warnings = append(warnings, fmt.Sprintf(
 					"Omitting graduated GA Kueue featureGate '%s=%t' (already locked to %t by default)", k, v, lockedVal,
 				))
+				stripped = append(stripped, fmt.Sprintf("%s=%t (graduated GA default)", k, v))
 			}
 			continue
 		}
 		if depVal, isDep := deprecatedGates[k]; isDep {
-			warnings = append(warnings, fmt.Sprintf(
-				"Dropping deprecated Kueue featureGate '%s=%t' (sunset default=%t) for forward compatibility", k, v, depVal,
-			))
+			msg := fmt.Sprintf("Dropping deprecated Kueue featureGate '%s=%t' (sunset default=%t) for forward compatibility", k, v, depVal)
+			warnings = append(warnings, msg)
+			stripped = append(stripped, fmt.Sprintf("%s=%t (deprecated)", k, v))
+			strictViolations = append(strictViolations, msg)
 			continue
 		}
 		if !allowUnknown && !knownGates[k] {
-			warnings = append(warnings, fmt.Sprintf(
-				"Dropping unrecognized or graduated Kueue featureGate '%s=%t' not supported by chamber Kueue", k, v,
-			))
+			msg := fmt.Sprintf("Dropping unrecognized or graduated Kueue featureGate '%s=%t' not supported by chamber Kueue", k, v)
+			warnings = append(warnings, msg)
+			stripped = append(stripped, fmt.Sprintf("%s=%t (unrecognized)", k, v))
+			strictViolations = append(strictViolations, msg)
 			continue
 		}
 		cleaned[k] = v
@@ -553,9 +583,10 @@ func SanitizeKueueFeatureGates(
 		}
 		if disabledAnc != "" {
 			delete(cleaned, gate)
-			warnings = append(warnings, fmt.Sprintf(
-				"Dropping Kueue featureGate '%s=true' because parent dependency %s=false is disabled", gate, disabledAnc,
-			))
+			msg := fmt.Sprintf("Dropping Kueue featureGate '%s=true' because parent dependency %s=false is disabled", gate, disabledAnc)
+			warnings = append(warnings, msg)
+			stripped = append(stripped, fmt.Sprintf("%s=true (parent %s=false)", gate, disabledAnc))
+			strictViolations = append(strictViolations, msg)
 			continue
 		}
 		for _, anc := range ancestors {
@@ -565,7 +596,12 @@ func SanitizeKueueFeatureGates(
 		}
 	}
 
-	return cleaned, warnings
+	return SanitizeFeatureGatesResult{
+		Cleaned:          cleaned,
+		Warnings:         warnings,
+		Stripped:         stripped,
+		StrictViolations: strictViolations,
+	}
 }
 
 // ParseFeatureGatesArg parses comma-separated "GateA=true,GateB=false" overrides into map[string]bool.

@@ -226,26 +226,21 @@ type roundTripMDOpts struct {
 	chamberAComment  string
 	verifyComment    string
 	verifyBody       string
-	cleanupComment   string
 }
 
 func renderRoundTripMD(o roundTripMDOpts) string {
 	heading := o.heading
 	if heading == "" {
-		heading = "Round-Trip `--scrape-full-anonymization` & Dictionary Verification Protocol"
+		heading = "Anonymization Round-Trip Verification"
 	}
 	chamberAComment := o.chamberAComment
 	if chamberAComment == "" {
-		chamberAComment = "Run Original Chamber A and scrape with --scrape-full-anonymization + dictionary export:"
-	}
-	cleanupComment := o.cleanupComment
-	if cleanupComment == "" {
-		cleanupComment = "Verify zero leftover chambers:"
+		chamberAComment = "Chamber A: scrape with --scrape-full-anonymization + dictionary:"
 	}
 	s1 := 1 + o.stepOffset
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "### %s\n\n%s\n\n```bash\n", heading, o.intro)
+	fmt.Fprintf(&b, "### %s\n\nFollow the 4-step workflow in [`../AGENTS.md`](../AGENTS.md#3-anonymization-round-trip-protocol-st96st101). %s\n\n```bash\n", heading, o.intro)
 	if o.preStepBlock != "" {
 		b.WriteString(o.preStepBlock)
 		b.WriteString("\n\n")
@@ -256,10 +251,8 @@ func renderRoundTripMD(o roundTripMDOpts) string {
 	if o.extraRunFlag != "" {
 		fmt.Fprintf(&b, "  %s \\\n", o.extraRunFlag)
 	}
-	fmt.Fprintf(&b, "  --namespace kueue-optimizer-chamber-%s \\\n", o.id)
-	fmt.Fprintf(&b, "  --port %d \\\n", o.portA)
-	fmt.Fprintf(&b, "  --scrape-output-dir /tmp/%s-anon \\\n", o.id)
-	b.WriteString("  --scrape-full-anonymization \\\n")
+	fmt.Fprintf(&b, "  --namespace kueue-optimizer-chamber-%s --port %d \\\n", o.id, o.portA)
+	fmt.Fprintf(&b, "  --scrape-output-dir /tmp/%s-anon --scrape-full-anonymization \\\n", o.id)
 	for _, fl := range o.extraScrapeFlags {
 		fmt.Fprintf(&b, "  %s \\\n", fl)
 	}
@@ -269,33 +262,25 @@ func renderRoundTripMD(o roundTripMDOpts) string {
 	b.WriteString(o.verifyBody)
 	b.WriteString("\n\n")
 
-	fmt.Fprintf(&b, "# %d. Validate and replay the anonymized scrape in a separate fresh Chamber B:\n", s1+2)
+	fmt.Fprintf(&b, "# %d. Chamber B: dry-run and replay in an isolated chamber:\n", s1+2)
 	if o.extraRunFlag != "" {
 		fmt.Fprintf(&b, "%s /tmp/%s-anon %s --dry-run\n", DefaultTestrunnerCmd, o.id, o.extraRunFlag)
+		fmt.Fprintf(&b, "%s /tmp/%s-anon %s --namespace kueue-optimizer-chamber-%s-anon --port %d | tee /tmp/%s-anon.log\n```", DefaultTestrunnerCmd, o.id, o.extraRunFlag, o.id, o.portB, o.id)
 	} else {
 		fmt.Fprintf(&b, "%s /tmp/%s-anon --dry-run\n", DefaultTestrunnerCmd, o.id)
+		fmt.Fprintf(&b, "%s /tmp/%s-anon --namespace kueue-optimizer-chamber-%s-anon --port %d | tee /tmp/%s-anon.log\n```", DefaultTestrunnerCmd, o.id, o.id, o.portB, o.id)
 	}
-	fmt.Fprintf(&b, "%s /tmp/%s-anon \\\n", DefaultTestrunnerCmd, o.id)
-	if o.extraRunFlag != "" {
-		fmt.Fprintf(&b, "  %s \\\n", o.extraRunFlag)
-	}
-	fmt.Fprintf(&b, "  --namespace kueue-optimizer-chamber-%s-anon \\\n", o.id)
-	fmt.Fprintf(&b, "  --port %d | tee /tmp/%s-anon.log\n\n", o.portB, o.id)
-
-	fmt.Fprintf(&b, "# %d. %s\n", s1+3, cleanupComment)
-	b.WriteString("kubectl get ns -l kueue-optimizer.gke.io/chamber=true\n```")
 	return b.String()
 }
 
 var (
 	st96RoundTripMD = renderRoundTripMD(roundTripMDOpts{
-		intro:          "Run Chamber A with `--scrape-full-anonymization` and `--scrape-dictionary-file`, verify zero plaintext leaks across all three trace files and mode `0600` dictionary permissions, then replay the anonymized trace in a separate fresh Chamber B (`--port 16596`):",
-		id:             "st96",
-		slug:           "full-anonymization-cohort-reclaim",
-		portA:          16496,
-		portB:          16596,
-		verifyComment:  "Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:",
-		cleanupComment: "Verify zero leftover chambers on the host cluster:",
+		intro:         "Run Chamber A with `--scrape-full-anonymization` and `--scrape-dictionary-file`, verify zero plaintext leaks across all three trace files and mode `0600` dictionary permissions, then replay the anonymized trace in a separate fresh Chamber B (`--port 16596`):",
+		id:            "st96",
+		slug:          "full-anonymization-cohort-reclaim",
+		portA:         16496,
+		portB:         16596,
+		verifyComment: "Verify zero plaintext leaks, mode 0600 permissions & the '<anonymized> <original>' dictionary:",
 		verifyBody: `./bin/kueue-optimizer verify e2e-st96 \
   --log /tmp/st96-orig.log \
   --scrape-dir /tmp/st96-anon \

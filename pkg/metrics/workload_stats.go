@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"cmp"
 	"maps"
 	"math"
 	"slices"
@@ -64,7 +65,7 @@ func workloadPriorityClassName(wl *kueuev1beta2.Workload, legacyNames map[[2]str
 		}
 	}
 	if legacyNames != nil {
-		key := [2]string{defaultNamespace(wl.Namespace), wl.Name}
+		key := [2]string{cmp.Or(wl.Namespace, schema.DefaultNamespace), wl.Name}
 		if name := strings.TrimSpace(legacyNames[key]); name != "" {
 			return name
 		}

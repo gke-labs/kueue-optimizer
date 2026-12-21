@@ -22,19 +22,21 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
+
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func TestFailedFinishConditionR2_17AndZeroFailedRegex(t *testing.T) {
-	if !IsFailedFinishCondition("JobFinished", "Job has reached the specified backoff limit") {
+	if !schema.IsFailedFinishCondition("JobFinished", "Job has reached the specified backoff limit") {
 		t.Errorf("#17 backoff limit should be failed finish")
 	}
-	if !IsFailedFinishCondition("Succeeded", "Pods succeeded: 0/2") {
+	if !schema.IsFailedFinishCondition("Succeeded", "Pods succeeded: 0/2") {
 		t.Errorf("#17 Pods succeeded: 0/2 should be failed finish")
 	}
-	if IsFailedFinishCondition("JobFinished", "failover-test completed (0 failed)") {
+	if schema.IsFailedFinishCondition("JobFinished", "failover-test completed (0 failed)") {
 		t.Errorf("R4 'failover-test completed (0 failed)' must NOT be marked failed")
 	}
-	if IsFailedFinishCondition("JobFinished", "Job finished successfully") {
+	if schema.IsFailedFinishCondition("JobFinished", "Job finished successfully") {
 		t.Errorf("positive JobFinished success must NOT be marked failed")
 	}
 

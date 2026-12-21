@@ -25,6 +25,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	nodev1 "k8s.io/api/node/v1"
+	schedulingv1 "k8s.io/api/scheduling/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -44,36 +46,39 @@ type startupInfraSlice[T any] struct {
 }
 
 type initialStartupSnapshot struct {
-	configPayload   map[string]any
-	configRawNSLS   *metav1.LabelSelector
-	hasConfig       bool
-	nodes           startupInfraSlice[corev1.Node]
-	namespaces      startupInfraSlice[corev1.Namespace]
-	clusterQueues   startupInfraSlice[kueuev1beta2.ClusterQueue]
-	cohorts         startupInfraSlice[kueuev1beta2.Cohort]
-	localQueues     startupInfraSlice[kueuev1beta2.LocalQueue]
-	resourceFlavors startupInfraSlice[kueuev1beta2.ResourceFlavor]
-	topologies      startupInfraSlice[kueuev1beta2.Topology]
-	workloads       []kueuev1beta2.Workload
-	workloadsRV     string
-	jobSets         []jobsetv1alpha2.JobSet
-	jobSetsRV       string
-	jobs            []batchv1.Job
-	jobsRV          string
-	deployments     []appsv1.Deployment
-	deploymentsRV   string
-	replicaSets     []appsv1.ReplicaSet
-	replicaSetsRV   string
-	pods            []corev1.Pod
-	podsStart       time.Time
-	podsRV          string
-	podsListRV      uint64
-	rayJobs         []unstructured.Unstructured
-	rayJobsRV       string
-	lwsList         []unstructured.Unstructured
-	lwsRV           string
-	rayClusters     []unstructured.Unstructured
-	rayClustersRV   string
+	configPayload           map[string]any
+	configRawNSLS           *metav1.LabelSelector
+	hasConfig               bool
+	nodes                   startupInfraSlice[corev1.Node]
+	namespaces              startupInfraSlice[corev1.Namespace]
+	clusterQueues           startupInfraSlice[kueuev1beta2.ClusterQueue]
+	cohorts                 startupInfraSlice[kueuev1beta2.Cohort]
+	localQueues             startupInfraSlice[kueuev1beta2.LocalQueue]
+	resourceFlavors         startupInfraSlice[kueuev1beta2.ResourceFlavor]
+	topologies              startupInfraSlice[kueuev1beta2.Topology]
+	workloadPriorityClasses startupInfraSlice[kueuev1beta2.WorkloadPriorityClass]
+	runtimeClasses          startupInfraSlice[nodev1.RuntimeClass]
+	priorityClasses         startupInfraSlice[schedulingv1.PriorityClass]
+	workloads               []kueuev1beta2.Workload
+	workloadsRV             string
+	jobSets                 []jobsetv1alpha2.JobSet
+	jobSetsRV               string
+	jobs                    []batchv1.Job
+	jobsRV                  string
+	deployments             []appsv1.Deployment
+	deploymentsRV           string
+	replicaSets             []appsv1.ReplicaSet
+	replicaSetsRV           string
+	pods                    []corev1.Pod
+	podsStart               time.Time
+	podsRV                  string
+	podsListRV              uint64
+	rayJobs                 []unstructured.Unstructured
+	rayJobsRV               string
+	lwsList                 []unstructured.Unstructured
+	lwsRV                   string
+	rayClusters             []unstructured.Unstructured
+	rayClustersRV           string
 }
 
 func collectStartupList[T any](
@@ -319,6 +324,25 @@ func (s *Scraper) collectInitialStartupPhaseA(ctx context.Context) initialStartu
 				func(l *kueuev1beta2.TopologyList) ([]kueuev1beta2.Topology, string) {
 					return l.Items, l.ResourceVersion
 				}))
+		if isStrictAnonymization(s.hasher) {
+			snap.workloadPriorityClasses = collectStartupInfra(ctx, s, "WorkloadPriorityClass", "WorkloadPriorityClasses",
+				adaptList(kc.WorkloadPriorityClasses().List,
+					func(l *kueuev1beta2.WorkloadPriorityClassList) ([]kueuev1beta2.WorkloadPriorityClass, string) {
+						return l.Items, l.ResourceVersion
+					}))
+		}
+	}
+	if isStrictAnonymization(s.hasher) && s.kubeClient != nil && ctx.Err() == nil {
+		snap.runtimeClasses = collectStartupInfra(ctx, s, "RuntimeClass", "RuntimeClasses",
+			adaptList(s.kubeClient.NodeV1().RuntimeClasses().List,
+				func(l *nodev1.RuntimeClassList) ([]nodev1.RuntimeClass, string) {
+					return l.Items, l.ResourceVersion
+				}))
+		snap.priorityClasses = collectStartupInfra(ctx, s, "PriorityClass", "PriorityClasses",
+			adaptList(s.kubeClient.SchedulingV1().PriorityClasses().List,
+				func(l *schedulingv1.PriorityClassList) ([]schedulingv1.PriorityClass, string) {
+					return l.Items, l.ResourceVersion
+				}))
 	}
 
 	// Exclude workflows/workloads in namespaces outside the Kueue-managed namespace scope before
@@ -484,6 +508,19 @@ func (s *Scraper) registerProtectedNamesFromStartup(snap *initialStartupSnapshot
 	}
 	for i := range snap.topologies.items {
 		collectTopologyProtectedNames(&batch, &snap.topologies.items[i])
+	}
+	if isStrictAnonymization(s.hasher) {
+		for i := range snap.workloadPriorityClasses.items {
+			batch.add("WorkloadPriorityClass", snap.workloadPriorityClasses.items[i].Name)
+		}
+		for i := range snap.runtimeClasses.items {
+			batch.add("RuntimeClass", snap.runtimeClasses.items[i].Name)
+		}
+		for i := range snap.priorityClasses.items {
+			if !isBuiltInSystemPriorityClass(snap.priorityClasses.items[i].Name) {
+				batch.add("PriorityClass", snap.priorityClasses.items[i].Name)
+			}
+		}
 	}
 	batch.flush(s.hasher)
 }

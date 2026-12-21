@@ -73,21 +73,26 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 			afsSamplingInterval:   &opts.AFSSamplingInterval,
 			afsResourceWeights:    &opts.AFSResourceWeights,
 		},
-		pauseImage:          &opts.PauseImage,
-		scrapeInterval:      &opts.ScrapeInterval,
-		scrapeIntervalUsage: "Prometheus scrape interval (auto-selects 2s for replays <= 120s unless explicitly set)",
-		port:                &opts.Port,
-		prometheusPort:      &opts.PrometheusPort,
-		registryPort:        &opts.RegistryPort,
-		registryMemoryLimit: &opts.RegistryMemoryLimit,
-		resourceProfile:     &opts.ResourceProfile,
-		kueueImage:          &opts.KueueImage,
-		kueueBuildDir:       &opts.KueueBuildDir,
-		kueueFeatureGates:   &opts.KueueFeatureGates,
-		skipChamberDeploy:   &opts.SkipChamberDeploy,
-		cleanup:             &opts.Cleanup,
-		cleanupWorkloads:    &opts.CleanupWorkloads,
-		dryRun:              &opts.DryRun,
+		pauseImage:               &opts.PauseImage,
+		scrapeInterval:           &opts.ScrapeInterval,
+		scrapeIntervalUsage:      "Prometheus scrape interval (auto-selects 2s for replays <= 120s unless explicitly set)",
+		port:                     &opts.Port,
+		prometheusPort:           &opts.PrometheusPort,
+		registryPort:             &opts.RegistryPort,
+		registryMemoryLimit:      &opts.RegistryMemoryLimit,
+		resourceProfile:          &opts.ResourceProfile,
+		apiServerResourceProfile: &opts.APIServerResourceProfile,
+		etcdResourceProfile:      &opts.EtcdResourceProfile,
+		kueueResourceProfile:     &opts.KueueResourceProfile,
+		kueueImage:               &opts.KueueImage,
+		kueueBuildDir:            &opts.KueueBuildDir,
+		kueueFeatureGates:        &opts.KueueFeatureGates,
+		strictFeatureGates:       &opts.StrictFeatureGates,
+		singlePod:                &opts.SinglePod,
+		skipChamberDeploy:        &opts.SkipChamberDeploy,
+		cleanup:                  &opts.Cleanup,
+		cleanupWorkloads:         &opts.CleanupWorkloads,
+		dryRun:                   &opts.DryRun,
 	})
 
 	// Replay, timing, duration, WFPR & queue rewrite flags.
@@ -166,6 +171,8 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 		"Pass --hash-names to cluster-scraper when --scrape-output-dir is set")
 	fs.BoolVar(&opts.ScrapeFullAnonymization, "scrape-full-anonymization", false,
 		"Pass --full-anonymization to cluster-scraper when --scrape-output-dir is set")
+	fs.BoolVar(&opts.ScrapeStrictAnonymization, "scrape-strict-anonymization", false,
+		"Pass --strict-anonymization (default-deny + class hashing + leak report) to cluster-scraper when --scrape-output-dir is set")
 	fs.BoolVar(&opts.ScrapeHashAllLabels, "scrape-hash-all-labels", false,
 		"Pass --hash-all-labels to cluster-scraper when --scrape-output-dir is set")
 	fs.StringArrayVar(&opts.ScrapeAllowPlainLabels, "scrape-allow-plain-labels", nil,
@@ -174,8 +181,18 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 		"Pass --hash-label-keys to cluster-scraper when --scrape-output-dir is set")
 	fs.StringVar(&opts.ScrapeDictionaryFile, "scrape-dictionary-file", "",
 		"Path passed to cluster-scraper --dictionary-file (must lie outside --scrape-output-dir)")
+	fs.StringVar(&opts.ScrapeLeakReportFile, "scrape-leak-report-file", "",
+		"Optional path passed to cluster-scraper --leak-report-file when --scrape-output-dir is set")
 	fs.StringVar(&opts.ScraperBin, "scraper-bin", opts.ScraperBin,
 		"Path to compiled cluster-scraper binary used when --scrape-output-dir is set")
+
+	// Per-arm Kueue pprof capture flags.
+	fs.StringVar(&opts.PprofDir, "pprof-dir", opts.PprofDir,
+		"Optional directory to collect steady-state Kueue pprof profiles (cpu, heap, allocs, goroutine) per arm")
+	fs.StringVar(&opts.PprofDuration, "pprof-duration", opts.PprofDuration,
+		"CPU pprof sampling duration during steady-state replay (default: 60s, clamped to replay duration)")
+	fs.StringVar(&opts.PprofDelay, "pprof-delay", opts.PprofDelay,
+		"Delay after replay t0 before starting steady-state pprof capture (default: auto up to 15s)")
 
 	// MultiKueue-only flags.
 	fs.StringVar(&opts.NamespacePrefix, "namespace-prefix", "",
@@ -198,6 +215,14 @@ func buildTestrunnerFlagSet(opts *runner.TestrunnerOptions, useEnv bool) (*cliFl
 		"Repeatable path to a ChamberExtension YAML file (or dir containing extension.yaml)")
 	fs.StringArrayVar(&opts.ExtensionImages, "extension-image", nil,
 		"Repeatable [EXTENSION:]DEPLOYMENT[/CONTAINER]=IMAGE override for extension container images")
+
+	// In-cluster runner flags (testrunner always executes replay inside a chamber Pod).
+	fs.StringVar(&opts.RunnerImage, "runner-image", opts.RunnerImage,
+		"Container image used for the in-cluster testrunner Pod (must include /bin/sh and tar)")
+	fs.BoolVar(&opts.InClusterWorker, "in-cluster-worker", false, "Internal: execute replay inside the chamber testrunner Pod")
+	fs.StringVar(&opts.InClusterConfigPath, "in-cluster-config", "", "Internal: path to staged worker-config.json inside /workspace")
+	_ = fs.MarkHidden("in-cluster-worker")
+	_ = fs.MarkHidden("in-cluster-config")
 
 	return fs, nil
 }
@@ -232,6 +257,16 @@ func parseTestrunnerArgsWithEnv(args []string, useEnv bool) (runner.TestrunnerOp
 		return opts, fs, false, err
 	}
 	opts.ResourceProfile = normProfile
+
+	if opts.APIServerResourceProfile, err = schema.NormalizeComponentResourceProfile(opts.APIServerResourceProfile, "--apiserver-resource-profile"); err != nil {
+		return opts, fs, false, err
+	}
+	if opts.EtcdResourceProfile, err = schema.NormalizeComponentResourceProfile(opts.EtcdResourceProfile, "--etcd-resource-profile"); err != nil {
+		return opts, fs, false, err
+	}
+	if opts.KueueResourceProfile, err = schema.NormalizeComponentResourceProfile(opts.KueueResourceProfile, "--kueue-resource-profile"); err != nil {
+		return opts, fs, false, err
+	}
 
 	normPolicy, err := validateChoice("--missing-duration-policy", opts.MissingDurationPolicy, []string{"impute", "fallback", "error"}, false)
 	if err != nil {

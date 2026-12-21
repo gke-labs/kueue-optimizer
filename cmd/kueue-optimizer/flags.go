@@ -466,24 +466,29 @@ func (t *registryTargetOpts) toChamberOptions(stdout, stderr io.Writer) (chamber
 }
 
 type singleChamberCommonTarget struct {
-	namespace           *string
-	workloadNamespace   *string
-	qfs                 queueingFairSharingTarget
-	pauseImage          *string
-	scrapeInterval      *string
-	scrapeIntervalUsage string
-	port                *int
-	prometheusPort      **int
-	registryPort        **int
-	registryMemoryLimit *string
-	resourceProfile     *string
-	kueueImage          *string
-	kueueBuildDir       *string
-	kueueFeatureGates   *string
-	skipChamberDeploy   *bool
-	cleanup             *bool
-	cleanupWorkloads    *bool
-	dryRun              *bool
+	namespace                *string
+	workloadNamespace        *string
+	qfs                      queueingFairSharingTarget
+	pauseImage               *string
+	scrapeInterval           *string
+	scrapeIntervalUsage      string
+	port                     *int
+	prometheusPort           **int
+	registryPort             **int
+	registryMemoryLimit      *string
+	resourceProfile          *string
+	apiServerResourceProfile *string
+	etcdResourceProfile      *string
+	kueueResourceProfile     *string
+	kueueImage               *string
+	kueueBuildDir            *string
+	kueueFeatureGates        *string
+	strictFeatureGates       *bool
+	singlePod                *bool
+	skipChamberDeploy        *bool
+	cleanup                  *bool
+	cleanupWorkloads         *bool
+	dryRun                   *bool
 }
 
 func bindSingleChamberCommonFlags(fs *cliFlagSet, t singleChamberCommonTarget) {
@@ -502,12 +507,32 @@ func bindSingleChamberCommonFlags(fs *cliFlagSet, t singleChamberCommonTarget) {
 	fs.StringVar(t.registryMemoryLimit, "registry-memory-limit", *t.registryMemoryLimit,
 		"RAM limit (tmpfs sizeLimit & container limit) for per-chamber in-memory image registry")
 	addResourceProfileFlag(fs, t.resourceProfile, "")
+	if t.apiServerResourceProfile != nil {
+		fs.StringVar(t.apiServerResourceProfile, "apiserver-resource-profile", *t.apiServerResourceProfile,
+			"Override kwok-kube-apiserver sizing independently: 'small', 'default', 'large', or 'xlarge' (or APISERVER_RESOURCE_PROFILE env)")
+	}
+	if t.etcdResourceProfile != nil {
+		fs.StringVar(t.etcdResourceProfile, "etcd-resource-profile", *t.etcdResourceProfile,
+			"Override kwok-etcd sizing independently: 'small', 'default', 'large', or 'xlarge' (or ETCD_RESOURCE_PROFILE env)")
+	}
+	if t.kueueResourceProfile != nil {
+		fs.StringVar(t.kueueResourceProfile, "kueue-resource-profile", *t.kueueResourceProfile,
+			"Override kueue-controller-manager sizing independently: 'small', 'default', 'large', or 'xlarge' (or KUEUE_RESOURCE_PROFILE env)")
+	}
 	fs.StringVar(t.kueueImage, "kueue-image", *t.kueueImage,
 		"Override image for kueue-controller-manager (local Docker tag or remote registry ref)")
 	fs.StringVar(t.kueueBuildDir, "kueue-build-dir", *t.kueueBuildDir,
 		"Local Kueue source checkout to docker-build and push into per-chamber registry")
 	fs.StringVar(t.kueueFeatureGates, "kueue-feature-gates", *t.kueueFeatureGates,
 		"Comma-separated Kueue feature gate overrides rendered into controller_manager_config.yaml")
+	if t.strictFeatureGates != nil {
+		fs.BoolVar(t.strictFeatureGates, "strict-feature-gates", *t.strictFeatureGates,
+			"Fail fast if any Kueue feature gate is unrecognized, deprecated, conflicting, or rejected by the chamber Kueue image instead of stripping automatically")
+	}
+	if t.singlePod != nil {
+		fs.BoolVar(t.singlePod, "single-pod", *t.singlePod,
+			"Opt-in: co-locate all chamber control-plane components and testrunner into one Pod (Deployment/kwok-chamber, loopback 127.0.0.1; requires K8s >= 1.29 Native Sidecars; or CHAMBER_SINGLE_POD env)")
+	}
 	fs.BoolVar(t.skipChamberDeploy, "skip-chamber-deploy", false,
 		"Reuse an already-running chamber in --namespace instead of deploying (alias: --reuse-chamber)")
 	fs.addAlias("reuse-chamber", "skip-chamber-deploy")

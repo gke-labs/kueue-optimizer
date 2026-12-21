@@ -24,6 +24,7 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 const verifyRootUsage = `kueue-optimizer verify — Offline manifest and E2E verification checks
@@ -34,6 +35,8 @@ Usage:
 Checks:
   kustomize          Render chamber build & build-base offline and validate >= 20 K8s YAML docs
   scraper-manifests  Render scraper Kustomize overlays & copy-pod.yaml offline and assert required resources
+  self-test          Verify any of the 131 self-test scenarios (st01-st101, mk01-mk30) from --metrics-json-out
+  self-test-pair     Verify a controlled A/B self-test pair (e.g. st06:st07, st11:st12, mk16:mk17)
   e2e-st02           Verify st02 saturation & plain scraper E2E run artifacts
   e2e-st96           Verify st96 Cohort reclaim & full-anonymization E2E run artifacts
   e2e-ext-st96       Verify mock AdmissionCheck extension E2E run artifacts
@@ -42,6 +45,8 @@ Checks:
 var verifySubcommands = map[string]subcommandHandler{
 	"kustomize":         runVerifyKustomize,
 	"scraper-manifests": runVerifyScraperManifests,
+	"self-test":         runVerifySelfTest,
+	"self-test-pair":    runVerifySelfTestPair,
 	"e2e-st02":          runVerifyE2EST02,
 	"e2e-st96":          runVerifyE2EST96,
 	"e2e-ext-st96":      runVerifyE2EExtST96,
@@ -81,13 +86,16 @@ func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Wr
 	targets := []struct {
 		name             string
 		withSampleQueues bool
+		singlePod        bool
+		minDocs          int
 	}{
-		{name: "build", withSampleQueues: true},
-		{name: "build-base", withSampleQueues: false},
+		{name: "build", withSampleQueues: true, singlePod: false, minDocs: 20},
+		{name: "build-base", withSampleQueues: false, singlePod: false, minDocs: 20},
+		{name: "build-single-pod", withSampleQueues: false, singlePod: true, minDocs: 15},
 	}
 
 	for _, tgt := range targets {
-		if err := verifySingleKustomizeTarget(ctx, absDeploy, tgt.name, tgt.withSampleQueues, stdout); err != nil {
+		if err := verifySingleKustomizeTarget(ctx, absDeploy, tgt.name, tgt.withSampleQueues, tgt.singlePod, tgt.minDocs, stdout); err != nil {
 			fmt.Fprintf(stderr, "ERROR: %v\n", err)
 			return 1
 		}
@@ -95,10 +103,11 @@ func runVerifyKustomize(ctx context.Context, args []string, stdout, stderr io.Wr
 	return 0
 }
 
-func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName string, withSampleQueues bool, stdout io.Writer) error {
+func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName string, withSampleQueues, singlePod bool, minDocs int, stdout io.Writer) error {
 	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
 		DeployDir: absDeploy,
 		RootDir:   filepath.Dir(absDeploy),
+		SinglePod: singlePod,
 	})
 	if err != nil {
 		return fmt.Errorf("%s: initialize ChamberManager: %w", targetName, err)
@@ -124,12 +133,12 @@ func verifySingleKustomizeTarget(ctx context.Context, absDeploy, targetName stri
 	if strings.Contains(raw, "Note:") {
 		return fmt.Errorf("unexpected non-YAML Note: line on stdout of %s", targetName)
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(raw)
+	docs, err := schema.ParseYAMLUnstructured(raw)
 	if err != nil {
 		return fmt.Errorf("%s: parse rendered YAML: %w", targetName, err)
 	}
-	if len(docs) < 20 {
-		return fmt.Errorf("expected >= 20 rendered YAML docs from %s, got %d", targetName, len(docs))
+	if len(docs) < minDocs {
+		return fmt.Errorf("expected >= %d rendered YAML docs from %s, got %d", minDocs, targetName, len(docs))
 	}
 	for i, doc := range docs {
 		if doc == nil || strings.TrimSpace(doc.GetAPIVersion()) == "" || strings.TrimSpace(doc.GetKind()) == "" {
@@ -204,7 +213,7 @@ func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stder
 			fmt.Fprintf(stderr, "ERROR: render %s: %v\n", disp, err)
 			return 1
 		}
-		docs, err := k8sclient.ParseYAMLDocuments(raw)
+		docs, err := schema.ParseYAMLUnstructured(raw)
 		if err != nil {
 			fmt.Fprintf(stderr, "ERROR: parse rendered YAML for %s: %v\n", disp, err)
 			return 1
@@ -234,7 +243,7 @@ func runVerifyScraperManifests(ctx context.Context, args []string, stdout, stder
 		fmt.Fprintf(stderr, "ERROR: read %s: %v\n", copyPodPath, err)
 		return 1
 	}
-	cpDocs, err := k8sclient.ParseYAMLDocuments(string(rawCopyPod))
+	cpDocs, err := schema.ParseYAMLUnstructured(string(rawCopyPod))
 	if err != nil {
 		fmt.Fprintf(stderr, "ERROR: parse %s: %v\n", copyPodPath, err)
 		return 1

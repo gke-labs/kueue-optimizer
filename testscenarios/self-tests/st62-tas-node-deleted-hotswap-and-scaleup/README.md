@@ -4,19 +4,10 @@
 
 <!-- chamber-length-warning:begin -->
 > [!WARNING]
-> **Not reliable in a ~1 min chamber.** The documented command runs for about `45s`. In live validation the result(s) below fell outside or at the edge of the documented band at that length and landed inside (or within timing jitter of) the documented band when the chamber ran for about `4 min`:
->
-> | Report section | Documented | Documented length | Longer chamber |
-> | :--- | :--- | :--- | :--- |
-> | `Section 5.1` | `~75%–88%` | `AVG 70.0%` | `AVG 75.2%` |
-> | `Section 5.4` | `~67%–72% (70.1% over 30s: 656 / 936 TPU-s; 4 completed)` | `46.7%` | `67.9%` |
->
-> Cause: the Kubernetes `Job` controller waits a fixed `10s` before it replaces a failed pod (`20s` after a second failure), and that delay is not compressed by `--speedup`.
->
-> When you check these sections, run the longer command in its own isolated chamber instead:
-> `./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st62 --port 16462`
->
-> Eviction counts (`Section 5.3`) and workload completion counts did not depend on the chamber length in validation.
+> **Short-chamber caveat (`~45s` vs. `~4 min`, cause: `Job` pod-failure back-off — see [`../AGENTS.md`](../AGENTS.md#2-chamber-length-reliability)):**
+> - `Section 5.1`: `AVG 70.0%` (`~45s`) -> `AVG 75.2%` (`~4 min`; target: `~75%–88%`)
+> - `Section 5.4`: `46.7%` (`~45s`) -> `67.9%` (`~4 min`; target: `~67%–72% (70.1% over 30s: 656 / 936 TPU-s; 4 completed)`)
+> - Longer command: `./bin/kueue-optimizer testrunner testscenarios/self-tests/st62-tas-node-deleted-hotswap-and-scaleup --speedup 0.125 --scrape-interval 2s --namespace kueue-optimizer-chamber-st62 --port 16462`
 <!-- chamber-length-warning:end -->
 
 ## 1. Scenario Overview

@@ -30,12 +30,6 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 )
 
-func TestManagerSnapshotKeyConstant(t *testing.T) {
-	if ManagerSnapshotKey != "__manager__" {
-		t.Fatalf("ManagerSnapshotKey = %q, want %q", ManagerSnapshotKey, "__manager__")
-	}
-}
-
 func TestHasConditionTrueLastWinsOnDuplicateTypes(t *testing.T) {
 	wlTrueLast := map[string]any{
 		"status": map[string]any{
@@ -247,7 +241,7 @@ func TestIsWorkloadDeactivated(t *testing.T) {
 	}
 }
 
-func TestPass7SchemaFixes(t *testing.T) {
+func TestFilterInitialPodsFormatExecDurationAndSyncWriter(t *testing.T) {
 	// FilterInitialScrapedPods excludes by workloadName even when ownerName is non-empty.
 	pods := []ScrapedPodEntry{
 		{
@@ -470,7 +464,7 @@ func TestFilterInitialScrapedPodsExcludedKeys(t *testing.T) {
 	}
 }
 
-func TestPass9IterWorkflowPodTemplatesMulOverflow(t *testing.T) {
+func TestIterWorkflowPodTemplatesMulOverflow(t *testing.T) {
 	huge := math.MaxInt/2 + 2
 	cases := []struct {
 		name   string

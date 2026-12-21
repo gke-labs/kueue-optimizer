@@ -569,7 +569,7 @@ func TestChamberClientTriggerReconnectRespectsCloseWhileWaitingOnLock(t *testing
 	}
 }
 
-func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.T) {
+func TestWatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -713,7 +713,7 @@ func TestPass7WatchCacheMarkUnhealthyForcesRelistAndStopCancelsStart(t *testing.
 	close(releaseList)
 }
 
-func TestPass7TriggerReconnectWaiterCancelCloseAndRetryAfterOverflow(t *testing.T) {
+func TestTriggerReconnectWaiterCancelCloseAndRetryAfterOverflow(t *testing.T) {
 	inLeader := make(chan struct{})
 	releaseLeader := make(chan struct{})
 	var calls atomic.Int32
@@ -778,7 +778,7 @@ func TestPass7TriggerReconnectWaiterCancelCloseAndRetryAfterOverflow(t *testing.
 	}
 }
 
-func TestPass8WatchCachePaginationAndAdvanceListedEpoch(t *testing.T) {
+func TestWatchCachePaginationAndAdvanceListedEpoch(t *testing.T) {
 	// 1. Continuation page (opts.Continue != "") must not advance listedEpoch past page 1's snapshot
 	// when relistEpoch is bumped between page 1 and page 2.
 	var (

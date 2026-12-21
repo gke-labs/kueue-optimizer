@@ -25,6 +25,7 @@ import (
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func (s *multiKueueReplaySession) resolveInitWLKey(key string, wlKey [2]string) [2]string {
@@ -488,7 +489,7 @@ func (s *multiKueueReplaySession) printStatus(ctx context.Context, note string) 
 	wallElapsed := time.Since(s.t0Start).Seconds()
 	offlineSet := s.offlineSnapshot()
 	downSet := s.downSnapshot()
-	downSlice := sortedMapKeys(downSet)
+	downSlice := schema.SortedKeys(downSet)
 	var preMgrWLs []*kueuev1beta2.Workload
 	var preWrkWLs map[string][]*kueuev1beta2.Workload
 	if !s.lastPollAt.IsZero() && time.Since(s.lastPollAt) < 2*time.Second {

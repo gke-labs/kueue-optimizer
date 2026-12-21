@@ -26,6 +26,8 @@ spec:
       app.kubernetes.io/component: kube-controller-manager
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: kube-controller-manager
         app.kubernetes.io/part-of: kueue-optimizer
@@ -54,7 +56,20 @@ spec:
         - --service-account-private-key-file=/etc/kubernetes/pki/admin.key
         - --kube-api-qps=5000
         - --kube-api-burst=10000
-        - --concurrent-job-syncs=32
+        - --concurrent-job-syncs=96
+        - --concurrent-gc-syncs=64
+        - --concurrent-deployment-syncs=20
+        - --concurrent-replicaset-syncs=20
+        - --concurrent-statefulset-syncs=20
+        - --concurrent-ttl-after-finished-syncs=20
+        - --profiling=false
+        - --v=0
+        - --controllers=*,-persistentvolume-attach-detach-controller,-persistentvolume-binder-controller,-persistentvolume-expander-controller,-persistentvolume-protection-controller,-persistentvolumeclaim-protection-controller,-ephemeral-volume-controller,-volumeattributesclass-protection-controller,-cloud-node-lifecycle-controller,-node-ipam-controller,-node-route-controller,-service-lb-controller,-service-cidr-controller,-horizontal-pod-autoscaler-controller,-cronjob-controller,-daemonset-controller,-certificatesigningrequest-approving-controller,-certificatesigningrequest-cleaner-controller,-certificatesigningrequest-signing-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-podcertificaterequest-cleaner-controller,-device-taint-eviction-controller,-resourceclaim-controller,-resourcepoolstatusrequest-controller,-endpoints-controller,-endpointslice-controller,-endpointslice-mirroring-controller
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 1536MiB
         ports:
         - name: https
           containerPort: 10257
@@ -88,7 +103,6 @@ spec:
             cpu: 540m
             memory: 691Mi
           limits:
-            cpu: 5400m
             memory: 5530Mi
         volumeMounts:
         - name: pki

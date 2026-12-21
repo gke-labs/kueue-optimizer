@@ -30,7 +30,6 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -178,18 +177,20 @@ func buildStartScraperOptions(
 	env map[string]string,
 ) StartScraperOptions {
 	return StartScraperOptions{
-		ScraperBin:        scraperBin,
-		KubeconfigPath:    kubeconfigPath,
-		OutputDir:         outputDir,
-		IntervalSec:       opts.ScrapeIntervalSec,
-		HashNames:         opts.ScrapeHashNames,
-		FullAnonymization: opts.ScrapeFullAnonymization,
-		HashAllLabels:     opts.ScrapeHashAllLabels,
-		HashLabelKeys:     opts.ScrapeHashLabelKeys,
-		AllowPlainLabels:  opts.ScrapeAllowPlainLabels,
-		DictionaryFile:    dictFile,
-		ClusterName:       clusterName,
-		Env:               env,
+		ScraperBin:          scraperBin,
+		KubeconfigPath:      kubeconfigPath,
+		OutputDir:           outputDir,
+		IntervalSec:         opts.ScrapeIntervalSec,
+		HashNames:           opts.ScrapeHashNames,
+		FullAnonymization:   opts.ScrapeFullAnonymization,
+		StrictAnonymization: opts.ScrapeStrictAnonymization,
+		HashAllLabels:       opts.ScrapeHashAllLabels,
+		HashLabelKeys:       opts.ScrapeHashLabelKeys,
+		AllowPlainLabels:    opts.ScrapeAllowPlainLabels,
+		DictionaryFile:      dictFile,
+		LeakReportFile:      opts.ScrapeLeakReportFile,
+		ClusterName:         clusterName,
+		Env:                 env,
 	}
 }
 
@@ -222,7 +223,7 @@ func loadDefaultChamberKWOKNodes(rootDir string) []*corev1.Node {
 	if err != nil {
 		return nil
 	}
-	docs, err := k8sclient.ParseYAMLDocuments(string(raw))
+	docs, err := schema.ParseYAMLUnstructured(string(raw))
 	if err != nil {
 		return nil
 	}
@@ -297,8 +298,27 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 			return err
 		}
 	}
+	if _, err := schema.NormalizeComponentResourceProfile(opts.APIServerResourceProfile, "--apiserver-resource-profile"); err != nil {
+		return err
+	}
+	if _, err := schema.NormalizeComponentResourceProfile(opts.EtcdResourceProfile, "--etcd-resource-profile"); err != nil {
+		return err
+	}
+	if _, err := schema.NormalizeComponentResourceProfile(opts.KueueResourceProfile, "--kueue-resource-profile"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(opts.PprofDuration) != "" {
+		if _, err := parseDurationFlag(opts.PprofDuration, "--pprof-duration", DefaultPprofDurationSec, false); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(opts.PprofDelay) != "" {
+		if _, err := parseDurationFlag(opts.PprofDelay, "--pprof-delay", 0, true); err != nil {
+			return err
+		}
+	}
 	scrapeOutRaw := strings.TrimSpace(opts.ScrapeOutputDir)
-	scrapeHashEnabled := opts.ScrapeHashNames || opts.ScrapeFullAnonymization
+	scrapeHashEnabled := opts.ScrapeHashNames || opts.ScrapeFullAnonymization || opts.ScrapeStrictAnonymization
 	if !vopts.SkipHashSaltEnvCheck && !opts.Cleanup && !opts.CleanupWorkloads && scrapeOutRaw != "" && scrapeHashEnabled {
 		if _, err := ValidateHashSaltEnv(nil); err != nil {
 			return err
@@ -327,6 +347,12 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 		)
 	}
 
+	if opts.ScrapeStrictAnonymization && scrapeOutRaw == "" {
+		return errors.New("--scrape-strict-anonymization requires --scrape-output-dir to be set.")
+	}
+	if strings.TrimSpace(opts.ScrapeLeakReportFile) != "" && scrapeOutRaw == "" {
+		return errors.New("--scrape-leak-report-file requires --scrape-output-dir to be set.")
+	}
 	if opts.ScrapeHashAllLabels || opts.ScrapeHashLabelKeys || len(opts.ScrapeAllowPlainLabels) > 0 {
 		if scrapeOutRaw == "" {
 			return errors.New("--scrape-hash-all-labels, --scrape-allow-plain-labels, and --scrape-hash-label-keys require --scrape-output-dir to be set.")
@@ -339,6 +365,9 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 	if isMultiKueue {
 		if len(opts.Extensions) > 0 || len(opts.ExtensionImages) > 0 {
 			return errors.New("--extension and --extension-image currently support single-cluster chambers only and cannot be used with a MultiKueue scenario directory.")
+		}
+		if opts.SinglePod {
+			return errors.New("--single-pod currently supports single-cluster chambers only and cannot be used with a MultiKueue scenario directory.")
 		}
 		return nil
 	}
@@ -381,6 +410,10 @@ func ValidateTestrunnerFlagsWithOptions(opts TestrunnerOptions, isMultiKueue boo
 }
 
 func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
+	return planSingleChamberRunWithInCluster(opts, nil)
+}
+
+func planSingleChamberRunWithInCluster(opts TestrunnerOptions, workerCfg *InClusterWorkerConfig) (*singleChamberPlan, error) {
 	common, err := parseCommonRunFlags(opts)
 	if err != nil {
 		return nil, err
@@ -425,6 +458,9 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(opts.DisplayScenarioDir) != "" {
+		bundle.ScenarioDir = strings.TrimSpace(opts.DisplayScenarioDir)
+	}
 
 	scCfg := bundle.KueueConfiguration
 	ctrlCfg, err := ResolveChamberControllerConfig(opts, scCfg, common.MaxRunSeconds, false)
@@ -442,22 +478,48 @@ func planSingleChamberRun(opts TestrunnerOptions) (*singleChamberPlan, error) {
 	scrapeInterval, autoScrapePlanned := resolveAutoScrapeInterval(opts, func() float64 {
 		return PlannedReplaySeconds(bundle, opts.Speedup, common.MaxRunSeconds)
 	})
+	if workerCfg != nil {
+		if strings.TrimSpace(workerCfg.ResolvedScrapeInterval) != "" {
+			scrapeInterval = workerCfg.ResolvedScrapeInterval
+		}
+		autoScrapePlanned = workerCfg.AutoScrapePlannedSec
+	}
 
 	chamberOpts := chamber.ChamberOptions{
-		ChamberNamespace:    opts.Namespace,
-		WorkloadNamespace:   bundle.PrimaryWorkloadNamespace,
-		APIServerPort:       opts.Port,
-		PrometheusPort:      opts.PrometheusPort,
-		ScrapeInterval:      scrapeInterval,
-		RegistryPort:        opts.RegistryPort,
-		RegistryMemoryLimit: opts.RegistryMemoryLimit,
-		ResourceProfile:     opts.ResourceProfile,
-		KueueImage:          opts.KueueImage,
-		KueueBuildDir:       opts.KueueBuildDir,
-		Extensions:          extensions,
-		DeployDir:           opts.DeployDir,
-		RootDir:             opts.RootDir,
-		HostKubeconfigPath:  opts.HostKubeconfigPath,
+		ChamberNamespace:         opts.Namespace,
+		WorkloadNamespace:        bundle.PrimaryWorkloadNamespace,
+		APIServerPort:            opts.Port,
+		PrometheusPort:           opts.PrometheusPort,
+		ScrapeInterval:           scrapeInterval,
+		RegistryPort:             opts.RegistryPort,
+		RegistryMemoryLimit:      opts.RegistryMemoryLimit,
+		ResourceProfile:          opts.ResourceProfile,
+		APIServerResourceProfile: opts.APIServerResourceProfile,
+		EtcdResourceProfile:      opts.EtcdResourceProfile,
+		KueueResourceProfile:     opts.KueueResourceProfile,
+		StrictFeatureGates:       opts.StrictFeatureGates,
+		SinglePod:                opts.SinglePod,
+		EnablePprof:              strings.TrimSpace(opts.PprofDir) != "",
+		KueueImage:               opts.KueueImage,
+		KueueBuildDir:            opts.KueueBuildDir,
+		Extensions:               extensions,
+		DeployDir:                opts.DeployDir,
+		RootDir:                  opts.RootDir,
+		HostKubeconfigPath:       opts.HostKubeconfigPath,
+	}
+	if workerCfg != nil {
+		chamberOpts.InCluster = true
+		chamberOpts.InClusterPKIDir = "/etc/kubernetes/pki"
+		chamberOpts.KubeconfigOut = chamber.ChamberKubeconfigPath
+		if workerCfg.InSinglePodContainer {
+			chamberOpts.InClusterPrometheusURL = "http://127.0.0.1:9090"
+		} else {
+			chamberOpts.InClusterPrometheusURL = fmt.Sprintf("http://prometheus.%s.svc:9090", opts.Namespace)
+		}
+		if workerCfg.HostRegistryPort > 0 {
+			rp := workerCfg.HostRegistryPort
+			chamberOpts.RegistryPort = &rp
+		}
 	}
 	ctrlCfg.ApplyToChamberOptions(&chamberOpts)
 	mgr, err := chamber.NewChamberManager(chamberOpts)

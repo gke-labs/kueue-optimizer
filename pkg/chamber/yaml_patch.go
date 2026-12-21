@@ -20,11 +20,9 @@ package chamber
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"strings"
 
@@ -32,7 +30,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
@@ -370,29 +367,4 @@ func copyDirRecursive(src, dst string) error {
 		return err
 	}
 	return os.CopyFS(dst, os.DirFS(src))
-}
-
-func parseYAMLDocsStrict(rawText string) ([]*unstructured.Unstructured, error) {
-	return k8sclient.ParseYAMLDocuments(rawText)
-}
-
-// exactInt extracts an integral int via schema.AsInt while rejecting fractional floats and json.Number.
-func exactInt(v any) (int, bool) {
-	switch tv := v.(type) {
-	case float64:
-		if math.Trunc(tv) != tv {
-			return 0, false
-		}
-	case float32:
-		if math.Trunc(float64(tv)) != float64(tv) {
-			return 0, false
-		}
-	case json.Number:
-		i, err := tv.Int64()
-		if err != nil || i < math.MinInt || i > math.MaxInt {
-			return 0, false
-		}
-		return int(i), true
-	}
-	return schema.AsInt(v)
 }

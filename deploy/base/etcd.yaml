@@ -48,11 +48,40 @@ spec:
       app.kubernetes.io/component: etcd
   template:
     metadata:
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
       labels:
         app.kubernetes.io/component: etcd
         app.kubernetes.io/part-of: kueue-optimizer
     spec:
       automountServiceAccountToken: false
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              namespaceSelector: {}
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: kueue-controller-manager
+                  app.kubernetes.io/part-of: kueue-optimizer
+          - weight: 80
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              namespaceSelector: {}
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: kube-apiserver
+                  app.kubernetes.io/part-of: kueue-optimizer
+          - weight: 70
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              namespaceSelector: {}
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: etcd
+                  app.kubernetes.io/part-of: kueue-optimizer
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -70,13 +99,19 @@ spec:
         - --name=node0
         - --data-dir=/etcd-data
         - --auto-compaction-retention=1
-        - --quota-backend-bytes=8589934592
+        - --quota-backend-bytes=5368709120
         - --initial-advertise-peer-urls=http://0.0.0.0:2380
         - --listen-peer-urls=http://0.0.0.0:2380
         - --advertise-client-urls=http://kwok-etcd:2379
         - --listen-client-urls=http://0.0.0.0:2379
         - --initial-cluster=node0=http://0.0.0.0:2380
         - --initial-cluster-state=new
+        - --log-level=error
+        env:
+        - name: GOGC
+          value: "600"
+        - name: GOMEMLIMIT
+          value: 3GiB
         ports:
         - name: client
           containerPort: 2379
@@ -113,11 +148,12 @@ spec:
             cpu: 675m
             memory: 1382Mi
           limits:
-            cpu: 5400m
             memory: 11059Mi
         volumeMounts:
         - name: etcd-data
           mountPath: /etcd-data
       volumes:
       - name: etcd-data
-        emptyDir: {}
+        emptyDir:
+          medium: Memory
+          sizeLimit: 6Gi

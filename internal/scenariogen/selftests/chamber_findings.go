@@ -217,11 +217,7 @@ var shortChamberFindings = map[string]shortChamberFinding{
 		LongerFlags: "--speedup 0.125",
 		Causes:      []string{"backoff"},
 		Findings:    []findingRow{{"5.4", "21.7%", "27.3%"}},
-		CountsNote: "> Workload completion counts (`1/1`) did not depend on the chamber length in validation. " +
-			"Note on `Section 5.3`: slowing `st64` to `--speedup 0.125` stretches the `4s` gap between the " +
-			"`st-node-00` and `st-node-01` failures to `32s >> 10s` `Job` pod-failure back-off, so the first " +
-			"hot-swap completes before the second fault arrives and the longer run takes the `0`-eviction path " +
-			"(within the documented `0–1 evictions` range).",
+		CountsNote:  "Workload completion counts (`1/1`) did not depend on chamber length; slowing `st64` to `--speedup 0.125` stretches the `4s` gap between node faults to `32s >> 10s` `Job` back-off, taking the `0`-eviction path (within the documented `0–1 evictions` range).",
 	},
 	"st65": {
 		ShortWall:   "35s",

@@ -79,6 +79,9 @@ configMapGenerator:
 - name: prometheus-config
   files:
   - config/prometheus.yaml
+- name: kube-scheduler-config
+  files:
+  - config/kube-scheduler-config.yaml
 
 patches:
 - target:

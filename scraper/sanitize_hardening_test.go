@@ -387,7 +387,7 @@ func TestSensitiveDataHardeningL1ToL8(t *testing.T) {
 	}
 }
 
-func TestPR28SanitizationHardeningC1AndC54(t *testing.T) {
+func TestSanitizationHardeningAnnotationsAndSelectors(t *testing.T) {
 	hasher := NewSensitiveDataHasher([]string{"corp.io/*"}, []byte("pr28-unit-test-hash-salt-abcdef12"))
 	noop := NewNoopHasher()
 
