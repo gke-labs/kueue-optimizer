@@ -152,6 +152,80 @@ func TestPatchChamberResourceProfileAndGOMEMLIMIT(t *testing.T) {
 	}
 }
 
+func TestEtcdManifestPeriodicCompaction(t *testing.T) {
+	deployDir, _ := ResolveDeployDir()
+	cases := []struct {
+		name           string
+		relPath        string
+		deploymentName string
+		containerField string
+		containerName  string
+	}{
+		{
+			name:           "multi-pod",
+			relPath:        filepath.Join("base", "etcd.yaml"),
+			deploymentName: "kwok-etcd",
+			containerField: "containers",
+			containerName:  "etcd",
+		},
+		{
+			name:           "single-pod",
+			relPath:        filepath.Join("single-pod", "chamber.yaml"),
+			deploymentName: "kwok-chamber",
+			containerField: "initContainers",
+			containerName:  "etcd",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(deployDir, tc.relPath)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Skipf("%s not found at %q: %v", tc.relPath, path, err)
+			}
+			docs, err := schema.ParseYAMLUnstructured(string(raw))
+			if err != nil {
+				t.Fatalf("parse %s: %v", tc.relPath, err)
+			}
+			var dep *unstructured.Unstructured
+			for _, d := range docs {
+				if d.GetKind() == "Deployment" && d.GetName() == tc.deploymentName {
+					dep = d
+					break
+				}
+			}
+			if dep == nil {
+				t.Fatalf("Deployment/%s not found in %s", tc.deploymentName, tc.relPath)
+			}
+			rawCtrs, _, _ := unstructured.NestedSlice(dep.Object, "spec", "template", "spec", tc.containerField)
+			var etcdCtr map[string]any
+			for _, c := range schema.SliceOfMaps(rawCtrs) {
+				if schema.FormatScalar(c["name"]) == tc.containerName {
+					etcdCtr = c
+					break
+				}
+			}
+			if etcdCtr == nil {
+				t.Fatalf("%s container %q not found in %s", tc.containerField, tc.containerName, tc.relPath)
+			}
+			var args []string
+			for _, a := range schema.AsSlice(etcdCtr["args"]) {
+				args = append(args, schema.FormatScalar(a))
+			}
+			if !slices.Contains(args, "--auto-compaction-mode=periodic") {
+				t.Errorf("%s etcd args %v missing --auto-compaction-mode=periodic", tc.relPath, args)
+			}
+			if !slices.Contains(args, "--auto-compaction-retention=2m") {
+				t.Errorf("%s etcd args %v missing --auto-compaction-retention=2m", tc.relPath, args)
+			}
+			if slices.Contains(args, "--auto-compaction-retention=1") {
+				t.Errorf("%s etcd args %v still contains hourly --auto-compaction-retention=1", tc.relPath, args)
+			}
+		})
+	}
+}
+
 func TestRenderKueueControllerConfigPreservesHeaderAndSiblings(t *testing.T) {
 	dir := t.TempDir()
 	cfgDir := filepath.Join(dir, "config")
