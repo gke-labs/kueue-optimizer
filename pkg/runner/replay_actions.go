@@ -26,229 +26,324 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
-	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
-func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, delEv ScheduledWorkflowDeletion, wallElapsed float64) error {
-	initNames := delEv.InitialWorkloadNames
-	if len(initNames) == 0 && delEv.InitialWorkloadName != "" {
-		initNames = []string{delEv.InitialWorkloadName}
-	}
-	if len(initNames) > 0 {
-		for _, initWLN := range initNames {
-			wlKey := [2]string{delEv.Namespace, initWLN}
-			s.resubmittedInitialWLs[wlKey] = true
-			if iwl, ok := s.initialWLByKey[wlKey]; ok {
-				if err := deleteT0WorkloadPods(ctx, s.client, delEv.Namespace, iwl.Pods); err != nil {
-					return err
-				}
+func (s *singleClusterReplayState) listNamespaceWorkloads(ctx context.Context, namespace string) []*kueuev1beta2.Workload {
+	if s.mgr != nil {
+		if wc := s.mgr.WatchCache(); wc != nil && wc.IsHealthy() {
+			if items, err := wc.ListWorkloads(namespace); err == nil {
+				return items
 			}
-			_ = s.client.DeleteObj(ctx, "kueue.x-k8s.io/v1beta2", "Workload", delEv.Namespace, initWLN, true)
 		}
+	}
+	if s.client == nil || s.client.Kueue() == nil {
+		return nil
+	}
+	wlList, err := s.client.Kueue().KueueV1beta2().Workloads(namespace).List(ensureContext(ctx), metav1.ListOptions{})
+	if err != nil {
 		if s.out != nil {
-			chunkSuffix := ""
-			if len(initNames) > 1 {
-				chunkSuffix = fmt.Sprintf(" (+%d chunk(s))", len(initNames)-1)
-			}
-			fmt.Fprintf(
-				s.out,
-				"  - [t=%.2fs wall / +%.2fs] Deleted t0 initial Workload '%s/%s'%s\n",
-				wallElapsed, delEv.RawOffsetSec, delEv.Namespace, initNames[0], chunkSuffix,
-			)
+			fmt.Fprintf(s.out, "  ! [warn] failed listing Workloads in '%s' before delete: %v\n", namespace, err)
 		}
 		return nil
 	}
+	if wlList == nil {
+		return nil
+	}
+	out := make([]*kueuev1beta2.Workload, len(wlList.Items))
+	for i := range wlList.Items {
+		out[i] = &wlList.Items[i]
+	}
+	return out
+}
 
-	preSnap := chamber.QueryClusterStatus(ctx, s.mgr, chamber.QueryClusterStatusOptions{
-		WorkloadNamespaces:    s.bundle.WorkloadNamespaces,
-		IncludeKueueWorkloads: true,
-	})
-	s.recordSchedWLProgress(preSnap, false)
-	for wk := range preSnap.FinishedWorkloadKeys {
+func (s *singleClusterReplayState) recordNamespaceWLProgress(ns string, nsWLItems []*kueuev1beta2.Workload) {
+	if len(nsWLItems) == 0 {
+		return
+	}
+	presentMinusInit := make(map[[2]string]bool)
+	finishedMinusInit := make(map[[2]string]bool)
+	for _, wl := range nsWLItems {
+		if wl == nil || wl.Name == "" {
+			continue
+		}
+		wNS := wl.Namespace
+		if wNS == "" {
+			wNS = ns
+		}
+		wk := [2]string{wNS, wl.Name}
+		isFin := schema.HasMetaConditionTrue(wl.Status.Conditions, kueuev1beta2.WorkloadFinished)
 		if s.initialWLKeys[wk] {
-			s.everFinishedInitWLs[wk] = true
+			if isFin {
+				s.everFinishedInitWLs[wk] = true
+			}
+			continue
 		}
+		presentMinusInit[wk] = true
+		if isFin {
+			finishedMinusInit[wk] = true
+		}
+	}
+	for wk := range s.nonServingFinishedKeys(presentMinusInit) {
+		if !s.isCancelledSchedWLKey(wk) {
+			s.everSeenSchedWLKeys[wk] = true
+		}
+	}
+	for wk := range s.nonServingFinishedKeys(finishedMinusInit) {
+		if !s.isCancelledSchedWLKey(wk) {
+			s.everFinishedSchedWLs[wk] = true
+			delete(s.vanishedAssumedFin, wk)
+		}
+	}
+	for wk := range s.cancelledSchedWLKeys {
+		delete(s.everFinishedSchedWLs, wk)
+	}
+}
+
+func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, delEv ScheduledWorkflowDeletion, wallElapsed float64) error {
+	return s.executeWorkflowDeletionBatch(ctx, []ScheduledWorkflowDeletion{delEv}, wallElapsed)
+}
+
+func (s *singleClusterReplayState) executeWorkflowDeletionBatch(ctx context.Context, batch []ScheduledWorkflowDeletion, wallElapsed float64) error {
+	if len(batch) == 0 {
+		return nil
 	}
 
-	incKey := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}
-	logicalIncKey := incKey
-	if lk, ok := s.pgLogicalByMemberInc[incKey]; ok {
-		logicalIncKey = lk
-	} else if lk, ok := s.pgLogicalByMemberInc[OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.AppliedName, IncarnationIndex: delEv.IncarnationIndex}]; ok {
-		logicalIncKey = lk
+	type deleteWorkItem struct {
+		delEv           ScheduledWorkflowDeletion
+		isT0            bool
+		initNames       []string
+		logicalIncKey   OwnerKey
+		delOwnerKind    string
+		delOwnerName    string
+		preExisting     map[[2]string]bool
+		alreadyFinished bool
+		matchedWLKeys   map[[2]string]bool
+		waitGone        bool
 	}
-	isPGMemberDel := logicalIncKey != incKey
 
-	var matchingUnsub []ScheduledWorkflow
-	for _, w := range s.evHeap.Items() {
-		wKey := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}
-		if wKey == incKey || logicalWLKey(w) == incKey {
-			matchingUnsub = append(matchingUnsub, w)
+	nsWLsCache := make(map[string][]*kueuev1beta2.Workload)
+	var workItems []deleteWorkItem
+
+	// Phase A (serial, in-memory + at most one namespace-scoped Workload LIST per namespace).
+	for _, delEv := range batch {
+		initNames := delEv.InitialWorkloadNames
+		if len(initNames) == 0 && delEv.InitialWorkloadName != "" {
+			initNames = []string{delEv.InitialWorkloadName}
 		}
-	}
-	s.terminatedIncarnations[incKey] = true
-	if len(matchingUnsub) > 0 {
-		s.cancelledUnsubmitted[incKey] = true
-		removedSeqs := make(map[int]bool, len(matchingUnsub))
-		for _, w := range matchingUnsub {
-			removedSeqs[w.Seq] = true
-			delete(s.fifoDeferredSeqs, w.Seq)
+		if len(initNames) > 0 {
+			for _, initWLN := range initNames {
+				s.resubmittedInitialWLs[[2]string{delEv.Namespace, initWLN}] = true
+			}
+			workItems = append(workItems, deleteWorkItem{
+				delEv:     delEv,
+				isT0:      true,
+				initNames: append([]string(nil), initNames...),
+			})
+			continue
 		}
-		s.evHeap.Filter(func(w ScheduledWorkflow) bool { return !removedSeqs[w.Seq] })
-		s.totalPlanned = max(0, s.totalPlanned-len(matchingUnsub))
-		if !s.submittedLogicalWLs[logicalIncKey] {
-			stillInHeap := false
-			for _, w := range s.evHeap.Items() {
-				if logicalWLKey(w) == logicalIncKey {
-					stillInHeap = true
+
+		incKey := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}
+		logicalIncKey := incKey
+		if lk, ok := s.pgLogicalByMemberInc[incKey]; ok {
+			logicalIncKey = lk
+		} else if lk, ok := s.pgLogicalByMemberInc[OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.AppliedName, IncarnationIndex: delEv.IncarnationIndex}]; ok {
+			logicalIncKey = lk
+		}
+		isPGMemberDel := logicalIncKey != incKey
+
+		// Cancel pending unsubmitted workflows in memory before issuing any API calls.
+		var matchingUnsub []ScheduledWorkflow
+		for _, w := range s.evHeap.Items() {
+			wKey := OwnerKey{Namespace: w.Namespace, Kind: w.ObjectKind, Name: w.Name, IncarnationIndex: w.IncarnationIndex}
+			if wKey == incKey || logicalWLKey(w) == incKey {
+				matchingUnsub = append(matchingUnsub, w)
+			}
+		}
+		s.terminatedIncarnations[incKey] = true
+		if len(matchingUnsub) > 0 {
+			s.cancelledUnsubmitted[incKey] = true
+			removedSeqs := make(map[int]bool, len(matchingUnsub))
+			for _, w := range matchingUnsub {
+				removedSeqs[w.Seq] = true
+				delete(s.fifoDeferredSeqs, w.Seq)
+			}
+			s.evHeap.Filter(func(w ScheduledWorkflow) bool { return !removedSeqs[w.Seq] })
+			s.totalPlanned = max(0, s.totalPlanned-len(matchingUnsub))
+			if !s.submittedLogicalWLs[logicalIncKey] {
+				stillInHeap := false
+				for _, w := range s.evHeap.Items() {
+					if logicalWLKey(w) == logicalIncKey {
+						stillInHeap = true
+						break
+					}
+				}
+				if !stillInHeap {
+					delete(s.plannedLogicalWLs, logicalIncKey)
+				}
+			}
+			if s.out != nil {
+				fmt.Fprintf(
+					s.out,
+					"  - [t=%.2fs wall / +%.2fs] Cancelled pending unsubmitted %s '%s/%s' (incarnation=%d, reason=%s)\n",
+					wallElapsed, delEv.RawOffsetSec, delEv.ObjectKind, delEv.Namespace, delEv.Name, delEv.IncarnationIndex, delEv.DeleteReason,
+				)
+			}
+			continue
+		}
+
+		nsWLItems, cached := nsWLsCache[delEv.Namespace]
+		if !cached {
+			nsWLItems = s.listNamespaceWorkloads(ctx, delEv.Namespace)
+			nsWLsCache[delEv.Namespace] = nsWLItems
+			s.recordNamespaceWLProgress(delEv.Namespace, nsWLItems)
+		}
+
+		preExisting := s.preExistingWLByInc[logicalIncKey]
+		if !isPGMemberDel {
+			delete(s.preExistingWLByInc, logicalIncKey)
+		}
+		delKind := delEv.ManifestKind
+		if delKind == "" {
+			delKind = delEv.ObjectKind
+		}
+		delOwnerKind, delOwnerName := delKind, delEv.AppliedName
+		if isPGMemberDel {
+			delOwnerKind, delOwnerName = "PodGroup", logicalIncKey.Name
+		}
+
+		alreadyFinished := false
+		matchedWLKeys := make(map[[2]string]bool)
+		for _, wlIt := range nsWLItems {
+			if wlIt == nil {
+				continue
+			}
+			wlN := wlIt.Name
+			wlKey := [2]string{delEv.Namespace, wlN}
+			if wlN != "" && (preExisting[wlKey] || s.initialWLKeys[wlKey]) {
+				continue
+			}
+			ownerHit := hasOwnerRef(wlIt.OwnerReferences, "", delEv.AppliedName)
+			if ownerHit || (wlN != "" && (wlN == delOwnerName || WorkloadNameMatchesOwner(wlN, delOwnerKind, delOwnerName))) {
+				if wlN != "" && !s.initialWLKeys[wlKey] {
+					matchedWLKeys[wlKey] = true
+				}
+				if schema.HasMetaConditionTrue(wlIt.Status.Conditions, kueuev1beta2.WorkloadFinished) {
+					alreadyFinished = true
+					if wlN != "" && !s.initialWLKeys[wlKey] {
+						s.everFinishedSchedWLs[wlKey] = true
+					}
 					break
 				}
 			}
-			if !stillInHeap {
-				delete(s.plannedLogicalWLs, logicalIncKey)
+		}
+		if !alreadyFinished {
+			for wkFin := range s.everFinishedSchedWLs {
+				if !preExisting[wkFin] && wkFin[0] == delEv.Namespace && WorkloadNameMatchesOwner(wkFin[1], delOwnerKind, delOwnerName) {
+					alreadyFinished = true
+					break
+				}
+			}
+		}
+
+		if delEv.ObjectKind == "Deployment" || delEv.ManifestKind == "Deployment" {
+			depDelKey := [2]string{delEv.Namespace, delEv.AppliedName}
+			s.syncServingWorkloads(ctx, &depDelKey, nsWLItems, []string{delEv.Namespace})
+			delete(s.activeDeploymentReplicas, depDelKey)
+			delete(s.deploymentPausedState, depDelKey)
+			delete(s.deferredPausedUpgrade, depDelKey)
+			delete(s.expectedCleanRetirements, depDelKey)
+			delete(s.retireEligibleWLs, depDelKey)
+			delete(s.upgradeActiveDeps, depDelKey)
+		}
+
+		hasFutureSameName := hasFutureSameNameCreate(s.evHeap.Items(), delEv.Namespace, delEv.AppliedName)
+		workItems = append(workItems, deleteWorkItem{
+			delEv:           delEv,
+			logicalIncKey:   logicalIncKey,
+			delOwnerKind:    delOwnerKind,
+			delOwnerName:    delOwnerName,
+			preExisting:     preExisting,
+			alreadyFinished: alreadyFinished,
+			matchedWLKeys:   matchedWLKeys,
+			waitGone:        delEv.DeleteReason == "before_recreate" || hasFutureSameName,
+		})
+	}
+
+	if len(workItems) == 0 {
+		return nil
+	}
+
+	// Phase B (parallel network I/O).
+	if err := schema.RunBounded(ctx, workItems, min(6, len(workItems)), func(c context.Context, wi deleteWorkItem) error {
+		if wi.isT0 {
+			for _, initWLN := range wi.initNames {
+				wlKey := [2]string{wi.delEv.Namespace, initWLN}
+				if iwl, ok := s.initialWLByKey[wlKey]; ok {
+					if err := deleteT0WorkloadPods(c, s.client, wi.delEv.Namespace, iwl.Pods); err != nil {
+						return err
+					}
+				}
+				_ = s.client.DeleteObj(c, "kueue.x-k8s.io/v1beta2", "Workload", wi.delEv.Namespace, initWLN, true)
+			}
+			return nil
+		}
+		return DeleteWorkflowAndChildren(c, s.client, wi.delEv, wi.waitGone)
+	}); err != nil {
+		return err
+	}
+
+	// Phase C (serial, in-memory state updates and logging).
+	for _, wi := range workItems {
+		delEv := wi.delEv
+		if wi.isT0 {
+			if s.out != nil {
+				chunkSuffix := ""
+				if len(wi.initNames) > 1 {
+					chunkSuffix = fmt.Sprintf(" (+%d chunk(s))", len(wi.initNames)-1)
+				}
+				fmt.Fprintf(
+					s.out,
+					"  - [t=%.2fs wall / +%.2fs] Deleted t0 initial Workload '%s/%s'%s\n",
+					wallElapsed, delEv.RawOffsetSec, delEv.Namespace, wi.initNames[0], chunkSuffix,
+				)
+			}
+			continue
+		}
+		incKey := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}
+		delete(s.submittedNonCancelled, [2]string{delEv.Namespace, delEv.AppliedName})
+		delete(s.submittedBatchRecords, wi.logicalIncKey)
+
+		if !wi.alreadyFinished && !s.initialDepIncKeys[incKey] {
+			if !s.cancelledLogicalWLs[wi.logicalIncKey] {
+				s.cancelledLogicalWLs[wi.logicalIncKey] = true
+				s.cancelledWorkflowCount++
+				if delEv.ObjectKind != "Deployment" && delEv.ManifestKind != "Deployment" {
+					s.finiteBatchCancelled++
+				}
+				s.cancelledOwnerSpecs = append(s.cancelledOwnerSpecs, cancelledOwnerSpec{
+					Namespace: delEv.Namespace, Kind: wi.delOwnerKind, Name: wi.delOwnerName, PreExistingWLKeys: wi.preExisting,
+				})
+			}
+			for wk := range wi.matchedWLKeys {
+				s.cancelledSchedWLKeys[wk] = true
+			}
+			for wkSeen := range s.everSeenSchedWLKeys {
+				if !s.everFinishedSchedWLs[wkSeen] && !wi.preExisting[wkSeen] && wkSeen[0] == delEv.Namespace && WorkloadNameMatchesOwner(wkSeen[1], wi.delOwnerKind, wi.delOwnerName) {
+					s.cancelledSchedWLKeys[wkSeen] = true
+				}
+			}
+			for wk := range s.cancelledSchedWLKeys {
+				delete(s.everFinishedSchedWLs, wk)
 			}
 		}
 		if s.out != nil {
 			fmt.Fprintf(
 				s.out,
-				"  - [t=%.2fs wall / +%.2fs] Cancelled pending unsubmitted %s '%s/%s' (incarnation=%d, reason=%s)\n",
+				"  - [t=%.2fs wall / +%.2fs] Deleted %s '%s/%s' (incarnation=%d, reason=%s)\n",
 				wallElapsed, delEv.RawOffsetSec, delEv.ObjectKind, delEv.Namespace, delEv.Name, delEv.IncarnationIndex, delEv.DeleteReason,
 			)
 		}
-		return nil
-	}
-
-	preExisting := s.preExistingWLByInc[logicalIncKey]
-	if !isPGMemberDel {
-		delete(s.preExistingWLByInc, logicalIncKey)
-	}
-	delKind := delEv.ManifestKind
-	if delKind == "" {
-		delKind = delEv.ObjectKind
-	}
-	delOwnerKind, delOwnerName := delKind, delEv.AppliedName
-	if isPGMemberDel {
-		delOwnerKind, delOwnerName = "PodGroup", logicalIncKey.Name
-	}
-
-	alreadyFinished := false
-	matchedWLKeys := make(map[[2]string]bool)
-	var reusableRawWLs []*kueuev1beta2.Workload
-	if canReuseSnapRawWorkloads(preSnap) {
-		reusableRawWLs = preSnap.RawWorkloads
-	}
-	var nsWLItems []*kueuev1beta2.Workload
-	if reusableRawWLs != nil {
-		for _, w := range reusableRawWLs {
-			if w == nil {
-				continue
-			}
-			wNS := w.Namespace
-			if wNS == "" {
-				wNS = schema.DefaultNamespace
-			}
-			if wNS == delEv.Namespace {
-				nsWLItems = append(nsWLItems, w)
-			}
-		}
-	} else if wc := s.mgr.WatchCache(); wc != nil && wc.IsHealthy() {
-		if items, wErr := wc.ListWorkloads(delEv.Namespace); wErr == nil {
-			nsWLItems = items
-		}
-	} else if s.client != nil && s.client.Kueue() != nil {
-		wlList, listErr := s.client.Kueue().KueueV1beta2().Workloads(delEv.Namespace).List(ensureContext(ctx), metav1.ListOptions{})
-		if listErr != nil {
-			if s.out != nil {
-				fmt.Fprintf(s.out, "  ! [warn] failed listing Workloads in '%s' before delete: %v\n", delEv.Namespace, listErr)
-			}
-		} else if wlList != nil {
-			nsWLItems = make([]*kueuev1beta2.Workload, len(wlList.Items))
-			for i := range wlList.Items {
-				nsWLItems[i] = &wlList.Items[i]
-			}
-		}
-	}
-
-	for _, wlIt := range nsWLItems {
-		if wlIt == nil {
-			continue
-		}
-		wlN := wlIt.Name
-		wlKey := [2]string{delEv.Namespace, wlN}
-		if wlN != "" && (preExisting[wlKey] || s.initialWLKeys[wlKey]) {
-			continue
-		}
-		ownerHit := hasOwnerRef(wlIt.OwnerReferences, "", delEv.AppliedName)
-		if ownerHit || (wlN != "" && (wlN == delOwnerName || WorkloadNameMatchesOwner(wlN, delOwnerKind, delOwnerName))) {
-			if wlN != "" && !s.initialWLKeys[wlKey] {
-				matchedWLKeys[wlKey] = true
-			}
-			if schema.HasMetaConditionTrue(wlIt.Status.Conditions, kueuev1beta2.WorkloadFinished) {
-				alreadyFinished = true
-				if wlN != "" && !s.initialWLKeys[wlKey] {
-					s.everFinishedSchedWLs[wlKey] = true
-				}
-				break
-			}
-		}
-	}
-	if !alreadyFinished {
-		for wkFin := range s.everFinishedSchedWLs {
-			if !preExisting[wkFin] && wkFin[0] == delEv.Namespace && WorkloadNameMatchesOwner(wkFin[1], delOwnerKind, delOwnerName) {
-				alreadyFinished = true
-				break
-			}
-		}
-	}
-
-	if delEv.ObjectKind == "Deployment" || delEv.ManifestKind == "Deployment" {
-		depDelKey := [2]string{delEv.Namespace, delEv.AppliedName}
-		s.syncServingWorkloads(ctx, &depDelKey, reusableRawWLs, []string{delEv.Namespace})
-		delete(s.activeDeploymentReplicas, depDelKey)
-		delete(s.deploymentPausedState, depDelKey)
-		delete(s.deferredPausedUpgrade, depDelKey)
-		delete(s.expectedCleanRetirements, depDelKey)
-		delete(s.retireEligibleWLs, depDelKey)
-		delete(s.upgradeActiveDeps, depDelKey)
-	}
-
-	hasFutureSameName := hasFutureSameNameCreate(s.evHeap.Items(), delEv.Namespace, delEv.AppliedName)
-	if err := DeleteWorkflowAndChildren(ctx, s.client, delEv, delEv.DeleteReason == "before_recreate" || hasFutureSameName); err != nil {
-		return err
-	}
-	delete(s.submittedNonCancelled, [2]string{delEv.Namespace, delEv.AppliedName})
-	delete(s.submittedBatchRecords, logicalIncKey)
-
-	if !alreadyFinished && !s.initialDepIncKeys[incKey] {
-		if !s.cancelledLogicalWLs[logicalIncKey] {
-			s.cancelledLogicalWLs[logicalIncKey] = true
-			s.cancelledWorkflowCount++
-			if delEv.ObjectKind != "Deployment" && delEv.ManifestKind != "Deployment" {
-				s.finiteBatchCancelled++
-			}
-			s.cancelledOwnerSpecs = append(s.cancelledOwnerSpecs, cancelledOwnerSpec{
-				Namespace: delEv.Namespace, Kind: delOwnerKind, Name: delOwnerName, PreExistingWLKeys: preExisting,
-			})
-		}
-		for wk := range matchedWLKeys {
-			s.cancelledSchedWLKeys[wk] = true
-		}
-		for wkSeen := range s.everSeenSchedWLKeys {
-			if !s.everFinishedSchedWLs[wkSeen] && !preExisting[wkSeen] && wkSeen[0] == delEv.Namespace && WorkloadNameMatchesOwner(wkSeen[1], delOwnerKind, delOwnerName) {
-				s.cancelledSchedWLKeys[wkSeen] = true
-			}
-		}
-		for wk := range s.cancelledSchedWLKeys {
-			delete(s.everFinishedSchedWLs, wk)
-		}
-	}
-	if s.out != nil {
-		fmt.Fprintf(
-			s.out,
-			"  - [t=%.2fs wall / +%.2fs] Deleted %s '%s/%s' (incarnation=%d, reason=%s)\n",
-			wallElapsed, delEv.RawOffsetSec, delEv.ObjectKind, delEv.Namespace, delEv.Name, delEv.IncarnationIndex, delEv.DeleteReason,
-		)
 	}
 	return nil
 }
