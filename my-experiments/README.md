@@ -1,6 +1,6 @@
 # `kueue-optimizer` Experiments Workspace (`my-experiments/`)
 
-This directory is the default location for staging **all Kueue scheduler, admission control, topology packing, and cluster policy experiments** evaluated inside isolated **`kueue-optimizer` chambers** — preserving **positive, mixed, conditional, and negative ("what didn't work") results** so any engineer or agent can inspect, critically evaluate, and deterministically re-run any experiment from scratch.
+This directory is the default location for staging **all Kueue scheduler, admission control, topology packing, and cluster policy experiments** evaluated inside isolated **`kueue-optimizer` chambers** — preserving **positive, mixed, conditional, and negative ("what didn't work") results** so any engineer or agent can inspect, critically evaluate, and re-run any experiment from scratch, with results that are reproducible within run-to-run variance.
 
 > **Gitignore Protection (Private Data Safety):** Everything inside `my-experiments/` (including all `<YYYYMMDD>-<short-kebab-slug>/` experiment folders, subdirectories, logs, confidential `--dictionary-file` mappings, and dotfiles) is **ignored by Git** via the root [`.gitignore`](../.gitignore) except `README.md`, `AGENTS.md`, and `_template/`. Do not force-add (`git add -f`) private experiments, and do not record confidential cluster names or metrics in this tracked `README.md` (use a local gitignored `my-experiments/CATALOG.md` for a personal index).
 
