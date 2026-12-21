@@ -187,6 +187,13 @@ metadata:
   name: kueue-mutating-webhook-configuration
 webhooks:
 - name: mpod.kb.io
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values:
+      - kube-system
+      - kueue-system
   clientConfig:
     service:
       port: 443
@@ -217,6 +224,8 @@ webhooks:
 	bootRaw, _ := os.ReadFile(outBoot)
 	if !strings.Contains(string(bootRaw), "externalName: kwok-kueue") ||
 		!strings.Contains(string(bootRaw), initialPodLabelKey) ||
+		!strings.Contains(string(bootRaw), schema.ChamberInfraNamespace) ||
+		!strings.Contains(string(bootRaw), "kueue.x-k8s.io/exclude") ||
 		!strings.Contains(string(bootRaw), "kueue-metrics-reader") {
 		t.Errorf("bootstrap output missing expected transforms:\n%s", bootRaw)
 	}

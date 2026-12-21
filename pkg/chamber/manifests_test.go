@@ -15,6 +15,7 @@
 package chamber
 
 import (
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -658,6 +659,11 @@ func TestFeatureGateTablesSyncedWithKueueV021(t *testing.T) {
 			t.Errorf("KueueFeatureGateDependencies[%q] = %v, want %v", k, gotP, wantP)
 		}
 	}
+	for gate := range KueueFeatureGateRequiredCRDs {
+		if !KnownKueueFeatureGates[gate] {
+			t.Errorf("KueueFeatureGateRequiredCRDs contains unknown gate %q", gate)
+		}
+	}
 }
 
 func TestRenderKueueControllerConfigDisablesGatesWithMissingCRDs(t *testing.T) {
@@ -741,5 +747,42 @@ metadata:
 		if !gotFGFull[g] {
 			t.Errorf("expected gate %q to remain true when required CRDs are bundled, got %v (warns=%v)", g, gotFGFull, warnsFull)
 		}
+	}
+
+	partialDQOCRDs := minimalCRDs + `---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dynamicquotaorchestrators.kueue.x-k8s.io
+`
+	partialBase := writeStage(partialDQOCRDs)
+	_, gotFGPartial, warnsPartial, err := RenderKueueControllerConfig(partialBase, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DynamicQuotaOrchestration": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderKueueControllerConfig(partial DQO CRDs): %v", err)
+	}
+	if val, present := gotFGPartial["DynamicQuotaOrchestration"]; !present || val {
+		t.Errorf("expected DynamicQuotaOrchestration disabled when capacityproviders CRD is missing, got present=%v val=%v", present, val)
+	}
+	if !strings.Contains(strings.Join(warnsPartial, "\n"), "capacityproviders.kueue.x-k8s.io") {
+		t.Errorf("expected warning mentioning capacityproviders.kueue.x-k8s.io, got %v", warnsPartial)
+	}
+
+	_, _, _, gotStripped, strictErr := RenderKueueControllerConfigDetailed(partialBase, RenderKueueControllerConfigOptions{
+		SetFeatureGates:    true,
+		StrictFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DynamicQuotaOrchestration": true,
+		},
+	})
+	if !errors.Is(strictErr, ErrStrictFeatureGateRejected) {
+		t.Errorf("expected ErrStrictFeatureGateRejected when required CRD is missing under StrictFeatureGates, got %v", strictErr)
+	}
+	if len(gotStripped) == 0 || !strings.Contains(gotStripped[0], "capacityproviders.kueue.x-k8s.io") {
+		t.Errorf("expected stripped summary mentioning missing capacityproviders CRD, got %v", gotStripped)
 	}
 }

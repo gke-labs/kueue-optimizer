@@ -616,7 +616,7 @@ var KueueFeatureGateRequiredCRDs = map[string][]string{
 	"CapacityBufferACC":             {"capacitybufferconfigs.kueue.x-k8s.io"},
 	"ConfigurablePreemptions":       {"preemptionconfigs.kueue.x-k8s.io"},
 	"ConfigurablePreemptionLimits":  {"preemptionlimits.kueue.x-k8s.io"},
-	"DynamicQuotaOrchestration":     {"dynamicquotaorchestrators.kueue.x-k8s.io"},
+	"DynamicQuotaOrchestration":     {"dynamicquotaorchestrators.kueue.x-k8s.io", "capacityproviders.kueue.x-k8s.io"},
 	"DQOLocalCapacityProvider":      {"capacityproviders.kueue.x-k8s.io"},
 	"DQOMultiKueueCapacityProvider": {"multikueuecapacityproviderconfigs.kueue.x-k8s.io"},
 }

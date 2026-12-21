@@ -62,7 +62,7 @@ func transformCRD(doc *unstructured.Unstructured, caBundle string) {
 	StripDescriptions(spec["versions"])
 }
 
-func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle string, addInitialPodSelector bool) {
+func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle string, isKueue bool) {
 	if doc == nil || doc.Object == nil {
 		return
 	}
@@ -71,7 +71,43 @@ func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle stri
 	rawWebhooks, _, _ := unstructured.NestedFieldNoCopy(doc.Object, "webhooks")
 	for _, wh := range schema.SliceOfMaps(rawWebhooks) {
 		RewriteWebhookClientConfig(schema.EnsureMap(wh, "clientConfig"), caBundle, 9443)
-		if addInitialPodSelector && kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
+		if isKueue {
+			if nsSel := schema.AsMap(wh["namespaceSelector"]); nsSel != nil {
+				nsExprs := schema.AsSlice(nsSel["matchExpressions"])
+				hasExclLabel := false
+				for _, ex := range schema.SliceOfMaps(nsExprs) {
+					key := schema.AsString(ex["key"])
+					op := schema.AsString(ex["operator"])
+					if key == "kubernetes.io/metadata.name" && op == string(metav1.LabelSelectorOpNotIn) {
+						vals := schema.AsSlice(ex["values"])
+						hasInfra := false
+						for _, v := range vals {
+							if schema.AsString(v) == schema.ChamberInfraNamespace {
+								hasInfra = true
+								break
+							}
+						}
+						if !hasInfra {
+							ex["values"] = append(vals, schema.ChamberInfraNamespace)
+						}
+					}
+					if key == "kueue.x-k8s.io/exclude" && op == string(metav1.LabelSelectorOpNotIn) {
+						hasExclLabel = true
+					}
+				}
+				if !hasExclLabel {
+					reqMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&metav1.LabelSelectorRequirement{
+						Key:      "kueue.x-k8s.io/exclude",
+						Operator: metav1.LabelSelectorOpNotIn,
+						Values:   []string{"true"},
+					})
+					if err == nil {
+						nsSel["matchExpressions"] = append(nsExprs, reqMap)
+					}
+				}
+			}
+		}
+		if isKueue && kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
 			objSel := schema.EnsureMap(wh, "objectSelector")
 			exprs := schema.AsSlice(objSel["matchExpressions"])
 			hasExcl := false

@@ -456,13 +456,12 @@ spec:
                               type: string
                           type: object
                         mode:
+                          default: TryPreferredFlavors
                           enum:
                             - TryPreferredFlavors
                             - RetainFirstAdmission
                           maxLength: 253
                           type: string
-                      required:
-                        - mode
                       type: object
                   required:
                     - migration
@@ -695,6 +694,9 @@ spec:
                   x-kubernetes-list-type: map
                 effectiveQuotas:
                   properties:
+                    expirationTime:
+                      format: date-time
+                      type: string
                     orchestratorRef:
                       properties:
                         apiGroup:
@@ -1025,8 +1027,51 @@ spec:
               type: object
             status:
               properties:
+                conditions:
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
                 effectiveQuotas:
                   properties:
+                    expirationTime:
+                      format: date-time
+                      type: string
                     orchestratorRef:
                       properties:
                         apiGroup:
@@ -1781,7 +1826,7 @@ spec:
                   items:
                     maxLength: 256
                     type: string
-                  maxItems: 20
+                  maxItems: 50
                   minItems: 1
                   type: array
                   x-kubernetes-list-type: atomic
@@ -1847,6 +1892,7 @@ spec:
                         items:
                           properties:
                             clusterQueueSelector:
+                              default: {}
                               properties:
                                 matchExpressions:
                                   items:
@@ -1873,6 +1919,7 @@ spec:
                               type: object
                               x-kubernetes-map-type: atomic
                             labelSelector:
+                              default: {}
                               properties:
                                 matchExpressions:
                                   items:
@@ -2120,6 +2167,7 @@ spec:
                                 rule: '(self.group == ''kueue.x-k8s.io'') ? self.kind == ''WorkloadPriorityClass'' : true'
                         type: object
                       preemptorSelector:
+                        default: {}
                         properties:
                           matchExpressions:
                             items:
@@ -2226,6 +2274,7 @@ spec:
                   minimum: 0
                   type: integer
                 preempteeClusterQueueSelector:
+                  default: {}
                   properties:
                     matchExpressions:
                       items:
@@ -2252,6 +2301,7 @@ spec:
                   type: object
                   x-kubernetes-map-type: atomic
                 preemptorClusterQueueSelector:
+                  default: {}
                   properties:
                     matchExpressions:
                       items:
@@ -2410,14 +2460,17 @@ spec:
                     backoffBaseSeconds:
                       default: 60
                       format: int32
+                      minimum: 0
                       type: integer
                     backoffLimitCount:
                       default: 3
                       format: int32
+                      minimum: 0
                       type: integer
                     backoffMaxSeconds:
                       default: 1800
                       format: int32
+                      minimum: 0
                       type: integer
                   type: object
               required:
