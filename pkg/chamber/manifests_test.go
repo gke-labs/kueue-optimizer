@@ -16,10 +16,6 @@ package chamber
 
 import (
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -621,18 +617,20 @@ internalCertManagement:
 	}
 }
 
-func TestFeatureGateTablesSyncedWithKueueV021(t *testing.T) {
+func TestFeatureGateTablesAndSourceDiscovery(t *testing.T) {
 	cleaned, _ := SanitizeKueueFeatureGates(map[string]bool{
-		"AssignQueueLabelsForPods":                   false,
-		"RemoveFinalizersWithStrictPatch":            false,
-		"TASHandleOverlappingFlavors":                false,
-		"TASProfileMixed":                            false,
-		"MultiKueueManagerQuotaAutomation":           true,
-		"TASReplaceNodeDueToNotReadyOverFixedTime":   true,
-		"DeferRayServiceFinalizationForRedisCleanup": true,
-		"DisableWaitForPodsReady":                    true,
-		"DQOLocalCapacityProvider":                   true,
-		"AllowAddingPodTemplateTolerations":          false,
+		"AssignQueueLabelsForPods":                     false,
+		"RemoveFinalizersWithStrictPatch":              false,
+		"TASHandleOverlappingFlavors":                  false,
+		"TASProfileMixed":                              false,
+		"MultiKueueManagerQuotaAutomation":             true,
+		"TASReplaceNodeDueToNotReadyOverFixedTime":     true,
+		"DeferRayServiceFinalizationForRedisCleanup":   true,
+		"DisableWaitForPodsReady":                      true,
+		"DQOLocalCapacityProvider":                     true,
+		"AllowAddingPodTemplateTolerations":            false,
+		"JobsWatchWorkloadPriorityClasses":             true,
+		"ValidateEffectiveRequestsOnPodTemplateUpdate": true,
 	}, "", false)
 
 	for _, dropped := range []string{
@@ -657,80 +655,61 @@ func TestFeatureGateTablesSyncedWithKueueV021(t *testing.T) {
 	if v, ok := cleaned["AllowAddingPodTemplateTolerations"]; !ok || v {
 		t.Errorf("expected AllowAddingPodTemplateTolerations=false preserved, got (%v, %v)", v, ok)
 	}
-
-	// Verify exact parity with the pinned sigs.k8s.io/kueue module's kube_features.go.
-	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/kueue")
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	out, err := cmd.Output()
-	if err != nil {
-		t.Skipf("skipping module parity check (go list sigs.k8s.io/kueue failed: %v)", err)
-	}
-	kueueDir := strings.TrimSpace(string(out))
-	disc, ok := DiscoverKueueFeatureGatesFromSource(kueueDir)
-	if !ok {
-		t.Fatalf("DiscoverKueueFeatureGatesFromSource(%q) returned ok=false", kueueDir)
-	}
-	if !maps.Equal(KnownKueueFeatureGates, disc.Known) {
-		t.Errorf("KnownKueueFeatureGates drifted from sigs.k8s.io/kueue (got %d, want %d)", len(KnownKueueFeatureGates), len(disc.Known))
-	}
-	if !maps.Equal(LockedGAKueueFeatureGates, disc.Locked) {
-		t.Errorf("LockedGAKueueFeatureGates drifted from sigs.k8s.io/kueue: got=%v want=%v", LockedGAKueueFeatureGates, disc.Locked)
-	}
-	wantDep := maps.Clone(disc.Deprecated)
-	delete(wantDep, "DisableWaitForPodsReady")
-	if !maps.Equal(DeprecatedKueueFeatureGates, wantDep) {
-		t.Errorf("DeprecatedKueueFeatureGates drifted from sigs.k8s.io/kueue: got=%v want=%v", DeprecatedKueueFeatureGates, wantDep)
-	}
-	wantDefOff := maps.Clone(disc.DefaultOff)
-	wantDefOff["DisableWaitForPodsReady"] = true
-	if !maps.Equal(DefaultOffKueueFeatureGates, wantDefOff) {
-		t.Errorf("DefaultOffKueueFeatureGates drifted from sigs.k8s.io/kueue (got %d, want %d)", len(DefaultOffKueueFeatureGates), len(wantDefOff))
-	}
-
-	// Verify KueueFeatureGateDependencies matches defaultFeatureGateDependencies.
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filepath.Join(kueueDir, "pkg", "features", "kube_features.go"), nil, 0)
-	if err != nil {
-		t.Fatalf("parse kube_features.go: %v", err)
-	}
-	wantDeps := make(map[string][]string)
-	for _, decl := range file.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.VAR {
-			continue
+	for _, kept := range []string{
+		"JobsWatchWorkloadPriorityClasses",
+		"ValidateEffectiveRequestsOnPodTemplateUpdate",
+	} {
+		if !cleaned[kept] {
+			t.Errorf("expected feature gate %q=true preserved, got %v", kept, cleaned)
 		}
-		for _, spec := range gd.Specs {
-			vs, ok := spec.(*ast.ValueSpec)
-			if !ok {
-				continue
+	}
+
+	// Verify internal consistency of the static fallback tables.
+	checkTableInvariants := func(label string, known, locked, deprecated, defaultOff map[string]bool) {
+		t.Helper()
+		for g := range locked {
+			if !known[g] {
+				t.Errorf("%s: Locked gate %q missing from Known", label, g)
 			}
-			for i, name := range vs.Names {
-				if name.Name != "defaultFeatureGateDependencies" || i >= len(vs.Values) {
-					continue
-				}
-				cl := vs.Values[i].(*ast.CompositeLit)
-				for _, elt := range cl.Elts {
-					kv := elt.(*ast.KeyValueExpr)
-					child := kv.Key.(*ast.Ident).Name
-					plist := kv.Value.(*ast.CompositeLit)
-					parents := make([]string, 0, len(plist.Elts))
-					for _, pe := range plist.Elts {
-						parents = append(parents, pe.(*ast.Ident).Name)
-					}
-					slices.Sort(parents)
-					wantDeps[child] = parents
-				}
+			if _, ok := deprecated[g]; ok {
+				t.Errorf("%s: gate %q present in both Locked and Deprecated", label, g)
+			}
+			if defaultOff[g] {
+				t.Errorf("%s: gate %q present in both Locked and DefaultOff", label, g)
+			}
+		}
+		for g := range deprecated {
+			if !known[g] {
+				t.Errorf("%s: Deprecated gate %q missing from Known", label, g)
+			}
+			if defaultOff[g] {
+				t.Errorf("%s: gate %q present in both Deprecated and DefaultOff", label, g)
+			}
+		}
+		for g := range defaultOff {
+			if !known[g] {
+				t.Errorf("%s: DefaultOff gate %q missing from Known", label, g)
 			}
 		}
 	}
-	if len(KueueFeatureGateDependencies) != len(wantDeps) {
-		t.Errorf("KueueFeatureGateDependencies len = %d, want %d", len(KueueFeatureGateDependencies), len(wantDeps))
+	checkTableInvariants("static", KnownKueueFeatureGates, LockedGAKueueFeatureGates, DeprecatedKueueFeatureGates, DefaultOffKueueFeatureGates)
+	if !DefaultOffKueueFeatureGates["DisableWaitForPodsReady"] {
+		t.Errorf("expected DisableWaitForPodsReady in DefaultOffKueueFeatureGates")
 	}
-	for k, wantP := range wantDeps {
-		gotP := slices.Clone(KueueFeatureGateDependencies[k])
-		slices.Sort(gotP)
-		if !slices.Equal(gotP, wantP) {
-			t.Errorf("KueueFeatureGateDependencies[%q] = %v, want %v", k, gotP, wantP)
+	if _, ok := DeprecatedKueueFeatureGates["DisableWaitForPodsReady"]; ok {
+		t.Errorf("DisableWaitForPodsReady must not be in DeprecatedKueueFeatureGates")
+	}
+	for child, parents := range KueueFeatureGateDependencies {
+		if !KnownKueueFeatureGates[child] {
+			t.Errorf("KueueFeatureGateDependencies child %q missing from KnownKueueFeatureGates", child)
+		}
+		for _, p := range parents {
+			if !KnownKueueFeatureGates[p] {
+				t.Errorf("KueueFeatureGateDependencies parent %q (of %q) missing from KnownKueueFeatureGates", p, child)
+			}
+		}
+		if slices.Contains(allFeatureGateAncestors(child), child) {
+			t.Errorf("KueueFeatureGateDependencies contains cycle involving %q", child)
 		}
 	}
 	for gate := range KueueFeatureGateRequiredCRDs {
@@ -738,6 +717,35 @@ func TestFeatureGateTablesSyncedWithKueueV021(t *testing.T) {
 			t.Errorf("KueueFeatureGateRequiredCRDs contains unknown gate %q", gate)
 		}
 	}
+
+	// Verify DiscoverKueueFeatureGatesFromSource cleanly parses the pinned sigs.k8s.io/kueue
+	// module's kube_features.go. Intentionally do NOT assert exact set equality against the
+	// static tables above: Dependabot bumps sigs.k8s.io/kueue in go.mod independently of the
+	// chamber image in deploy/base/kueue.yaml, and maybeRecoverKueueFeatureGates strips any
+	// gate rejected at startup by the deployed Kueue image.
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "sigs.k8s.io/kueue")
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Skipf("skipping module AST discovery check (go list sigs.k8s.io/kueue failed: %v)", err)
+	}
+	kueueDir := strings.TrimSpace(string(out))
+	disc, ok := DiscoverKueueFeatureGatesFromSource(kueueDir)
+	if !ok {
+		t.Fatalf("DiscoverKueueFeatureGatesFromSource(%q) returned ok=false", kueueDir)
+	}
+	if len(disc.Known) < 100 {
+		t.Errorf("DiscoverKueueFeatureGatesFromSource(%q) parsed only %d known gates, want >= 100", kueueDir, len(disc.Known))
+	}
+	if len(disc.DefaultOff) == 0 {
+		t.Errorf("DiscoverKueueFeatureGatesFromSource(%q) parsed 0 default-off gates", kueueDir)
+	}
+	for _, coreGate := range []string{"TopologyAwareScheduling", "MultiKueue", "AdmissionFairSharing", "PartialAdmission"} {
+		if !disc.Known[coreGate] {
+			t.Errorf("DiscoverKueueFeatureGatesFromSource(%q) missing core gate %q", kueueDir, coreGate)
+		}
+	}
+	checkTableInvariants("discovered", disc.Known, disc.Locked, disc.Deprecated, disc.DefaultOff)
 }
 
 func TestRenderKueueControllerConfigDisablesGatesWithMissingCRDs(t *testing.T) {
