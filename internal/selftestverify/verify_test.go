@@ -522,3 +522,48 @@ func TestVerifyMultiKueueAndPairAndResultsDir(t *testing.T) {
 		t.Fatalf("expected 2 pool-isolation failures on bad mk03, got ok=%v failures=%v", resBadMK03.OK(), resBadMK03.Failures)
 	}
 }
+
+func TestVerifyPairMK04MK05TheoreticalMargin(t *testing.T) {
+	tmp := t.TempDir()
+	makeMK := func(p50, p90, avg string) metrics.MultiKueueReport {
+		return metrics.MultiKueueReport{
+			Metadata: metrics.MultiKueueReportMetadata{WorkerCount: 2, JobSetCount: 9},
+			DispatchSummary: metrics.DispatchSummary{
+				WorkerCount: 2, TotalNodes: 8, TotalWorkerFinished: 9, TotalEvicted: 0,
+			},
+			Latencies: metrics.MultiKueueLatencies{
+				ManagerAdmissionWait: [][]string{
+					{"p-standard", p50, p90, p90, avg, "9"},
+				},
+			},
+			ManagerEvictionsSummary: [][]string{{"Manager Total Evictions", "kueue_evicted_workloads_total", "0", ""}},
+		}
+	}
+	aPath := filepath.Join(tmp, "mk04.json")
+	bPath := filepath.Join(tmp, "mk05.json")
+	writeJSONFixture(t, aPath, makeMK("1.2s", "11.8s", "5.45s"))
+	writeJSONFixture(t, bPath, makeMK("1.0s", "11.5s", "2.60s"))
+
+	pair, ok := PairExpectationByID("mk04:mk05")
+	if !ok {
+		t.Fatal("mk04:mk05 pair not found")
+	}
+	res, err := VerifyPair(pair, VerifyInputOptions{MetricsJSONPath: aPath}, VerifyInputOptions{MetricsJSONPath: bPath})
+	if err != nil {
+		t.Fatalf("VerifyPair(mk04:mk05): %v", err)
+	}
+	if !res.OK() {
+		t.Fatalf("expected mk04:mk05 (A=5.45s, B=2.60s, delta=2.85s) to pass, got failures: %v", res.Failures)
+	}
+
+	// Regression: no meaningful BestEffortFIFO relief (delta=0.50s < 1.5s) must fail.
+	bSlowPath := filepath.Join(tmp, "mk05-slow.json")
+	writeJSONFixture(t, bSlowPath, makeMK("1.0s", "11.5s", "4.95s"))
+	resBad, err := VerifyPair(pair, VerifyInputOptions{MetricsJSONPath: aPath}, VerifyInputOptions{MetricsJSONPath: bSlowPath})
+	if err != nil {
+		t.Fatalf("VerifyPair(mk04:mk05 slow): %v", err)
+	}
+	if resBad.OK() {
+		t.Fatal("expected mk04:mk05 with 0.50s delta to fail")
+	}
+}

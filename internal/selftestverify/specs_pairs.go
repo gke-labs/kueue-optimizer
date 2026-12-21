@@ -221,7 +221,9 @@ func PairExpectations() []PairExpectation {
 			IsMultiKueue: true,
 			Description:  "MultiKueue queueing strategy: StrictFIFO HoL (mk04) vs. BestEffortFIFO mixed APIs (mk05)",
 			Deltas: []PairDeltaCheck{
-				{Kind: "wait_avg_a_minus_b", Priority: "p-standard", Range: AtLeast(3.0), Desc: "BestEffortFIFO lowers manager AVG wait by >= 3s vs StrictFIFO"},
+				// Exact theoretical AVG wait delta: only 2 of 9 workloads (q-small-bf-00/01 at t=2s)
+				// backfill ahead of Wave 1 completion (t=12s), yielding 2*(12-2)/9 = 2.22s ideal savings.
+				{Kind: "wait_avg_a_minus_b", Priority: "p-standard", Range: AtLeast(1.5), Desc: "BestEffortFIFO lowers manager AVG wait by >= 1.5s vs StrictFIFO"},
 			},
 		},
 		{
