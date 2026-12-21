@@ -4,13 +4,13 @@ go 1.27.3
 
 require (
 	github.com/ray-project/kuberay/ray-operator v1.8.0
-	k8s.io/api v0.37.3
-	k8s.io/apimachinery v0.37.3
-	k8s.io/client-go v0.37.3
-	k8s.io/component-helpers v0.37.3
+	k8s.io/api v0.37.4
+	k8s.io/apimachinery v0.37.4
+	k8s.io/client-go v0.37.4
+	k8s.io/component-helpers v0.37.4
 	k8s.io/utils v0.0.0-20260707023825-cf1189d6abe3
 	sigs.k8s.io/jobset v0.13.1
-	sigs.k8s.io/kueue v0.21.0
+	sigs.k8s.io/kueue v0.21.1
 	sigs.k8s.io/lws v1.1.0
 	sigs.k8s.io/yaml v1.6.0
 )
