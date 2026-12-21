@@ -228,14 +228,31 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		if !dueStatus && !duePoll {
 			return false, hasActiveWork, nil
 		}
+		pollStart := time.Now()
 		if err := s.observeProgress(ctx); err != nil {
 			return false, hasActiveWork, err
 		}
+		doneAt := time.Now()
+		pollDur := doneAt.Sub(pollStart)
 		if dueStatus {
 			s.printStatus(ctx, "")
-			nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(s.statusIntervalSec*float64(time.Second)))
+			statusStep := time.Duration(s.statusIntervalSec * float64(time.Second))
+			nextStatusAt = advanceScheduleDeadline(nextStatusAt, doneAt, statusStep)
+			if !allowCompletionExit {
+				minNextStatus := doneAt.Add(max(statusStep, pollDur))
+				if nextStatusAt.Before(minNextStatus) {
+					nextStatusAt = minNextStatus
+				}
+			}
 		}
-		nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
+		pollStep := time.Duration(s.pollIntervalSec * float64(time.Second))
+		nextPollAt = advanceScheduleDeadline(nextPollAt, doneAt, pollStep)
+		if !allowCompletionExit {
+			minNextPoll := doneAt.Add(max(pollStep, pollDur))
+			if nextPollAt.Before(minNextPoll) {
+				nextPollAt = minNextPoll
+			}
+		}
 
 		if allowCompletionExit && allSubmitted && !s.hasInFlightOutages() && !s.hasOnlineDeferredDeletes() &&
 			(!s.waitForCompletion || (s.infraHeap.Len() == 0 && s.allWorkloadsFinished())) {

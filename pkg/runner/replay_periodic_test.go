@@ -231,7 +231,7 @@ func TestReplayPeriodicStatusAndT0ResubmitRunDuringBacklog(t *testing.T) {
 	if rAt := resubmittedAt.Load(); rAt < 0 || rAt >= totalDels {
 		t.Fatalf("expected evicted t0 workload resubmitted during backlog (0..%d), got at delete count %d", totalDels-1, rAt)
 	}
-	if lines := strings.Count(outBuf.String(), "[t="); lines < 2 {
+	if lines := strings.Count(outBuf.String(), "| submitted="); lines < 2 {
 		t.Fatalf("expected multiple status lines printed during backlog, got %d:\n%s", lines, outBuf.String())
 	}
 }
@@ -297,8 +297,85 @@ func TestMultiKueuePeriodicObserveRunsDuringBacklog(t *testing.T) {
 	mu.Lock()
 	outStr := outBuf.String()
 	mu.Unlock()
-	if got := strings.Count(outStr, "[t="); got < 2 {
+	if got := strings.Count(outStr, "| Mgr adm="); got < 2 {
 		t.Fatalf("expected periodic status lines during MultiKueue backlog, got %d:\n%s", got, outStr)
+	}
+}
+
+func TestReplaySlowPollDoesNotStarveBacklogDispatch(t *testing.T) {
+	var deletedWorkloads atomic.Int32
+	var workloadListCount atomic.Int32
+
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job"}`))
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/workloads/"):
+			deletedWorkloads.Add(1)
+			time.Sleep(15 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/workloads"):
+			workloadListCount.Add(1)
+			// Poll slower than StatusIntervalSec (50ms) to ensure backlog dispatch is not starved.
+			time.Sleep(120 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(&kueuev1beta2.WorkloadList{
+				Items: []kueuev1beta2.Workload{{
+					ObjectMeta: metav1.ObjectMeta{Name: "t0-wl", Namespace: "default"},
+					Status: kueuev1beta2.WorkloadStatus{
+						Conditions: []metav1.Condition{{
+							Type:   kueuev1beta2.WorkloadAdmitted,
+							Status: metav1.ConditionTrue,
+						}},
+					},
+				}},
+			})
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	})
+
+	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-slow-poll",
+		ChamberClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager: %v", err)
+	}
+	defer mgr.Close()
+
+	const totalDels = 16
+	dels := make([]ScheduledWorkflowDeletion, 0, totalDels)
+	for i := range totalDels {
+		d := makeJobScheduledDeletion(i+1, fmt.Sprintf("slow-wl-%d", i), -float64(totalDels-i))
+		d.InitialWorkloadName = fmt.Sprintf("init-wl-%d", i)
+		dels = append(dels, d)
+	}
+	resubItem := makeJobScheduledWorkflow(999, "resub-t0", 0)
+	var outBuf bytes.Buffer
+
+	_, err = RunScenarioReplay(context.Background(), mgr, &ScenarioBundle{
+		WorkloadNamespaces:         []string{"default"},
+		ScheduledWorkflowDeletions: dels,
+		InitialWorkloads: []InitialWorkloadPodGroup{{
+			Namespace:    "default",
+			WorkloadName: "t0-wl",
+			ResubmitItem: &resubItem,
+		}},
+	}, ReplayOptions{
+		Speedup:           1,
+		StatusIntervalSec: 0.05,
+		WaitForCompletion: false,
+		Out:               &outBuf,
+	})
+	if err != nil {
+		t.Fatalf("RunScenarioReplay: %v", err)
+	}
+	if got := deletedWorkloads.Load(); got != totalDels {
+		t.Fatalf("deletedWorkloads = %d, want %d", got, totalDels)
+	}
+	if got := workloadListCount.Load(); got >= 8 {
+		t.Fatalf("expected slow poll cooldown to avoid polling every iteration (workloadListCount=%d, want < 8)", got)
 	}
 }
 

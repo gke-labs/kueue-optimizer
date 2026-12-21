@@ -419,17 +419,34 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		if !dueStatus && !duePoll {
 			return false, nil
 		}
+		pollStart := time.Now()
 		snap, err := s.pollCluster(ctx, now)
 		if err != nil {
 			return false, err
 		}
+		doneAt := time.Now()
+		pollDur := doneAt.Sub(pollStart)
 		statusPrinted := false
 		if dueStatus {
-			s.printStatusLine(snap, now, "")
+			s.printStatusLine(snap, doneAt, "")
 			statusPrinted = true
-			nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(effStatusInterval*float64(time.Second)))
+			statusStep := time.Duration(effStatusInterval * float64(time.Second))
+			nextStatusAt = advanceScheduleDeadline(nextStatusAt, doneAt, statusStep)
+			if !allowCompletionExit {
+				minNextStatus := doneAt.Add(max(statusStep, pollDur))
+				if nextStatusAt.Before(minNextStatus) {
+					nextStatusAt = minNextStatus
+				}
+			}
 		}
-		nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
+		pollStep := time.Duration(s.pollIntervalSec * float64(time.Second))
+		nextPollAt = advanceScheduleDeadline(nextPollAt, doneAt, pollStep)
+		if !allowCompletionExit {
+			minNextPoll := doneAt.Add(max(pollStep, pollDur))
+			if nextPollAt.Before(minNextPoll) {
+				nextPollAt = minNextPoll
+			}
+		}
 
 		if !allowCompletionExit || s.evHeap.Len() != 0 || s.updHeap.Len() != 0 || s.delHeap.Len() != 0 {
 			return false, nil
