@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 
 	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
@@ -61,7 +62,7 @@ func transformCRD(doc *unstructured.Unstructured, caBundle string) {
 	StripDescriptions(spec["versions"])
 }
 
-func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle string, addInitialPodSelector bool) {
+func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle string, isKueue bool) {
 	if doc == nil || doc.Object == nil {
 		return
 	}
@@ -70,7 +71,43 @@ func transformWebhookConfiguration(doc *unstructured.Unstructured, caBundle stri
 	rawWebhooks, _, _ := unstructured.NestedFieldNoCopy(doc.Object, "webhooks")
 	for _, wh := range schema.SliceOfMaps(rawWebhooks) {
 		RewriteWebhookClientConfig(schema.EnsureMap(wh, "clientConfig"), caBundle, 9443)
-		if addInitialPodSelector && kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
+		if isKueue {
+			if nsSel := schema.AsMap(wh["namespaceSelector"]); nsSel != nil {
+				nsExprs := schema.AsSlice(nsSel["matchExpressions"])
+				hasExclLabel := false
+				for _, ex := range schema.SliceOfMaps(nsExprs) {
+					key := schema.AsString(ex["key"])
+					op := schema.AsString(ex["operator"])
+					if key == "kubernetes.io/metadata.name" && op == string(metav1.LabelSelectorOpNotIn) {
+						vals := schema.AsSlice(ex["values"])
+						hasInfra := false
+						for _, v := range vals {
+							if schema.AsString(v) == schema.ChamberInfraNamespace {
+								hasInfra = true
+								break
+							}
+						}
+						if !hasInfra {
+							ex["values"] = append(vals, schema.ChamberInfraNamespace)
+						}
+					}
+					if key == "kueue.x-k8s.io/exclude" && op == string(metav1.LabelSelectorOpNotIn) {
+						hasExclLabel = true
+					}
+				}
+				if !hasExclLabel {
+					reqMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&metav1.LabelSelectorRequirement{
+						Key:      "kueue.x-k8s.io/exclude",
+						Operator: metav1.LabelSelectorOpNotIn,
+						Values:   []string{"true"},
+					})
+					if err == nil {
+						nsSel["matchExpressions"] = append(nsExprs, reqMap)
+					}
+				}
+			}
+		}
+		if isKueue && kind == "MutatingWebhookConfiguration" && schema.AsString(wh["name"]) == "mpod.kb.io" {
 			objSel := schema.EnsureMap(wh, "objectSelector")
 			exprs := schema.AsSlice(objSel["matchExpressions"])
 			hasExcl := false
@@ -225,6 +262,7 @@ func TransformKueue(opts TransformKueueOptions) error {
 	}
 
 	var otherCRDs []*unstructured.Unstructured
+	seenCRDs := make(map[string]bool)
 	var workloadsCRD *unstructured.Unstructured
 	var bootstrapDocs []*unstructured.Unstructured
 	var managerConfigStr string
@@ -272,8 +310,11 @@ func TransformKueue(opts TransformKueueOptions) error {
 		case kind == "CustomResourceDefinition" && apiVersion == "apiextensions.k8s.io/v1":
 			transformCRD(doc, opts.CABundle)
 			if name == "workloads.kueue.x-k8s.io" {
-				workloadsCRD = doc
-			} else {
+				if workloadsCRD == nil {
+					workloadsCRD = doc
+				}
+			} else if !seenCRDs[name] {
+				seenCRDs[name] = true
 				otherCRDs = append(otherCRDs, doc)
 			}
 
@@ -320,6 +361,9 @@ func TransformKueue(opts TransformKueueOptions) error {
 	if err := os.WriteFile(opts.OutConfigPath, []byte(managerConfigStr), 0o644); err != nil {
 		return fmt.Errorf("write %q: %w", opts.OutConfigPath, err)
 	}
+	sort.Slice(otherCRDs, func(i, j int) bool {
+		return otherCRDs[i].GetName() < otherCRDs[j].GetName()
+	})
 	if err := writeYAMLDocsFile(opts.OutCRDsPath, otherCRDs, "Kueue CRDs"); err != nil {
 		return err
 	}

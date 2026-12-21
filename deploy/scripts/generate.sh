@@ -128,6 +128,10 @@ run_upstream_manifests render-kwok-nodes \
 echo "==> [3/5] Building and transforming Kueue manifests from ${KUEUE_REPO}..."
 RAW_KUEUE_MANIFEST="${TMP_DIR}/kueue-raw.yaml"
 kubectl --kubeconfig=/dev/null kustomize "${KUEUE_REPO}/config/default" > "${RAW_KUEUE_MANIFEST}"
+if [[ -d "${KUEUE_REPO}/config/components/crd/alpha" ]]; then
+  printf '\n---\n' >> "${RAW_KUEUE_MANIFEST}"
+  kubectl --kubeconfig=/dev/null kustomize "${KUEUE_REPO}/config/components/crd/alpha" >> "${RAW_KUEUE_MANIFEST}"
+fi
 run_upstream_manifests transform-kueue \
   --raw-manifest "${RAW_KUEUE_MANIFEST}" \
   --ca-bundle "${CA_B64}" \

@@ -203,6 +203,25 @@ jobs:
           ./bin/kueue-optimizer verify e2e-ext-st96 \
             --log "${DIAG_DIR}/ext-st96.log"
 
+      - name: Run alpha-CRD feature-gate smoke E2E (DQO + ConfigurablePreemptions on st02)
+        run: |
+          set -euo pipefail
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st02-100pct-full-cluster-saturation \
+            --resource-profile small \
+            --speedup 2 \
+            --kueue-feature-gates DynamicQuotaOrchestration=true,ConfigurablePreemptions=true \
+            --strict-feature-gates \
+            --namespace kueue-optimizer-e2e-alpha-crds \
+            --port 16597 \
+            2>&1 | tee "${DIAG_DIR}/alpha-crds-st02.log"
+
+          if grep -q "required CRD" "${DIAG_DIR}/alpha-crds-st02.log"; then
+            echo "ERROR: alpha-CRD feature gate unexpectedly disabled due to missing CRD" >&2
+            exit 1
+          fi
+
       - name: Collect cluster diagnostics on failure
         if: failure()
         run: |

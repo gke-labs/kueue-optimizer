@@ -15,14 +15,20 @@
 package chamber
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
@@ -36,6 +42,7 @@ var ErrStrictFeatureGateRejected = errors.New("strict feature gate check failed"
 // including which gates were stripped and which violations are fatal under --strict-feature-gates.
 type SanitizeFeatureGatesResult struct {
 	Cleaned          map[string]bool
+	AutoEnabled      map[string]bool
 	Warnings         []string
 	Stripped         []string
 	StrictViolations []string
@@ -529,6 +536,7 @@ func SanitizeKueueFeatureGatesDetailed(
 	}
 
 	cleaned := make(map[string]bool)
+	autoEnabled := make(map[string]bool)
 	var warnings, stripped, strictViolations []string
 
 	for _, rawK := range schema.SortedKeys(featureGates) {
@@ -592,16 +600,154 @@ func SanitizeKueueFeatureGatesDetailed(
 		for _, anc := range ancestors {
 			if _, present := cleaned[anc]; !present && defaultOffGates[anc] && (allowUnknown || knownGates[anc]) {
 				cleaned[anc] = true
+				autoEnabled[anc] = true
 			}
 		}
 	}
 
 	return SanitizeFeatureGatesResult{
 		Cleaned:          cleaned,
+		AutoEnabled:      autoEnabled,
 		Warnings:         warnings,
 		Stripped:         stripped,
 		StrictViolations: strictViolations,
 	}
+}
+
+// KueueFeatureGateRequiredCRDs maps Kueue feature gates to the CRD metadata.name(s)
+// required in the chamber for kueue-controller-manager to start with that gate enabled.
+var KueueFeatureGateRequiredCRDs = map[string][]string{
+	"CapacityBufferACC":             {"capacitybufferconfigs.kueue.x-k8s.io"},
+	"ConfigurablePreemptions":       {"preemptionconfigs.kueue.x-k8s.io"},
+	"ConfigurablePreemptionLimits":  {"preemptionlimits.kueue.x-k8s.io"},
+	"DynamicQuotaOrchestration":     {"dynamicquotaorchestrators.kueue.x-k8s.io", "capacityproviders.kueue.x-k8s.io"},
+	"DQOLocalCapacityProvider":      {"capacityproviders.kueue.x-k8s.io"},
+	"DQOMultiKueueCapacityProvider": {"multikueuecapacityproviderconfigs.kueue.x-k8s.io"},
+}
+
+// DiscoverBundledCRDNames scans `<baseDst>/manifests` for CustomResourceDefinition YAML/JSON
+// files and returns their metadata.name set. Returns nil if the directory is missing or contains no CRDs.
+func DiscoverBundledCRDNames(baseDst string) map[string]bool {
+	manifestsDir := filepath.Join(baseDst, "manifests")
+	entries, err := os.ReadDir(manifestsDir)
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]bool)
+	recordDoc := func(obj map[string]any) {
+		if obj == nil {
+			return
+		}
+		doc := &unstructured.Unstructured{Object: obj}
+		if doc.GetKind() == "CustomResourceDefinition" && doc.GetName() != "" {
+			names[doc.GetName()] = true
+		} else if doc.GetKind() == "List" {
+			for _, it := range schema.SliceOfMaps(obj["items"]) {
+				itDoc := &unstructured.Unstructured{Object: it}
+				if itDoc.GetKind() == "CustomResourceDefinition" && itDoc.GetName() != "" {
+					names[itDoc.GetName()] = true
+				}
+			}
+		}
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(ent.Name()))
+		if ext != ".yaml" && ext != ".yml" && ext != ".json" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(manifestsDir, ent.Name()))
+		if err != nil {
+			continue
+		}
+		if ext == ".json" {
+			var obj map[string]any
+			if err := json.Unmarshal(raw, &obj); err == nil {
+				recordDoc(obj)
+			}
+			continue
+		}
+		docs, err := schema.ParseYAMLUnstructured(string(raw))
+		if err != nil {
+			continue
+		}
+		for _, doc := range docs {
+			if doc != nil {
+				recordDoc(doc.Object)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	return names
+}
+
+// FilterFeatureGatesByAvailableCRDs explicitly disables any enabled feature gate whose own
+// or transitive ancestor required CRD(s) are absent from availableCRDs.
+func FilterFeatureGatesByAvailableCRDs(featureGates map[string]bool, availableCRDs map[string]bool) (map[string]bool, []string) {
+	cleaned, warnings, _ := FilterFeatureGatesByAvailableCRDsDetailed(featureGates, availableCRDs)
+	return cleaned, warnings
+}
+
+// FilterFeatureGatesByAvailableCRDsDetailed behaves like FilterFeatureGatesByAvailableCRDs
+// and also returns concise stripped-gate summaries for report headers and strict checks.
+func FilterFeatureGatesByAvailableCRDsDetailed(featureGates map[string]bool, availableCRDs map[string]bool) (map[string]bool, []string, []string) {
+	return filterFeatureGatesByAvailableCRDs(featureGates, availableCRDs, nil)
+}
+
+func filterFeatureGatesByAvailableCRDs(featureGates, availableCRDs, autoEnabled map[string]bool) (map[string]bool, []string, []string) {
+	if len(featureGates) == 0 || len(availableCRDs) == 0 {
+		return maps.Clone(featureGates), nil, nil
+	}
+	cleaned := maps.Clone(featureGates)
+	var warnings, stripped []string
+	// Pass 1: disable explicit enabled gates whose own or ancestor required CRDs are missing.
+	for _, gate := range schema.SortedKeys(featureGates) {
+		if !featureGates[gate] || autoEnabled[gate] {
+			continue
+		}
+		gatesToCheck := append([]string{gate}, allFeatureGateAncestors(gate)...)
+		var missing []string
+		seenMissing := make(map[string]bool)
+		for _, g := range gatesToCheck {
+			for _, crdName := range KueueFeatureGateRequiredCRDs[g] {
+				if !availableCRDs[crdName] && !seenMissing[crdName] {
+					seenMissing[crdName] = true
+					missing = append(missing, crdName)
+				}
+			}
+		}
+		if len(missing) > 0 {
+			slices.Sort(missing)
+			cleaned[gate] = false
+			warnings = append(warnings, fmt.Sprintf(
+				"Disabling Kueue featureGate '%s=false' because required CRD(s) are not bundled: %s",
+				gate, strings.Join(missing, ", "),
+			))
+			stripped = append(stripped, fmt.Sprintf("%s=false (missing CRD: %s)", gate, strings.Join(missing, ", ")))
+		}
+	}
+	// Pass 2: drop auto-enabled ancestors that no longer have any enabled explicit descendant.
+	if len(autoEnabled) > 0 {
+		neededAncestors := make(map[string]bool)
+		for g, enabled := range cleaned {
+			if !enabled || autoEnabled[g] {
+				continue
+			}
+			for _, anc := range allFeatureGateAncestors(g) {
+				neededAncestors[anc] = true
+			}
+		}
+		for _, anc := range schema.SortedKeys(autoEnabled) {
+			if !neededAncestors[anc] {
+				delete(cleaned, anc)
+			}
+		}
+	}
+	return cleaned, warnings, stripped
 }
 
 // ParseFeatureGatesArg parses comma-separated "GateA=true,GateB=false" overrides into map[string]bool.

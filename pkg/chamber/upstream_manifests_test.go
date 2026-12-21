@@ -187,6 +187,13 @@ metadata:
   name: kueue-mutating-webhook-configuration
 webhooks:
 - name: mpod.kb.io
+  namespaceSelector:
+    matchExpressions:
+    - key: kubernetes.io/metadata.name
+      operator: NotIn
+      values:
+      - kube-system
+      - kueue-system
   clientConfig:
     service:
       port: 443
@@ -217,6 +224,8 @@ webhooks:
 	bootRaw, _ := os.ReadFile(outBoot)
 	if !strings.Contains(string(bootRaw), "externalName: kwok-kueue") ||
 		!strings.Contains(string(bootRaw), initialPodLabelKey) ||
+		!strings.Contains(string(bootRaw), schema.ChamberInfraNamespace) ||
+		!strings.Contains(string(bootRaw), "kueue.x-k8s.io/exclude") ||
 		!strings.Contains(string(bootRaw), "kueue-metrics-reader") {
 		t.Errorf("bootstrap output missing expected transforms:\n%s", bootRaw)
 	}
@@ -265,5 +274,113 @@ spec:
 	}
 	if schema.AsString(listObj["kind"]) != "List" || len(schema.AsSlice(listObj["items"])) != 2 {
 		t.Errorf("expected v1 List of 2 JobSet CRDs, got %v", listObj)
+	}
+}
+
+func TestTransformKueueDeduplicatesAndSortsCRDs(t *testing.T) {
+	dir := t.TempDir()
+	rawKueue := `apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kueue-manager-config
+data:
+  controller_manager_config.yaml: |
+    apiVersion: config.kueue.x-k8s.io/v1beta2
+    kind: Configuration
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: workloads.kueue.x-k8s.io
+spec:
+  versions: []
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: preemptionconfigs.kueue.x-k8s.io
+spec:
+  versions: []
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: admissionchecks.kueue.x-k8s.io
+spec:
+  versions: []
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: preemptionconfigs.kueue.x-k8s.io
+spec:
+  versions:
+  - name: duplicate
+`
+	rawPath := filepath.Join(dir, "raw.yaml")
+	if err := os.WriteFile(rawPath, []byte(rawKueue), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outCRDs := filepath.Join(dir, "kueue-crds.yaml")
+	if err := TransformKueue(TransformKueueOptions{
+		RawManifestPath:     rawPath,
+		CABundle:            "__KWOK_CA_BUNDLE__",
+		ExternalName:        "kwok-kueue",
+		OutConfigPath:       filepath.Join(dir, "cfg.yaml"),
+		OutCRDsPath:         outCRDs,
+		OutWorkloadsCRDPath: filepath.Join(dir, "wl.json"),
+		OutBootstrapPath:    filepath.Join(dir, "boot.yaml"),
+	}); err != nil {
+		t.Fatalf("TransformKueue: %v", err)
+	}
+	raw, err := os.ReadFile(outCRDs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := schema.ParseYAMLUnstructured(string(raw))
+	if err != nil {
+		t.Fatalf("ParseYAMLUnstructured: %v", err)
+	}
+	var gotNames []string
+	for _, d := range docs {
+		gotNames = append(gotNames, d.GetName())
+	}
+	wantNames := []string{"admissionchecks.kueue.x-k8s.io", "preemptionconfigs.kueue.x-k8s.io"}
+	if len(gotNames) != len(wantNames) || gotNames[0] != wantNames[0] || gotNames[1] != wantNames[1] {
+		t.Fatalf("got CRD names %v, want %v", gotNames, wantNames)
+	}
+	if strings.Contains(string(raw), "duplicate") {
+		t.Fatalf("expected first CRD occurrence to be kept on deduplication")
+	}
+}
+
+func TestBundledKueueCRDsIncludeAlphaCRDs(t *testing.T) {
+	deployDir, _ := ResolveDeployDir()
+	crdPath := filepath.Join(deployDir, "base", "manifests", "kueue-crds.yaml")
+	raw, err := os.ReadFile(crdPath)
+	if err != nil {
+		t.Skipf("deploy/base/manifests/kueue-crds.yaml not found at %q: %v", crdPath, err)
+	}
+	if len(raw) >= 512*1024 {
+		t.Errorf("kueue-crds.yaml size %d bytes exceeds 512 KiB budget", len(raw))
+	}
+	docs, err := schema.ParseYAMLUnstructured(string(raw))
+	if err != nil {
+		t.Fatalf("parse kueue-crds.yaml: %v", err)
+	}
+	seen := make(map[string]bool, len(docs))
+	for _, d := range docs {
+		name := d.GetName()
+		if seen[name] {
+			t.Errorf("duplicate CRD %q in kueue-crds.yaml", name)
+		}
+		seen[name] = true
+	}
+	for gate, reqCRDs := range KueueFeatureGateRequiredCRDs {
+		for _, crd := range reqCRDs {
+			if !seen[crd] {
+				t.Errorf("bundled kueue-crds.yaml missing %q required by feature gate %q", crd, gate)
+			}
+		}
 	}
 }
