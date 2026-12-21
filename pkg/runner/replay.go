@@ -544,6 +544,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 		return false, nil
 	}
 
+replayLoop:
 	for !checkSignals() && stopReason != StopReasonControlPlaneUnhealthy {
 		now := time.Now()
 		wallElapsed := now.Sub(s.t0Start).Seconds()
@@ -633,10 +634,11 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				if len(dueKinds) > 1 {
 					infraCutoff = math.Min(infraCutoff, dueKinds[1].ts)
 				}
+				infraCutoff = math.Max(infraCutoff, infraTS)
 				ranInfra, err := s.drainDueInfraEvents(ctx, infraCutoff+1e-9, true, false, &stopRequested)
 				if err != nil {
 					if isGracefulInterrupt(err) {
-						break
+						break replayLoop
 					}
 					return ReplayResult{}, err
 				}
@@ -648,7 +650,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				delBatch := s.popDueDeletionBurst(dueDelIdx, nowElEv, fifoGateOpen, dueUpdIdx, overdueCreates)
 				if err := s.executeWorkflowDeletionBatch(ctx, delBatch, time.Since(s.t0Start).Seconds()); err != nil {
 					if isGracefulInterrupt(err) {
-						break
+						break replayLoop
 					}
 					return ReplayResult{}, err
 				}
@@ -658,7 +660,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				updEv := s.updHeap.RemoveAt(dueUpdIdx)
 				if err := s.executeWorkflowUpdate(ctx, updEv, time.Since(s.t0Start).Seconds()); err != nil {
 					if isGracefulInterrupt(err) {
-						break
+						break replayLoop
 					}
 					return ReplayResult{}, err
 				}

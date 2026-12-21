@@ -238,12 +238,12 @@ func (s *multiKueueReplaySession) executeInfraBatch(
 ) ([]mkHeapEntry[ScheduledInfraEvent], bool, error) {
 	var deferred []mkHeapEntry[ScheduledInfraEvent]
 	ranAny := false
-	offline := s.offlineSnapshot()
 
 	for i := 0; i < len(entries); {
 		if checkSig != nil && checkSig() {
 			break
 		}
+		offline := s.offlineSnapshot()
 		cur := entries[i]
 		// Batch contiguous same-timestamp Node events targeting distinct (cluster, node) pairs in parallel.
 		if cur.Event.ObjectKind == "Node" && !offline[cur.ClusterKey] {

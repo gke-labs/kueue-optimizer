@@ -273,3 +273,226 @@ func TestMultiKueueInfraEventsRespectChronologicalOrder(t *testing.T) {
 		t.Fatalf("events = %v, want %v", events, want)
 	}
 }
+
+func TestSingleClusterInfraEqualTimestampRoundingDoesNotHang(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		switch {
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/jobs/wf-tie"):
+			events = append(events, "create:wf-tie")
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/nodes/node-tie"):
+			events = append(events, "node:node-tie")
+		}
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/nodes/"):
+			node := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":%q}}`, node)
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	})
+
+	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-infra-round",
+		ChamberClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager: %v", err)
+	}
+	defer mgr.Close()
+
+	// -16.0/60.0 rounds DOWN in roundTo(..., 6) (-0.266667 vs -0.26666666666666666), difference 3.33e-7 > 1e-9.
+	tieTS := -16.0 / 60.0
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err = RunScenarioReplay(ctx, mgr, &ScenarioBundle{
+		WorkloadNamespaces:   []string{"default"},
+		ScheduledWorkflows:   []ScheduledWorkflow{makeJobWF(1, "wf-tie", tieTS)},
+		ScheduledInfraEvents: []ScheduledInfraEvent{makeNodeUpdateInfraEvent(2, "node-tie", tieTS)},
+	}, ReplayOptions{
+		Speedup:           1,
+		StatusIntervalSec: 60,
+		WaitForCompletion: false,
+	})
+	if err != nil {
+		t.Fatalf("RunScenarioReplay: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("replay timed out / hung on equal-timestamp rounding tie: %v", ctx.Err())
+	}
+	want := []string{"node:node-tie", "create:wf-tie"}
+	if len(events) != len(want) || events[0] != want[0] || events[1] != want[1] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestMultiKueueInfraEqualTimestampRoundingDoesNotHang(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		switch {
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/jobs/mk-wf-tie"):
+			events = append(events, "create:mk-wf-tie")
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/nodes/mk-node-tie"):
+			events = append(events, "node:mk-node-tie")
+		}
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/nodes/"):
+			node := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":%q}}`, node)
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	})
+
+	mgrCM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "mk-mgr-infra-round",
+		ChamberClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager: %v", err)
+	}
+	defer mgrCM.Close()
+
+	fed := &chamber.MultiKueueFederation{
+		Topology: &chamber.MultiKueueTopology{WorkloadNamespace: "default"},
+		Manager:  mgrCM,
+		Workers:  map[string]*chamber.ChamberManager{},
+	}
+
+	tieTS := -16.0 / 60.0
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, _, err = RunMultiKueueScenarioReplay(ctx, fed, &MultiKueueScenarioBundle{
+		Management: &ScenarioBundle{
+			WorkloadNamespaces:   []string{"default"},
+			ScheduledWorkflows:   []ScheduledWorkflow{makeJobWF(1, "mk-wf-tie", tieTS)},
+			ScheduledInfraEvents: []ScheduledInfraEvent{makeNodeUpdateInfraEvent(2, "mk-node-tie", tieTS)},
+		},
+	}, MultiKueueReplayOptions{
+		Speedup:           1,
+		StatusIntervalSec: 60,
+		WaitForCompletion: false,
+	})
+	if err != nil {
+		t.Fatalf("RunMultiKueueScenarioReplay: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("MultiKueue replay timed out / hung on equal-timestamp rounding tie: %v", ctx.Err())
+	}
+	want := []string{"node:mk-node-tie", "create:mk-wf-tie"}
+	if len(events) != len(want) || events[0] != want[0] || events[1] != want[1] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestMultiKueueInfraBatchRefreshesOfflineAfterOutage(t *testing.T) {
+	mgrClient, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+	var workerNodeHits atomic.Int32
+	workerClient, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "/nodes/") {
+			workerNodeHits.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+
+	mgrCM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "mk-mgr-offline-refresh",
+		ChamberClient:    mgrClient,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager(mgr): %v", err)
+	}
+	defer mgrCM.Close()
+	w1CM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "mk-w1-offline-refresh",
+		ChamberClient:    workerClient,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager(worker1): %v", err)
+	}
+	defer w1CM.Close()
+
+	fed := &chamber.MultiKueueFederation{
+		Topology: &chamber.MultiKueueTopology{
+			WorkloadNamespace: "default",
+			Workers:           []chamber.WorkerChamberSpec{{ClusterName: "worker1", ChamberNamespace: "mk-w1-offline-refresh"}},
+		},
+		Manager: mgrCM,
+		Workers: map[string]*chamber.ChamberManager{"worker1": w1CM},
+	}
+
+	s, err := newMultiKueueReplaySession(fed, &MultiKueueScenarioBundle{
+		Management: &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+		Workers: map[string]*MultiKueueWorkerBundle{
+			"worker1": {
+				ClusterName: "worker1",
+				Bundle:      &ScenarioBundle{WorkloadNamespaces: []string{"default"}},
+			},
+		},
+		WorkerOrder: []string{"worker1"},
+	}, MultiKueueReplayOptions{Speedup: 1, StatusIntervalSec: 60})
+	if err != nil {
+		t.Fatalf("newMultiKueueReplaySession: %v", err)
+	}
+	outageCtx, outageCancel := context.WithCancel(context.Background())
+	defer func() {
+		outageCancel()
+		s.outageWG.Wait()
+	}()
+	s.outageCtx = outageCtx
+	s.outageCancel = outageCancel
+
+	outageEv := ScheduledInfraEvent{
+		Seq:                 1,
+		ObjectKind:          "MultiKueueCluster",
+		EventType:           "Update",
+		Name:                "worker1",
+		TargetWallOffsetSec: 0.01,
+		RawOffsetSec:        0.01,
+		Manifest: &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "MultiKueueCluster",
+			"metadata": map[string]any{
+				"name":        "worker1",
+				"annotations": map[string]any{ClusterOutageAnnotation: "true"},
+			},
+		}},
+	}
+	entries := []mkHeapEntry[ScheduledInfraEvent]{
+		{TargetWallOffsetSec: 0.01, ClusterKey: ManagementClusterKey, Seq: 1, Event: outageEv},
+		{TargetWallOffsetSec: 0.01, ClusterKey: "worker1", Seq: 2, Event: makeNodeUpdateInfraEvent(2, "node-a", 0.01)},
+		{TargetWallOffsetSec: 0.01, ClusterKey: "worker1", Seq: 3, Event: makeNodeUpdateInfraEvent(3, "node-b", 0.01)},
+	}
+
+	_, ranAny, err := s.executeInfraBatch(context.Background(), entries, 0.01, nil)
+	if err != nil {
+		t.Fatalf("executeInfraBatch: %v", err)
+	}
+	if !ranAny {
+		t.Fatalf("expected ranAny=true after executing outage + offline skips")
+	}
+	if !s.offlineSnapshot()["worker1"] {
+		t.Fatalf("expected worker1 to be marked offline immediately after MultiKueueCluster outage")
+	}
+	if got := workerNodeHits.Load(); got != 0 {
+		t.Fatalf("expected 0 Node calls to worker1 after mid-batch outage, got %d", got)
+	}
+}

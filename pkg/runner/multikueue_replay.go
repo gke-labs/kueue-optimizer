@@ -294,6 +294,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		return false, hasActiveWork, nil
 	}
 
+replayLoop:
 	for !checkSig() {
 		if oErr := s.popOutageError(); oErr != nil {
 			if isGracefulInterrupt(oErr) {
@@ -348,13 +349,16 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		hasDueInfra := s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9
 		dueDelIdx := -1
 		bestDelTS := 0.0
+		bestDelSeq := 0
 		for idx, ent := range s.deleteHeap.Items() {
 			if ent.TargetWallOffsetSec > wallElapsed+1e-9 || deleteHeldBehindMKCreate(ent.ClusterKey, ent.Event, overdue) {
 				continue
 			}
-			if dueDelIdx < 0 || ent.TargetWallOffsetSec < bestDelTS {
+			if dueDelIdx < 0 || ent.TargetWallOffsetSec < bestDelTS ||
+				(ent.TargetWallOffsetSec == bestDelTS && ent.Seq < bestDelSeq) {
 				dueDelIdx = idx
 				bestDelTS = ent.TargetWallOffsetSec
+				bestDelSeq = ent.Seq
 			}
 		}
 		hasDueCreate := false
@@ -396,10 +400,12 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			})
 			switch dueKinds[0].kind {
 			case "infra":
+				infraTS := s.infraHeap.Peek().TargetWallOffsetSec
 				infraCutoff := wallElapsed
 				if len(dueKinds) > 1 {
 					infraCutoff = math.Min(infraCutoff, dueKinds[1].ts)
 				}
+				infraCutoff = math.Max(infraCutoff, infraTS)
 				var dueInfraEntries []mkHeapEntry[ScheduledInfraEvent]
 				for s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= infraCutoff+1e-9 {
 					dueInfraEntries = append(dueInfraEntries, s.infraHeap.PopItem())
@@ -410,7 +416,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				}
 				if err != nil {
 					if isGracefulInterrupt(err) {
-						break
+						break replayLoop
 					}
 					return failResult(err)
 				}
@@ -422,7 +428,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				ent := s.deleteHeap.RemoveAt(dueDelIdx)
 				if err := s.executeDelete(ctx, ent.ClusterKey, ent.Event, wallElapsed, nil); err != nil {
 					if isGracefulInterrupt(err) {
-						break
+						break replayLoop
 					}
 					return failResult(err)
 				}
@@ -504,7 +510,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 					}
 				}
 				if interruptedCreate {
-					break
+					break replayLoop
 				}
 				if ranCreate {
 					dispatchedSinceLastCheck++
