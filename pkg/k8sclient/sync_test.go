@@ -540,6 +540,86 @@ func TestWaitForPodsRunningFailFastAndSuccess(t *testing.T) {
 	}
 }
 
+func TestWaitForPodsRunningFailFastOnMissingPods(t *testing.T) {
+	t.Run("missing across 2 polls fails fast", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+		}))
+		defer srv.Close()
+
+		c := newTestChamberClient(t, srv.URL, nil)
+		start := time.Now()
+		err := c.WaitForPodsRunning(context.Background(), [][2]string{{"ns1", "p-missing"}}, 10*time.Second, true)
+		if err == nil || !strings.Contains(err.Error(), "ns1/p-missing") || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("expected missing-pod fail-fast error, got: %v", err)
+		}
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("WaitForPodsRunning did not fail fast on missing pod")
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 list polls before failing fast, got %d", got)
+		}
+	})
+
+	t.Run("present then deleted fails fast immediately", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(&corev1.PodList{
+					Items: []corev1.Pod{{
+						ObjectMeta: metav1.ObjectMeta{Name: "p-evicted", Namespace: "ns1"},
+						Status:     corev1.PodStatus{Phase: corev1.PodPending},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+		}))
+		defer srv.Close()
+
+		c := newTestChamberClient(t, srv.URL, nil)
+		err := c.WaitForPodsRunning(context.Background(), [][2]string{{"ns1", "p-evicted"}}, 10*time.Second, true)
+		if err == nil || !strings.Contains(err.Error(), "ns1/p-evicted") || !strings.Contains(err.Error(), "possible Kueue eviction") {
+			t.Fatalf("expected eviction fail-fast error, got: %v", err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("expected 2 polls (present then vanished), got %d", got)
+		}
+	})
+
+	t.Run("empty poll 1 then running ready poll 2 succeeds", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(&corev1.PodList{
+				Items: []corev1.Pod{{
+					ObjectMeta: metav1.ObjectMeta{Name: "p-delayed", Namespace: "ns1"},
+					Status: corev1.PodStatus{
+						Phase:      corev1.PodRunning,
+						Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+					},
+				}},
+			})
+		}))
+		defer srv.Close()
+
+		c := newTestChamberClient(t, srv.URL, nil)
+		if err := c.WaitForPodsRunning(context.Background(), [][2]string{{"ns1", "p-delayed"}}, 10*time.Second, true); err != nil {
+			t.Fatalf("expected transient empty poll 1 to succeed on poll 2, got: %v", err)
+		}
+	})
+}
+
 func TestWaitForCRDsClearNamespaceAndPreAdmittedWorkload(t *testing.T) {
 	var (
 		mu              sync.Mutex

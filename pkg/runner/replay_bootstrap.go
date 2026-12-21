@@ -519,3 +519,104 @@ func CompensateFiniteT0PodsForBootstrapLag(
 	}
 	return patched, nil
 }
+
+type preparedT0BootstrapPods struct {
+	Manifests      []*corev1.Pod
+	HeldPodKeys    [][2]string
+	WLPodKeys      [][2]string
+	InfraPodKeys   [][2]string
+	ManagedPodKeys [][2]string
+	HasFinite      bool
+}
+
+// prepareT0BootstrapPods copies t0 Pod manifests, applies completion-hold annotations to finite pods,
+// and strips kueue.x-k8s.io/managed from t0 Workload member Pods so Kueue ignores them until their
+// pre-admitted Workloads are applied after the Pods reach Running and Ready.
+func prepareT0BootstrapPods(
+	initialWorkloads []InitialWorkloadPodGroup,
+	initialPods []InitialPodSpec,
+	holdFiniteT0Pods bool,
+) preparedT0BootstrapPods {
+	wlPodCount := 0
+	for _, w := range initialWorkloads {
+		wlPodCount += len(w.Pods)
+	}
+	allPods := make([]InitialPodSpec, 0, wlPodCount+len(initialPods))
+	for _, w := range initialWorkloads {
+		allPods = append(allPods, w.Pods...)
+	}
+	allPods = append(allPods, initialPods...)
+
+	manifests, heldPodKeys := HoldFiniteT0PodCompletion(allPods)
+	out := preparedT0BootstrapPods{
+		Manifests:   manifests,
+		HeldPodKeys: heldPodKeys,
+	}
+	for i, p := range allPods {
+		doc := manifests[i]
+		if !p.IsInfinite {
+			out.HasFinite = true
+			if holdFiniteT0Pods && doc != nil {
+				if doc.Annotations == nil {
+					doc.Annotations = make(map[string]string)
+				}
+				doc.Annotations[FiniteT0HoldAnnotation] = "true"
+			}
+		}
+		podName := ""
+		if doc != nil {
+			podName = doc.Name
+		}
+		if podName == "" {
+			podName = p.Name
+		}
+		ns := p.Namespace
+		if ns == "" {
+			ns = schema.DefaultNamespace
+		}
+		key := [2]string{ns, podName}
+		if i < wlPodCount {
+			out.WLPodKeys = append(out.WLPodKeys, key)
+			if doc != nil && doc.Labels["kueue.x-k8s.io/managed"] == "true" {
+				// HoldFiniteT0PodCompletion returns the caller's pointer for infinite pods; copy before mutating.
+				copied := doc.DeepCopy()
+				delete(copied.Labels, "kueue.x-k8s.io/managed")
+				manifests[i] = copied
+				out.ManagedPodKeys = append(out.ManagedPodKeys, key)
+			}
+		} else {
+			out.InfraPodKeys = append(out.InfraPodKeys, key)
+		}
+	}
+	return out
+}
+
+// enableKueueManagedLabelOnPods merge-patches kueue.x-k8s.io/managed=true onto t0 Workload member
+// Pods once they are Running/Ready and their pre-admitted Workloads exist.
+func enableKueueManagedLabelOnPods(
+	ctx context.Context,
+	client *k8sclient.ChamberClient,
+	podKeys [][2]string,
+	maxWorkers int,
+) error {
+	if len(podKeys) == 0 {
+		return nil
+	}
+	if client == nil || client.Clientset() == nil {
+		return errors.New("chamber client is nil while enabling kueue.x-k8s.io/managed label on t0 pods")
+	}
+	limit := maxWorkers
+	if limit <= 0 {
+		limit = 16
+	}
+	payload := []byte(`{"metadata":{"labels":{"kueue.x-k8s.io/managed":"true"}}}`)
+	return schema.RunBounded(ctx, podKeys, limit, func(c context.Context, key [2]string) error {
+		_, err := client.Clientset().CoreV1().Pods(key[0]).Patch(
+			ensureContext(c), key[1], types.MergePatchType, payload, metav1.PatchOptions{},
+		)
+		if err != nil {
+			return fmt.Errorf("patch kueue.x-k8s.io/managed on t0 Pod '%s/%s': %w", key[0], key[1], err)
+		}
+		return nil
+	})
+}

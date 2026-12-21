@@ -126,52 +126,22 @@ func ApplyScenarioQueuesAndWait(
 		return time.Time{}, err
 	}
 
-	if len(opts.InitialWorkloads) > 0 {
+	if len(opts.InitialWorkloads) > 0 && out != nil {
 		wlPodTotal := 0
 		for _, w := range opts.InitialWorkloads {
 			wlPodTotal += len(w.Pods)
 		}
-		if out != nil {
-			fmt.Fprintf(
-				out,
-				"==> Bootstrapping %d pre-admitted t0 Kueue PodGroup Workload(s) (%d pod(s)) before queue activation...\n",
-				len(opts.InitialWorkloads), wlPodTotal,
-			)
-		}
-		stamped := StampInitialWorkloadsForBootstrap(opts.InitialWorkloads, time.Now().UTC())
-		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
-			return time.Time{}, err
-		}
-		if out != nil {
-			for i, iwl := range opts.InitialWorkloads {
-				if i >= 8 {
-					break
-				}
-				tasTag := ""
-				if iwl.IsTAS {
-					tasTag = " [TAS]"
-				}
-				fmt.Fprintf(
-					out,
-					"    [Initial Workload] %s/%s -> cq=%s lq=%s pods=%d%s\n",
-					iwl.Namespace, iwl.WorkloadName, iwl.ClusterQueueName, iwl.LocalQueueName, len(iwl.Pods), tasTag,
-				)
-			}
-			if len(opts.InitialWorkloads) > 8 {
-				fmt.Fprintf(out, "    ... and %d more initial Kueue workloads.\n", len(opts.InitialWorkloads)-8)
-			}
-		}
+		fmt.Fprintf(
+			out,
+			"==> Bootstrapping %d pre-admitted t0 Kueue PodGroup Workload(s) (%d pod(s)) before queue activation...\n",
+			len(opts.InitialWorkloads), wlPodTotal,
+		)
 	}
 
 	opts.HoldState.Reset()
 	var t0PodsStarted time.Time
-	var allBootstrapPods []InitialPodSpec
-	for _, w := range opts.InitialWorkloads {
-		allBootstrapPods = append(allBootstrapPods, w.Pods...)
-	}
-	allBootstrapPods = append(allBootstrapPods, opts.InitialPods...)
-
-	if len(allBootstrapPods) > 0 {
+	preparedPods := prepareT0BootstrapPods(opts.InitialWorkloads, opts.InitialPods, opts.HoldFiniteT0Pods)
+	if len(preparedPods.Manifests) > 0 {
 		if len(opts.InitialPods) > 0 && out != nil {
 			fmt.Fprintf(
 				out,
@@ -196,41 +166,51 @@ func ApplyScenarioQueuesAndWait(
 				fmt.Fprintf(out, "    ... and %d more initial infra pods.\n", len(opts.InitialPods)-8)
 			}
 		}
-		bootstrapManifests, heldPodKeys := HoldFiniteT0PodCompletion(allBootstrapPods)
-		if opts.HoldFiniteT0Pods {
-			for i, p := range allBootstrapPods {
-				if !p.IsInfinite && bootstrapManifests[i] != nil {
-					if bootstrapManifests[i].Annotations == nil {
-						bootstrapManifests[i].Annotations = make(map[string]string)
-					}
-					bootstrapManifests[i].Annotations[FiniteT0HoldAnnotation] = "true"
-				}
-			}
-		}
-		opts.HoldState.Set(heldPodKeys, opts.HoldFiniteT0Pods && len(heldPodKeys) > 0)
-		if err := k8sclient.ApplySliceParallel(ctx, client, bootstrapManifests, 16, ""); err != nil {
+		opts.HoldState.Set(preparedPods.HeldPodKeys, opts.HoldFiniteT0Pods && len(preparedPods.HeldPodKeys) > 0)
+		if err := k8sclient.ApplySliceParallel(ctx, client, preparedPods.Manifests, 16, ""); err != nil {
 			return time.Time{}, err
 		}
-		podKeys := make([][2]string, 0, len(allBootstrapPods))
-		hasFinite := false
-		for _, p := range allBootstrapPods {
-			pn := ""
-			if p.Manifest != nil {
-				pn = p.Manifest.Name
-			}
-			if pn == "" {
-				pn = p.Name
-			}
-			podKeys = append(podKeys, [2]string{p.Namespace, pn})
-			if !p.IsInfinite {
-				hasFinite = true
+		if len(preparedPods.WLPodKeys) > 0 {
+			if err := client.WaitForPodsRunning(ctx, preparedPods.WLPodKeys, InitialPodsRunningTimeout(len(preparedPods.WLPodKeys)), true); err != nil {
+				return time.Time{}, err
 			}
 		}
-		if err := client.WaitForPodsRunning(ctx, podKeys, InitialPodsRunningTimeout(len(podKeys)), false); err != nil {
-			return time.Time{}, err
+		if len(preparedPods.InfraPodKeys) > 0 {
+			if err := client.WaitForPodsRunning(ctx, preparedPods.InfraPodKeys, InitialPodsRunningTimeout(len(preparedPods.InfraPodKeys)), false); err != nil {
+				return time.Time{}, err
+			}
 		}
-		if hasFinite {
+		if preparedPods.HasFinite {
 			t0PodsStarted = time.Now()
+		}
+	}
+
+	if len(opts.InitialWorkloads) > 0 {
+		stamped := StampInitialWorkloadsForBootstrap(opts.InitialWorkloads, time.Now().UTC())
+		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
+			return t0PodsStarted, err
+		}
+		if err := enableKueueManagedLabelOnPods(ctx, client, preparedPods.ManagedPodKeys, 16); err != nil {
+			return t0PodsStarted, err
+		}
+		if out != nil {
+			for i, iwl := range opts.InitialWorkloads {
+				if i >= 8 {
+					break
+				}
+				tasTag := ""
+				if iwl.IsTAS {
+					tasTag = " [TAS]"
+				}
+				fmt.Fprintf(
+					out,
+					"    [Initial Workload] %s/%s -> cq=%s lq=%s pods=%d%s\n",
+					iwl.Namespace, iwl.WorkloadName, iwl.ClusterQueueName, iwl.LocalQueueName, len(iwl.Pods), tasTag,
+				)
+			}
+			if len(opts.InitialWorkloads) > 8 {
+				fmt.Fprintf(out, "    ... and %d more initial Kueue workloads.\n", len(opts.InitialWorkloads)-8)
+			}
 		}
 	}
 
