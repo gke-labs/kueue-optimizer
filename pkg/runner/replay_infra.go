@@ -515,6 +515,23 @@ func ExecuteScheduledInfraEvent(
 	return false, "", nil
 }
 
+func (s *singleClusterReplayState) nextDueInfraTS(nowElBound float64) (float64, bool) {
+	has := false
+	best := 0.0
+	if s.infHeap.Len() > 0 && s.infHeap.Peek().TargetWallOffsetSec <= nowElBound+1e-9 {
+		best = s.infHeap.Peek().TargetWallOffsetSec
+		has = true
+	}
+	if s.deferredQueueDeletes.Len() > 0 && s.deferredQueueDeletes.Peek().TargetWallOffsetSec <= nowElBound+1e-9 {
+		ts := s.deferredQueueDeletes.Peek().TargetWallOffsetSec
+		if !has || ts < best {
+			best = ts
+			has = true
+		}
+	}
+	return best, has
+}
+
 func (s *singleClusterReplayState) drainDueInfraEvents(
 	ctx context.Context,
 	nowElBound float64,
@@ -522,18 +539,16 @@ func (s *singleClusterReplayState) drainDueInfraEvents(
 	stopRequested *bool,
 ) (bool, error) {
 	var dueInfra []ScheduledInfraEvent
-	for s.infHeap.Len() > 0 && s.infHeap.Peek().TargetWallOffsetSec <= nowElBound {
-		dueInfra = append(dueInfra, s.infHeap.PopItem())
-	}
-	if includeDeferred {
-		if forceDeferred {
-			for s.deferredQueueDeletes.Len() > 0 {
-				dueInfra = append(dueInfra, s.deferredQueueDeletes.PopItem())
-			}
+	for {
+		infOK := s.infHeap.Len() > 0 && s.infHeap.Peek().TargetWallOffsetSec <= nowElBound
+		defOK := includeDeferred && s.deferredQueueDeletes.Len() > 0 && (forceDeferred || s.deferredQueueDeletes.Peek().TargetWallOffsetSec <= nowElBound)
+		if !infOK && !defOK {
+			break
+		}
+		if infOK && (!defOK || lessScheduledInfra(s.infHeap.Peek(), s.deferredQueueDeletes.Peek())) {
+			dueInfra = append(dueInfra, s.infHeap.PopItem())
 		} else {
-			for s.deferredQueueDeletes.Len() > 0 && s.deferredQueueDeletes.Peek().TargetWallOffsetSec <= nowElBound {
-				dueInfra = append(dueInfra, s.deferredQueueDeletes.PopItem())
-			}
+			dueInfra = append(dueInfra, s.deferredQueueDeletes.PopItem())
 		}
 	}
 	if len(dueInfra) == 0 {
@@ -563,10 +578,68 @@ func (s *singleClusterReplayState) drainDueInfraEvents(
 		Out:                      s.out,
 	}
 
-	for _, ie := range dueInfra {
+	for i := 0; i < len(dueInfra); {
 		if stopRequested != nil && *stopRequested {
 			break
 		}
+		// Batch contiguous same-timestamp Node events targeting distinct node names in parallel.
+		if dueInfra[i].ObjectKind == "Node" {
+			runEnd := i + 1
+			seenNodes := map[string]bool{dueInfra[i].Name: true}
+			for runEnd < len(dueInfra) {
+				cand := dueInfra[runEnd]
+				if cand.ObjectKind != "Node" || math.Abs(cand.TargetWallOffsetSec-dueInfra[i].TargetWallOffsetSec) > 1e-6 || seenNodes[cand.Name] {
+					break
+				}
+				seenNodes[cand.Name] = true
+				runEnd++
+			}
+			if runEnd-i > 1 {
+				run := dueInfra[i:runEnd]
+				type nodeExecResult struct {
+					ie         ScheduledInfraEvent
+					reason     string
+					failedPods map[[2]string]bool
+				}
+				results := make([]nodeExecResult, len(run))
+				syncOut := schema.NewSyncWriter(s.out)
+				nowEl := time.Since(s.t0Start).Seconds()
+				idxs := make([]int, len(run))
+				for k := range run {
+					idxs[k] = k
+				}
+				if err := schema.RunBounded(ctx, idxs, min(16, len(idxs)), func(c context.Context, k int) error {
+					ie := run[k]
+					localFailed := make(map[[2]string]bool)
+					localDeps := &InfraEventDeps{
+						FailedPodKeysOut: localFailed,
+						Out:              syncOut,
+					}
+					_, reason, err := ExecuteScheduledInfraEvent(c, s.client, s.bundle, ie, nowEl, localDeps)
+					results[k] = nodeExecResult{ie: ie, reason: reason, failedPods: localFailed}
+					return err
+				}); err != nil {
+					return true, err
+				}
+				capChanged := false
+				for _, r := range results {
+					for fk := range r.failedPods {
+						s.nodeFailedPodKeys[fk] = true
+					}
+					if applyNodeInfraCapacityUpdate(s.liveNodeAlloc, nil, r.ie, r.reason, true) {
+						capChanged = true
+					}
+				}
+				if capChanged {
+					s.recordNodeCapacitySnapshot(float64(time.Now().UnixNano()) / 1e9)
+				}
+				i = runEnd
+				continue
+			}
+		}
+
+		ie := dueInfra[i]
+		i++
 		nowEl := time.Since(s.t0Start).Seconds()
 		deferred, reason, err := ExecuteScheduledInfraEvent(ctx, s.client, s.bundle, ie, nowEl, deps)
 		if err != nil {

@@ -581,23 +581,12 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			continue
 		}
 
-		ranInfra, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, false, &stopRequested)
-		if err != nil {
-			if isGracefulInterrupt(err) {
-				break
-			}
-			return ReplayResult{}, err
-		}
-		if ranInfra {
-			dispatchedSinceLastCheck++
-			continue
-		}
-
 		nowElEv := time.Since(s.t0Start).Seconds()
 		var overdueCreates map[OwnerKey]float64
 		if (s.updHeap.Len() > 0 || s.delHeap.Len() > 0) && s.evHeap.Len() > 0 {
 			overdueCreates = overdueCreateTSByKey(s.evHeap, nowElEv, s.cancelledUnsubmitted)
 		}
+		infraTS, hasDueInfra := s.nextDueInfraTS(nowElEv)
 		dueDelIdx := firstRunnableIndex(
 			s.delHeap, nowElEv,
 			func(e ScheduledWorkflowDeletion) float64 { return e.TargetWallOffsetSec },
@@ -617,14 +606,17 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			kind string
 		}
 		var dueKinds []dueKind
+		if hasDueInfra {
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(infraTS, 6), prio: 0, kind: "infra"})
+		}
 		if dueDelIdx >= 0 {
-			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.delHeap.Items()[dueDelIdx].TargetWallOffsetSec, 6), prio: 0, kind: "delete"})
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.delHeap.Items()[dueDelIdx].TargetWallOffsetSec, 6), prio: 1, kind: "delete"})
 		}
 		if hasDueCreate {
-			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.evHeap.Peek().TargetWallOffsetSec, 6), prio: 1, kind: "create"})
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.evHeap.Peek().TargetWallOffsetSec, 6), prio: 2, kind: "create"})
 		}
 		if dueUpdIdx >= 0 {
-			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.updHeap.Items()[dueUpdIdx].TargetWallOffsetSec, 6), prio: 2, kind: "update"})
+			dueKinds = append(dueKinds, dueKind{ts: roundTo(s.updHeap.Items()[dueUpdIdx].TargetWallOffsetSec, 6), prio: 3, kind: "update"})
 		}
 
 		var dueBatch []ScheduledWorkflow
@@ -636,6 +628,22 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				return dueKinds[i].prio < dueKinds[j].prio
 			})
 			switch dueKinds[0].kind {
+			case "infra":
+				infraCutoff := nowElEv
+				if len(dueKinds) > 1 {
+					infraCutoff = math.Min(infraCutoff, dueKinds[1].ts)
+				}
+				ranInfra, err := s.drainDueInfraEvents(ctx, infraCutoff+1e-9, true, false, &stopRequested)
+				if err != nil {
+					if isGracefulInterrupt(err) {
+						break
+					}
+					return ReplayResult{}, err
+				}
+				if ranInfra {
+					dispatchedSinceLastCheck++
+					continue
+				}
 			case "delete":
 				delBatch := s.popDueDeletionBurst(dueDelIdx, nowElEv, fifoGateOpen, dueUpdIdx, overdueCreates)
 				if err := s.executeWorkflowDeletionBatch(ctx, delBatch, time.Since(s.t0Start).Seconds()); err != nil {
@@ -659,6 +667,12 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			case "create":
 				nextSubTS := s.evHeap.Peek().TargetWallOffsetSec
 				batchCutoff := nowElEv
+				if s.infHeap.Len() > 0 && s.infHeap.Peek().TargetWallOffsetSec <= batchCutoff {
+					batchCutoff = math.Min(batchCutoff, s.infHeap.Peek().TargetWallOffsetSec-1e-6)
+				}
+				if s.deferredQueueDeletes.Len() > 0 && s.deferredQueueDeletes.Peek().TargetWallOffsetSec <= batchCutoff {
+					batchCutoff = math.Min(batchCutoff, s.deferredQueueDeletes.Peek().TargetWallOffsetSec-1e-6)
+				}
 				if s.delHeap.Len() > 0 && s.delHeap.Peek().TargetWallOffsetSec <= batchCutoff {
 					batchCutoff = math.Min(batchCutoff, s.delHeap.Peek().TargetWallOffsetSec-1e-6)
 				}
