@@ -212,6 +212,7 @@ jobs:
             --resource-profile small \
             --speedup 2 \
             --kueue-feature-gates DynamicQuotaOrchestration=true,ConfigurablePreemptions=true \
+            --strict-feature-gates \
             --namespace kueue-optimizer-e2e-alpha-crds \
             --port 16597 \
             2>&1 | tee "${DIAG_DIR}/alpha-crds-st02.log"

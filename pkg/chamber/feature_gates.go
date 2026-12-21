@@ -42,6 +42,7 @@ var ErrStrictFeatureGateRejected = errors.New("strict feature gate check failed"
 // including which gates were stripped and which violations are fatal under --strict-feature-gates.
 type SanitizeFeatureGatesResult struct {
 	Cleaned          map[string]bool
+	AutoEnabled      map[string]bool
 	Warnings         []string
 	Stripped         []string
 	StrictViolations []string
@@ -535,6 +536,7 @@ func SanitizeKueueFeatureGatesDetailed(
 	}
 
 	cleaned := make(map[string]bool)
+	autoEnabled := make(map[string]bool)
 	var warnings, stripped, strictViolations []string
 
 	for _, rawK := range schema.SortedKeys(featureGates) {
@@ -598,12 +600,14 @@ func SanitizeKueueFeatureGatesDetailed(
 		for _, anc := range ancestors {
 			if _, present := cleaned[anc]; !present && defaultOffGates[anc] && (allowUnknown || knownGates[anc]) {
 				cleaned[anc] = true
+				autoEnabled[anc] = true
 			}
 		}
 	}
 
 	return SanitizeFeatureGatesResult{
 		Cleaned:          cleaned,
+		AutoEnabled:      autoEnabled,
 		Warnings:         warnings,
 		Stripped:         stripped,
 		StrictViolations: strictViolations,
@@ -691,13 +695,18 @@ func FilterFeatureGatesByAvailableCRDs(featureGates map[string]bool, availableCR
 // FilterFeatureGatesByAvailableCRDsDetailed behaves like FilterFeatureGatesByAvailableCRDs
 // and also returns concise stripped-gate summaries for report headers and strict checks.
 func FilterFeatureGatesByAvailableCRDsDetailed(featureGates map[string]bool, availableCRDs map[string]bool) (map[string]bool, []string, []string) {
+	return filterFeatureGatesByAvailableCRDs(featureGates, availableCRDs, nil)
+}
+
+func filterFeatureGatesByAvailableCRDs(featureGates, availableCRDs, autoEnabled map[string]bool) (map[string]bool, []string, []string) {
 	if len(featureGates) == 0 || len(availableCRDs) == 0 {
 		return maps.Clone(featureGates), nil, nil
 	}
 	cleaned := maps.Clone(featureGates)
 	var warnings, stripped []string
+	// Pass 1: disable explicit enabled gates whose own or ancestor required CRDs are missing.
 	for _, gate := range schema.SortedKeys(featureGates) {
-		if !featureGates[gate] {
+		if !featureGates[gate] || autoEnabled[gate] {
 			continue
 		}
 		gatesToCheck := append([]string{gate}, allFeatureGateAncestors(gate)...)
@@ -719,6 +728,23 @@ func FilterFeatureGatesByAvailableCRDsDetailed(featureGates map[string]bool, ava
 				gate, strings.Join(missing, ", "),
 			))
 			stripped = append(stripped, fmt.Sprintf("%s=false (missing CRD: %s)", gate, strings.Join(missing, ", ")))
+		}
+	}
+	// Pass 2: drop auto-enabled ancestors that no longer have any enabled explicit descendant.
+	if len(autoEnabled) > 0 {
+		neededAncestors := make(map[string]bool)
+		for g, enabled := range cleaned {
+			if !enabled || autoEnabled[g] {
+				continue
+			}
+			for _, anc := range allFeatureGateAncestors(g) {
+				neededAncestors[anc] = true
+			}
+		}
+		for _, anc := range schema.SortedKeys(autoEnabled) {
+			if !neededAncestors[anc] {
+				delete(cleaned, anc)
+			}
 		}
 	}
 	return cleaned, warnings, stripped

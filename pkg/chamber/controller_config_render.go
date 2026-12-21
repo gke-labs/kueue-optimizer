@@ -372,7 +372,7 @@ func RenderKueueControllerConfigDetailed(
 		strictViolations := append([]string(nil), fgRes.StrictViolations...)
 		if availableCRDs := DiscoverBundledCRDNames(baseDst); len(availableCRDs) > 0 {
 			var crdWarnings, crdStripped []string
-			sanitizedFG, crdWarnings, crdStripped = FilterFeatureGatesByAvailableCRDsDetailed(sanitizedFG, availableCRDs)
+			sanitizedFG, crdWarnings, crdStripped = filterFeatureGatesByAvailableCRDs(sanitizedFG, availableCRDs, fgRes.AutoEnabled)
 			warnings = append(warnings, crdWarnings...)
 			stripped = append(stripped, crdStripped...)
 			strictViolations = append(strictViolations, crdWarnings...)

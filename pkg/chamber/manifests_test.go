@@ -786,3 +786,125 @@ metadata:
 		t.Errorf("expected stripped summary mentioning missing capacityproviders CRD, got %v", gotStripped)
 	}
 }
+
+func TestRenderKueueControllerConfigPrunesAutoEnabledParentsOnMissingCRD(t *testing.T) {
+	writeStage := func(crdNames ...string) string {
+		t.Helper()
+		baseDst := t.TempDir()
+		cfgDir := filepath.Join(baseDst, "config")
+		manDir := filepath.Join(baseDst, "manifests")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(manDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		baseCfg := "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"
+		if err := os.WriteFile(filepath.Join(cfgDir, "controller_manager_config.yaml"), []byte(baseCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var docs []string
+		for _, name := range crdNames {
+			docs = append(docs, "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: "+name+"\n")
+		}
+		if err := os.WriteFile(filepath.Join(manDir, "kueue-crds.yaml"), []byte(strings.Join(docs, "---\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return baseDst
+	}
+
+	// 1. Child CRD missing while parent CRD is present: auto-enabled parent is pruned without warning.
+	baseChildMissing := writeStage("preemptionconfigs.kueue.x-k8s.io")
+	_, gotFG, warns, err := RenderKueueControllerConfig(baseChildMissing, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"ConfigurablePreemptionLimits": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("case 1 RenderKueueControllerConfig: %v", err)
+	}
+	if val, present := gotFG["ConfigurablePreemptionLimits"]; !present || val {
+		t.Errorf("case 1: expected ConfigurablePreemptionLimits=false, got present=%v val=%v (all=%v)", present, val, gotFG)
+	}
+	if _, present := gotFG["ConfigurablePreemptions"]; present {
+		t.Errorf("case 1: expected auto-enabled ConfigurablePreemptions pruned, got %v", gotFG)
+	}
+	if len(warns) != 1 || !strings.Contains(warns[0], "preemptionlimits.kueue.x-k8s.io") || strings.Contains(warns[0], "ConfigurablePreemptions") {
+		t.Errorf("case 1: expected single warning for preemptionlimits without ConfigurablePreemptions, got %v", warns)
+	}
+
+	// 2. Parent CRD missing when caller passes only child: no extra warning or =false for auto-enabled parent.
+	baseParentMissing := writeStage("capacityproviders.kueue.x-k8s.io")
+	_, gotFG2, warns2, err := RenderKueueControllerConfig(baseParentMissing, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DQOLocalCapacityProvider": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("case 2 RenderKueueControllerConfig: %v", err)
+	}
+	if val, present := gotFG2["DQOLocalCapacityProvider"]; !present || val {
+		t.Errorf("case 2: expected DQOLocalCapacityProvider=false, got present=%v val=%v (all=%v)", present, val, gotFG2)
+	}
+	if _, present := gotFG2["DynamicQuotaOrchestration"]; present {
+		t.Errorf("case 2: expected auto-enabled DynamicQuotaOrchestration pruned, got %v", gotFG2)
+	}
+	if len(warns2) != 1 || !strings.Contains(warns2[0], "DQOLocalCapacityProvider") || !strings.Contains(warns2[0], "dynamicquotaorchestrators.kueue.x-k8s.io") {
+		t.Errorf("case 2: expected single warning for DQOLocalCapacityProvider mentioning dynamicquotaorchestrators, got %v", warns2)
+	}
+	_, _, _, stripped2, strictErr := RenderKueueControllerConfigDetailed(baseParentMissing, RenderKueueControllerConfigOptions{
+		SetFeatureGates:    true,
+		StrictFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DQOLocalCapacityProvider": true,
+		},
+	})
+	if !errors.Is(strictErr, ErrStrictFeatureGateRejected) {
+		t.Errorf("case 2: expected ErrStrictFeatureGateRejected, got %v", strictErr)
+	}
+	if len(stripped2) != 1 || !strings.Contains(stripped2[0], "DQOLocalCapacityProvider") {
+		t.Errorf("case 2: expected single stripped entry for DQOLocalCapacityProvider, got %v", stripped2)
+	}
+
+	// 3. Two children share an auto-enabled parent; one child CRD is missing and the other is present.
+	baseOneChildOK := writeStage("dynamicquotaorchestrators.kueue.x-k8s.io", "capacityproviders.kueue.x-k8s.io")
+	_, gotFG3, _, err := RenderKueueControllerConfig(baseOneChildOK, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DQOLocalCapacityProvider":      true,
+			"DQOMultiKueueCapacityProvider": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("case 3 RenderKueueControllerConfig: %v", err)
+	}
+	if val, present := gotFG3["DQOMultiKueueCapacityProvider"]; !present || val {
+		t.Errorf("case 3: expected DQOMultiKueueCapacityProvider=false, got present=%v val=%v (all=%v)", present, val, gotFG3)
+	}
+	if !gotFG3["DQOLocalCapacityProvider"] {
+		t.Errorf("case 3: expected DQOLocalCapacityProvider=true, got %v", gotFG3)
+	}
+	if !gotFG3["DynamicQuotaOrchestration"] {
+		t.Errorf("case 3: expected shared auto-enabled DynamicQuotaOrchestration=true kept, got %v", gotFG3)
+	}
+
+	// 4. Explicit parent + child when child CRD is missing: explicit parent stays enabled.
+	_, gotFG4, _, err := RenderKueueControllerConfig(baseChildMissing, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"ConfigurablePreemptions":      true,
+			"ConfigurablePreemptionLimits": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("case 4 RenderKueueControllerConfig: %v", err)
+	}
+	if val, present := gotFG4["ConfigurablePreemptionLimits"]; !present || val {
+		t.Errorf("case 4: expected ConfigurablePreemptionLimits=false, got present=%v val=%v (all=%v)", present, val, gotFG4)
+	}
+	if !gotFG4["ConfigurablePreemptions"] {
+		t.Errorf("case 4: expected explicit ConfigurablePreemptions=true kept, got %v", gotFG4)
+	}
+}
