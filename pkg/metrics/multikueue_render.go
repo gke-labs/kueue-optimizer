@@ -115,7 +115,6 @@ func ComputeMultiKueueReport(bundle *MultiKueueMetricsBundle, opts MultiKueueRep
 		}
 	}
 	collectionWarnings = append(collectionWarnings, saturation.Warnings...)
-	collectionWarnings = append(collectionWarnings, opts.PlacementWarnings...)
 	if len(opts.StrippedFeatureGates) > 0 {
 		collectionWarnings = append(collectionWarnings, "Stripped feature gates: "+strings.Join(opts.StrippedFeatureGates, "; "))
 	}
@@ -204,6 +203,9 @@ func PrintMultiKueueReport(out io.Writer, report *MultiKueueReport) {
 	}
 	_, _ = fmt.Fprintf(out, "Eval Window:          %s -> %s (%.1fs)\n", startISO, endISO, meta.DurationSec)
 	_, _ = fmt.Fprintf(out, "Prometheus Query End: %s (step=%.6gs)\n", qEndISO, meta.StepSec)
+	for _, warning := range meta.PlacementWarnings {
+		_, _ = fmt.Fprintf(out, "WARNING Placement:    %s\n", warning)
+	}
 	for _, warning := range meta.CollectionWarnings {
 		_, _ = fmt.Fprintf(out, "WARNING: %s\n", warning)
 	}

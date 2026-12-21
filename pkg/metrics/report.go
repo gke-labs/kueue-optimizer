@@ -501,13 +501,17 @@ func RunSingleChamberReport(ctx context.Context, opts SingleChamberReportOptions
 	_, _ = fmt.Fprintln(out, "================================================================================")
 
 	if strings.TrimSpace(opts.JSONOut) != "" {
-		warnings := make([]string, 0, len(promRangeNotes)+len(opts.PlacementWarnings)+len(opts.StrippedFeatureGates)+len(cpDiag.Warnings)+len(histogramResetWarnings)+len(waitTimeResetWarnings)+1)
+		// Keep report.Warnings scoped to metrics-collection, snapshot, reset, and
+		// feature-gate integrity issues. Advisory host-environment notices
+		// (PlacementWarnings and cpDiag.Warnings) are printed in the header and
+		// preserved in metadata.placementWarnings / diagnostics.warnings so
+		// single-node or CI clusters (e.g. kind) do not falsely fail functional
+		// verification on unavoidable host co-location or runner CPU noise.
+		warnings := make([]string, 0, len(promRangeNotes)+len(opts.StrippedFeatureGates)+len(histogramResetWarnings)+len(waitTimeResetWarnings)+1)
 		warnings = append(warnings, promRangeNotes...)
-		warnings = append(warnings, opts.PlacementWarnings...)
 		if len(opts.StrippedFeatureGates) > 0 {
 			warnings = append(warnings, "Stripped feature gates: "+strings.Join(opts.StrippedFeatureGates, "; "))
 		}
-		warnings = append(warnings, cpDiag.Warnings...)
 		if snapshotErr != nil {
 			warnings = append(warnings, fmt.Sprintf("Failed to capture live cluster snapshot: %s", sanitizeErrorSummary(snapshotErr.Error(), 180)))
 		}

@@ -461,3 +461,43 @@ func TestMultiKueueManagerlessRankStaleReconAndTimelineParity(t *testing.T) {
 		t.Errorf("stale offline worker-01 infra-pod should not appear in fleet subtitle, got %s", satFleet.FleetSubtitle)
 	}
 }
+
+func TestMultiKueuePlacementWarningsSeparateFromCollectionWarnings(t *testing.T) {
+	bundle := &MultiKueueMetricsBundle{
+		StartEpoch:    100.0,
+		EndEpoch:      200.0,
+		QueryEndEpoch: 200.0,
+		Step:          1.0,
+		Manager: &ChamberMetricsPayload{
+			Name:      "management",
+			Namespace: "ci-mk01-mgr",
+			Snapshot:  &k8sclient.ClusterSnapshot{CapturedAtEpoch: 200.0},
+		},
+		Workers: map[string]*ChamberMetricsPayload{
+			"worker-01": {
+				Name:      "worker-01",
+				Namespace: "ci-mk01-worker-01",
+				Snapshot:  &k8sclient.ClusterSnapshot{CapturedAtEpoch: 200.0},
+			},
+		},
+	}
+
+	placementWarn := `Host-node co-location across chambers: kueue-controller-manager in 'ci-mk01-mgr' shares node "kind-control-plane" with chamber(s) [ci-mk01-worker-01]`
+	report := ComputeMultiKueueReport(bundle, MultiKueueReportOptions{
+		ManagerNamespace:  "ci-mk01-mgr",
+		WorkloadNamespace: "ai-lab",
+		PlacementWarnings: []string{placementWarn},
+	})
+	if len(report.Metadata.PlacementWarnings) != 1 || report.Metadata.PlacementWarnings[0] != placementWarn {
+		t.Errorf("expected placementWarnings preserved in metadata, got %v", report.Metadata.PlacementWarnings)
+	}
+	if len(report.Metadata.CollectionWarnings) != 0 {
+		t.Errorf("expected placementWarnings NOT to pollute metadata.collectionWarnings, got %v", report.Metadata.CollectionWarnings)
+	}
+
+	var buf bytes.Buffer
+	PrintMultiKueueReport(&buf, report)
+	if !strings.Contains(buf.String(), "WARNING Placement:    "+placementWarn) {
+		t.Errorf("expected WARNING Placement line in MultiKueue text report, got:\n%s", buf.String())
+	}
+}
