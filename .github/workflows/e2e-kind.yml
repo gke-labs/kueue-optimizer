@@ -222,6 +222,24 @@ jobs:
             exit 1
           fi
 
+      - name: Run t0 PodGroup bootstrap E2E (st32 mixed Kueue t0 workloads & infra-pods)
+        run: |
+          set -euo pipefail
+
+          ./bin/kueue-optimizer testrunner \
+            testscenarios/self-tests/st32-t0-mixed-kueue-workloads-and-infra-pods \
+            --resource-profile small \
+            --namespace kueue-optimizer-e2e-st32 \
+            --port 16432 \
+            --metrics-json-out "${DIAG_DIR}/st32-metrics.json" \
+            2>&1 | tee "${DIAG_DIR}/st32.log"
+
+          ./bin/kueue-optimizer verify self-test \
+            --scenario st32 \
+            --metrics-json "${DIAG_DIR}/st32-metrics.json" \
+            --log "${DIAG_DIR}/st32.log" \
+            --check-namespaces
+
       - name: Collect cluster diagnostics on failure
         if: failure()
         run: |

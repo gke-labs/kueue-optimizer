@@ -86,13 +86,17 @@ func (s *singleClusterReplayState) popDueDeletionBurst(
 		return logical, logical != inc
 	}
 	recordKeys := func(d ScheduledWorkflowDeletion) {
-		seenApplied[[2]string{d.Namespace, d.AppliedName}] = true
-		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
-		seenInc[inc] = true
-		logical, isPGMemberDel := resolveLogical(d)
-		seenAnyLogical[logical] = true
-		if !isPGMemberDel {
-			seenWholeLogical[logical] = true
+		if d.AppliedName != "" {
+			seenApplied[[2]string{d.Namespace, d.AppliedName}] = true
+		}
+		if d.Name != "" || d.AppliedName != "" {
+			inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+			seenInc[inc] = true
+			logical, isPGMemberDel := resolveLogical(d)
+			seenAnyLogical[logical] = true
+			if !isPGMemberDel {
+				seenWholeLogical[logical] = true
+			}
 		}
 		for _, n := range d.InitialWorkloadNames {
 			seenInitWL[[2]string{d.Namespace, n}] = true
@@ -102,20 +106,22 @@ func (s *singleClusterReplayState) popDueDeletionBurst(
 		}
 	}
 	conflicts := func(d ScheduledWorkflowDeletion) bool {
-		if seenApplied[[2]string{d.Namespace, d.AppliedName}] {
+		if d.AppliedName != "" && seenApplied[[2]string{d.Namespace, d.AppliedName}] {
 			return true
 		}
-		inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
-		if seenInc[inc] {
-			return true
-		}
-		logical, isPGMemberDel := resolveLogical(d)
-		if isPGMemberDel {
-			if seenWholeLogical[logical] {
+		if d.Name != "" || d.AppliedName != "" {
+			inc := OwnerKey{Namespace: d.Namespace, Kind: d.ObjectKind, Name: d.Name, IncarnationIndex: d.IncarnationIndex}
+			if seenInc[inc] {
 				return true
 			}
-		} else if seenAnyLogical[logical] || seenWholeLogical[inc] {
-			return true
+			logical, isPGMemberDel := resolveLogical(d)
+			if isPGMemberDel {
+				if seenWholeLogical[logical] {
+					return true
+				}
+			} else if seenAnyLogical[logical] || seenWholeLogical[inc] {
+				return true
+			}
 		}
 		for _, n := range d.InitialWorkloadNames {
 			if seenInitWL[[2]string{d.Namespace, n}] {
