@@ -154,7 +154,6 @@ func ReleaseT0PodCompletionHold(ctx context.Context, federation *chamber.MultiKu
 	return firstErr
 }
 
-
 func appendUniquePodKeys(dst *[][2]string, podKeys [][2]string) {
 	if len(podKeys) == 0 {
 		return
@@ -181,6 +180,9 @@ func bootstrapClusterLocalInitialState(
 	onHeldPods func([][2]string),
 	out io.Writer,
 ) ([][2]string, [][2]string, error) {
+	if len(localIWLs) > 0 && out != nil {
+		fmt.Fprintf(out, "    -> %s: bootstrapping %d local t0 PodGroup workload(s)...\n", clusterLabel, len(localIWLs))
+	}
 	preparedPods := prepareT0BootstrapPods(localIWLs, bundle.InitialPods, false)
 	heldPods := preparedPods.HeldPodKeys
 	if onHeldPods != nil && len(heldPods) > 0 {
@@ -204,9 +206,6 @@ func bootstrapClusterLocalInitialState(
 
 	var finiteKeys [][2]string
 	if len(localIWLs) > 0 {
-		if out != nil {
-			fmt.Fprintf(out, "    -> %s: bootstrapping %d local t0 PodGroup workload(s)...\n", clusterLabel, len(localIWLs))
-		}
 		stamped := StampInitialWorkloadsForBootstrap(localIWLs, nowTime)
 		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
 			return nil, heldPods, err

@@ -126,6 +126,18 @@ func ApplyScenarioQueuesAndWait(
 		return time.Time{}, err
 	}
 
+	if len(opts.InitialWorkloads) > 0 && out != nil {
+		wlPodTotal := 0
+		for _, w := range opts.InitialWorkloads {
+			wlPodTotal += len(w.Pods)
+		}
+		fmt.Fprintf(
+			out,
+			"==> Bootstrapping %d pre-admitted t0 Kueue PodGroup Workload(s) (%d pod(s)) before queue activation...\n",
+			len(opts.InitialWorkloads), wlPodTotal,
+		)
+	}
+
 	opts.HoldState.Reset()
 	var t0PodsStarted time.Time
 	preparedPods := prepareT0BootstrapPods(opts.InitialWorkloads, opts.InitialPods, opts.HoldFiniteT0Pods)
@@ -174,17 +186,6 @@ func ApplyScenarioQueuesAndWait(
 	}
 
 	if len(opts.InitialWorkloads) > 0 {
-		wlPodTotal := 0
-		for _, w := range opts.InitialWorkloads {
-			wlPodTotal += len(w.Pods)
-		}
-		if out != nil {
-			fmt.Fprintf(
-				out,
-				"==> Bootstrapping %d pre-admitted t0 Kueue PodGroup Workload(s) (%d pod(s)) before queue activation...\n",
-				len(opts.InitialWorkloads), wlPodTotal,
-			)
-		}
 		stamped := StampInitialWorkloadsForBootstrap(opts.InitialWorkloads, time.Now().UTC())
 		if err := client.ApplyPreAdmittedWorkloadsParallel(ctx, stamped, 16); err != nil {
 			return t0PodsStarted, err
