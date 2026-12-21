@@ -48,7 +48,7 @@ type SanitizeFeatureGatesResult struct {
 	StrictViolations []string
 }
 
-// KnownKueueFeatureGates lists known Kueue feature gates (synced with sigs.k8s.io/kueue v0.21.0)
+// KnownKueueFeatureGates lists known Kueue feature gates (synced with sigs.k8s.io/kueue v0.21.1)
 // used to strip unrecognized or graduated/removed gates scraped from older clusters.
 var KnownKueueFeatureGates = map[string]bool{
 	"AdmissionFairSharing":                                             true,
@@ -95,6 +95,7 @@ var KnownKueueFeatureGates = map[string]bool{
 	"FlavorFungibility":                                                true,
 	"FlavorFungibilityPreserveScanProgress":                            true,
 	"HighMaxParallelismWithinReconcile":                                true,
+	"JobsWatchWorkloadPriorityClasses":                                 true,
 	"KubeRayEvictOnInconsistentTopologyRequest":                        true,
 	"KubeRayServiceUsingTopLevelSuspend":                               true,
 	"KueueDRADeviceFeasibility":                                        true,
@@ -181,6 +182,7 @@ var KnownKueueFeatureGates = map[string]bool{
 	"TopologyAwareScheduling":                                          true,
 	"UnadmittedWorkloadsExplicitStatus":                                true,
 	"UnadmittedWorkloadsObservability":                                 true,
+	"ValidateEffectiveRequestsOnPodTemplateUpdate":                     true,
 	"ValidateRayAndSparkJobUpdates":                                    true,
 	"VectorizedResourceRequests":                                       true,
 	"VisibilityOnDemand":                                               true,
@@ -259,6 +261,7 @@ var DefaultOffKueueFeatureGates = map[string]bool{
 	"TASRespectNodeAffinityPreferred":                                  true,
 	"TASTopologySpreading":                                             true,
 	"UnadmittedWorkloadsExplicitStatus":                                true,
+	"ValidateEffectiveRequestsOnPodTemplateUpdate":                     true,
 	"WaitForPodsReadyMaxNotReady":                                      true,
 	"WaitForPodsReadyUnscheduledTimeout":                               true,
 	"WorkloadLevelWaitForPodsReady":                                    true,
