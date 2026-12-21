@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 
 	"go.yaml.in/yaml/v3"
 	corev1 "k8s.io/api/core/v1"
@@ -225,6 +226,7 @@ func TransformKueue(opts TransformKueueOptions) error {
 	}
 
 	var otherCRDs []*unstructured.Unstructured
+	seenCRDs := make(map[string]bool)
 	var workloadsCRD *unstructured.Unstructured
 	var bootstrapDocs []*unstructured.Unstructured
 	var managerConfigStr string
@@ -272,8 +274,11 @@ func TransformKueue(opts TransformKueueOptions) error {
 		case kind == "CustomResourceDefinition" && apiVersion == "apiextensions.k8s.io/v1":
 			transformCRD(doc, opts.CABundle)
 			if name == "workloads.kueue.x-k8s.io" {
-				workloadsCRD = doc
-			} else {
+				if workloadsCRD == nil {
+					workloadsCRD = doc
+				}
+			} else if !seenCRDs[name] {
+				seenCRDs[name] = true
 				otherCRDs = append(otherCRDs, doc)
 			}
 
@@ -320,6 +325,9 @@ func TransformKueue(opts TransformKueueOptions) error {
 	if err := os.WriteFile(opts.OutConfigPath, []byte(managerConfigStr), 0o644); err != nil {
 		return fmt.Errorf("write %q: %w", opts.OutConfigPath, err)
 	}
+	sort.Slice(otherCRDs, func(i, j int) bool {
+		return otherCRDs[i].GetName() < otherCRDs[j].GetName()
+	})
 	if err := writeYAMLDocsFile(opts.OutCRDsPath, otherCRDs, "Kueue CRDs"); err != nil {
 		return err
 	}

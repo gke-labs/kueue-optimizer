@@ -659,3 +659,87 @@ func TestFeatureGateTablesSyncedWithKueueV021(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderKueueControllerConfigDisablesGatesWithMissingCRDs(t *testing.T) {
+	writeStage := func(crdsYAML string) string {
+		t.Helper()
+		baseDst := t.TempDir()
+		cfgDir := filepath.Join(baseDst, "config")
+		manDir := filepath.Join(baseDst, "manifests")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(manDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		baseCfg := "apiVersion: config.kueue.x-k8s.io/v1beta2\nkind: Configuration\n"
+		if err := os.WriteFile(filepath.Join(cfgDir, "controller_manager_config.yaml"), []byte(baseCfg), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(manDir, "kueue-crds.yaml"), []byte(crdsYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return baseDst
+	}
+
+	minimalCRDs := `apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: clusterqueues.kueue.x-k8s.io
+`
+	missingBase := writeStage(minimalCRDs)
+	_, gotFG, warns, err := RenderKueueControllerConfig(missingBase, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DynamicQuotaOrchestration": true,
+			"DQOLocalCapacityProvider":  true,
+			"ConfigurablePreemptions":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderKueueControllerConfig(missing CRDs): %v", err)
+	}
+	for _, g := range []string{"DynamicQuotaOrchestration", "DQOLocalCapacityProvider", "ConfigurablePreemptions"} {
+		val, present := gotFG[g]
+		if !present || val {
+			t.Errorf("expected gate %q explicitly set to false when required CRD missing, got present=%v val=%v (all=%v)", g, present, val, gotFG)
+		}
+	}
+	if len(warns) < 3 {
+		t.Errorf("expected warnings for disabled gates, got %v", warns)
+	}
+
+	fullCRDs := minimalCRDs + `---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: dynamicquotaorchestrators.kueue.x-k8s.io
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: capacityproviders.kueue.x-k8s.io
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: preemptionconfigs.kueue.x-k8s.io
+`
+	fullBase := writeStage(fullCRDs)
+	_, gotFGFull, warnsFull, err := RenderKueueControllerConfig(fullBase, RenderKueueControllerConfigOptions{
+		SetFeatureGates: true,
+		FeatureGates: map[string]bool{
+			"DynamicQuotaOrchestration": true,
+			"DQOLocalCapacityProvider":  true,
+			"ConfigurablePreemptions":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("RenderKueueControllerConfig(full CRDs): %v", err)
+	}
+	for _, g := range []string{"DynamicQuotaOrchestration", "DQOLocalCapacityProvider", "ConfigurablePreemptions"} {
+		if !gotFGFull[g] {
+			t.Errorf("expected gate %q to remain true when required CRDs are bundled, got %v (warns=%v)", g, gotFGFull, warnsFull)
+		}
+	}
+}

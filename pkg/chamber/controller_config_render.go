@@ -367,12 +367,20 @@ func RenderKueueControllerConfigDetailed(
 			opts.AllowUnknownFeatureGates,
 		)
 		sanitizedFG = fgRes.Cleaned
-		warnings = fgRes.Warnings
-		stripped = fgRes.Stripped
-		if opts.StrictFeatureGates && len(fgRes.StrictViolations) > 0 {
+		warnings = append([]string(nil), fgRes.Warnings...)
+		stripped = append([]string(nil), fgRes.Stripped...)
+		strictViolations := append([]string(nil), fgRes.StrictViolations...)
+		if availableCRDs := DiscoverBundledCRDNames(baseDst); len(availableCRDs) > 0 {
+			var crdWarnings, crdStripped []string
+			sanitizedFG, crdWarnings, crdStripped = FilterFeatureGatesByAvailableCRDsDetailed(sanitizedFG, availableCRDs)
+			warnings = append(warnings, crdWarnings...)
+			stripped = append(stripped, crdStripped...)
+			strictViolations = append(strictViolations, crdWarnings...)
+		}
+		if opts.StrictFeatureGates && len(strictViolations) > 0 {
 			return "", nil, warnings, stripped, fmt.Errorf(
 				"%w: %s (re-run without --strict-feature-gates to strip incompatible gates automatically)",
-				ErrStrictFeatureGateRejected, strings.Join(fgRes.StrictViolations, "; "),
+				ErrStrictFeatureGateRejected, strings.Join(strictViolations, "; "),
 			)
 		}
 		if opts.EmitFeatureGateWarnings {

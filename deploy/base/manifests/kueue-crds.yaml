@@ -14,102 +14,325 @@ spec:
     listKind: AdmissionCheckList
     plural: admissionchecks
     shortNames:
-    - ac
+      - ac
     singular: admissioncheck
   scope: Cluster
   versions:
-  - name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              controllerName:
-                maxLength: 253
-                minLength: 1
-                type: string
-                x-kubernetes-validations:
-                - message: field is immutable
-                  rule: self == oldSelf
-              parameters:
-                properties:
-                  apiGroup:
-                    maxLength: 253
-                    minLength: 1
-                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                    type: string
-                  kind:
-                    maxLength: 63
-                    minLength: 1
-                    pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
-                    type: string
-                  name:
-                    maxLength: 63
-                    minLength: 1
-                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                    type: string
-                required:
-                - apiGroup
-                - kind
-                - name
-                type: object
-            required:
-            - controllerName
-            type: object
-          status:
-            properties:
-              conditions:
-                items:
+    - name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                controllerName:
+                  maxLength: 253
+                  minLength: 1
+                  type: string
+                  x-kubernetes-validations:
+                    - message: field is immutable
+                      rule: self == oldSelf
+                parameters:
                   properties:
-                    lastTransitionTime:
-                      format: date-time
-                      type: string
-                    message:
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      maxLength: 1024
+                    apiGroup:
+                      maxLength: 253
                       minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
-                    status:
-                      enum:
-                      - 'True'
-                      - 'False'
-                      - Unknown
+                    kind:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
                       type: string
-                    type:
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                    name:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                   required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
+                    - apiGroup
+                    - kind
+                    - name
                   type: object
-                maxItems: 16
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
+              required:
+                - controllerName
+              type: object
+            status:
+              properties:
+                conditions:
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: capacitybufferconfigs.kueue.x-k8s.io
+spec:
+  group: kueue.x-k8s.io
+  names:
+    kind: CapacityBufferConfig
+    listKind: CapacityBufferConfigList
+    plural: capacitybufferconfigs
+    shortNames:
+      - cbc
+    singular: capacitybufferconfig
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                managedResources:
+                  items:
+                    type: string
+                  maxItems: 100
+                  type: array
+                  x-kubernetes-list-type: set
+                retryStrategy:
+                  default:
+                    backoffBaseSeconds: 60
+                    backoffMaxSeconds: 1800
+                  properties:
+                    backoffBaseSeconds:
+                      default: 60
+                      format: int32
+                      minimum: 1
+                      type: integer
+                    backoffMaxSeconds:
+                      default: 1800
+                      format: int32
+                      minimum: 1
+                      type: integer
+                  type: object
+                  x-kubernetes-validations:
+                    - message: backoffBaseSeconds must be less than or equal to backoffMaxSeconds
+                      rule: '!has(self.backoffBaseSeconds) || !has(self.backoffMaxSeconds) || self.backoffBaseSeconds <= self.backoffMaxSeconds'
+                timeoutSeconds:
+                  format: int32
+                  minimum: 1
+                  type: integer
+              type: object
+          type: object
+      served: true
+      storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: capacityproviders.kueue.x-k8s.io
+spec:
+  group: kueue.x-k8s.io
+  names:
+    kind: CapacityProvider
+    listKind: CapacityProviderList
+    plural: capacityproviders
+    shortNames:
+      - cp
+    singular: capacityprovider
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                controllerName:
+                  maxLength: 253
+                  minLength: 1
+                  type: string
+                  x-kubernetes-validations:
+                    - message: field is immutable
+                      rule: self == oldSelf
+                orchestratedFlavors:
+                  items:
+                    properties:
+                      name:
+                        maxLength: 253
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                      - name
+                    type: object
+                  maxItems: 64
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+                parameters:
+                  properties:
+                    apiGroup:
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    kind:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    name:
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                    - apiGroup
+                    - kind
+                    - name
+                  type: object
+              required:
+                - controllerName
+                - orchestratedFlavors
+              type: object
+            status:
+              properties:
+                capacity:
+                  properties:
+                    flavors:
+                      items:
+                        properties:
+                          name:
+                            maxLength: 253
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                          resources:
+                            additionalProperties:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            type: object
+                            x-kubernetes-validations:
+                              - message: resource capacity must have at most 64 entries
+                                rule: size(self) <= 64
+                        required:
+                          - name
+                          - resources
+                        type: object
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
+                  required:
+                    - flavors
+                  type: object
+                conditions:
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -125,557 +348,551 @@ spec:
     strategy: Webhook
     webhook:
       clientConfig:
+        caBundle: __KWOK_CA_BUNDLE__
         service:
           name: kueue-webhook-service
           namespace: kueue-system
           path: /convert
           port: 9443
-        caBundle: __KWOK_CA_BUNDLE__
       conversionReviewVersions:
-      - v1
+        - v1
   group: kueue.x-k8s.io
   names:
     kind: ClusterQueue
     listKind: ClusterQueueList
     plural: clusterqueues
     shortNames:
-    - cq
+      - cq
     singular: clusterqueue
   scope: Cluster
   versions:
-  - additionalPrinterColumns:
-    - jsonPath: .spec.cohortName
-      name: Cohort
-      type: string
-    - jsonPath: .spec.queueingStrategy
-      name: Strategy
-      priority: 1
-      type: string
-    - jsonPath: .status.pendingWorkloads
-      name: Pending Workloads
-      type: integer
-    - jsonPath: .status.admittedWorkloads
-      name: Admitted Workloads
-      priority: 1
-      type: integer
-    - jsonPath: .status.conditions[?(@.type=='Active')].status
-      name: Active
-      priority: 1
-      type: string
-    - jsonPath: .status.conditions[?(@.type=='Active')].reason
-      name: Reason
-      priority: 1
-      type: string
-    name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              admissionChecksStrategy:
-                properties:
-                  admissionChecks:
-                    items:
-                      properties:
-                        name:
-                          maxLength: 316
-                          minLength: 1
-                          type: string
-                        onFlavors:
-                          items:
-                            maxLength: 253
-                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                            type: string
-                          maxItems: 64
-                          type: array
-                          x-kubernetes-list-type: set
-                      required:
-                      - name
-                      type: object
-                    maxItems: 64
-                    minItems: 1
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - name
-                    x-kubernetes-list-type: map
-                required:
-                - admissionChecks
-                type: object
-              admissionScope:
-                properties:
-                  admissionMode:
-                    enum:
-                    - UsageBasedAdmissionFairSharing
-                    - NoAdmissionFairSharing
-                    type: string
-                required:
-                - admissionMode
-                type: object
-              cohortName:
-                maxLength: 253
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
-              concurrentAdmissionPolicy:
-                properties:
-                  migration:
-                    properties:
-                      constraints:
-                        properties:
-                          lastAcceptableFlavorName:
-                            maxLength: 253
-                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                            type: string
-                        type: object
-                      mode:
-                        enum:
-                        - TryPreferredFlavors
-                        - RetainFirstAdmission
-                        maxLength: 253
-                        type: string
-                    required:
-                    - mode
-                    type: object
-                required:
-                - migration
-                type: object
-              fairSharing:
-                properties:
-                  weight:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    default: 1
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                type: object
-              flavorFungibility:
-                default: {}
-                properties:
-                  preference:
-                    enum:
-                    - BorrowingOverPreemption
-                    - PreemptionOverBorrowing
-                    type: string
-                  whenCanBorrow:
-                    default: MayStopSearch
-                    enum:
-                    - MayStopSearch
-                    - TryNextFlavor
-                    type: string
-                  whenCanPreempt:
-                    default: TryNextFlavor
-                    enum:
-                    - MayStopSearch
-                    - TryNextFlavor
-                    type: string
-                type: object
-                x-kubernetes-validations:
-                - message: preference can only be set when both whenCanBorrow and
-                    whenCanPreempt are TryNextFlavor
-                  rule: '!has(self.preference) || (self.whenCanBorrow == ''TryNextFlavor''
-                    && self.whenCanPreempt == ''TryNextFlavor'')'
-              namespaceSelector:
-                properties:
-                  matchExpressions:
-                    items:
-                      properties:
-                        key:
-                          type: string
-                        operator:
-                          type: string
-                        values:
-                          items:
-                            type: string
-                          type: array
-                          x-kubernetes-list-type: atomic
-                      required:
-                      - key
-                      - operator
-                      type: object
-                    type: array
-                    x-kubernetes-list-type: atomic
-                  matchLabels:
-                    additionalProperties:
-                      type: string
-                    type: object
-                type: object
-                x-kubernetes-map-type: atomic
-              preemption:
-                default: {}
-                properties:
-                  borrowWithinCohort:
-                    default: {}
-                    properties:
-                      maxPriorityThreshold:
-                        format: int32
-                        type: integer
-                      policy:
-                        default: Never
-                        enum:
-                        - Never
-                        - LowerPriority
-                        type: string
-                    type: object
-                  reclaimWithinCohort:
-                    default: Never
-                    enum:
-                    - Never
-                    - LowerPriority
-                    - Any
-                    type: string
-                  withinClusterQueue:
-                    default: Never
-                    enum:
-                    - Never
-                    - LowerPriority
-                    - LowerOrNewerEqualPriority
-                    type: string
-                type: object
-                x-kubernetes-validations:
-                - message: reclaimWithinCohort=Never and borrowWithinCohort.Policy!=Never
-                  rule: '!(self.reclaimWithinCohort == ''Never'' && has(self.borrowWithinCohort)
-                    &&  self.borrowWithinCohort.policy != ''Never'')'
-              queueingStrategy:
-                default: BestEffortFIFO
-                enum:
-                - StrictFIFO
-                - BestEffortFIFO
-                type: string
-              resourceGroups:
-                items:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.cohortName
+          name: Cohort
+          type: string
+        - jsonPath: .spec.queueingStrategy
+          name: Strategy
+          priority: 1
+          type: string
+        - jsonPath: .status.pendingWorkloads
+          name: Pending Workloads
+          type: integer
+        - jsonPath: .status.admittedWorkloads
+          name: Admitted Workloads
+          priority: 1
+          type: integer
+        - jsonPath: .status.conditions[?(@.type=='Active')].status
+          name: Active
+          priority: 1
+          type: string
+        - jsonPath: .status.conditions[?(@.type=='Active')].reason
+          name: Reason
+          priority: 1
+          type: string
+      name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                admissionChecksStrategy:
                   properties:
-                    coveredResources:
-                      items:
-                        type: string
-                      maxItems: 64
-                      minItems: 1
-                      type: array
-                      x-kubernetes-list-type: atomic
-                    flavors:
+                    admissionChecks:
                       items:
                         properties:
                           name:
-                            maxLength: 253
-                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            maxLength: 316
+                            minLength: 1
                             type: string
-                          resources:
+                          onFlavors:
+                            items:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                            maxItems: 64
+                            type: array
+                            x-kubernetes-list-type: set
+                        required:
+                          - name
+                        type: object
+                      maxItems: 64
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
+                  required:
+                    - admissionChecks
+                  type: object
+                admissionScope:
+                  properties:
+                    admissionMode:
+                      enum:
+                        - UsageBasedAdmissionFairSharing
+                        - NoAdmissionFairSharing
+                      type: string
+                  required:
+                    - admissionMode
+                  type: object
+                cohortName:
+                  maxLength: 253
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                  type: string
+                concurrentAdmissionPolicy:
+                  properties:
+                    migration:
+                      properties:
+                        constraints:
+                          properties:
+                            lastAcceptableFlavorName:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                          type: object
+                        mode:
+                          enum:
+                            - TryPreferredFlavors
+                            - RetainFirstAdmission
+                          maxLength: 253
+                          type: string
+                      required:
+                        - mode
+                      type: object
+                  required:
+                    - migration
+                  type: object
+                fairSharing:
+                  properties:
+                    weight:
+                      anyOf:
+                        - type: integer
+                        - type: string
+                      default: 1
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                  type: object
+                flavorFungibility:
+                  default: {}
+                  properties:
+                    preference:
+                      enum:
+                        - BorrowingOverPreemption
+                        - PreemptionOverBorrowing
+                      type: string
+                    whenCanBorrow:
+                      default: MayStopSearch
+                      enum:
+                        - MayStopSearch
+                        - TryNextFlavor
+                      type: string
+                    whenCanPreempt:
+                      default: TryNextFlavor
+                      enum:
+                        - MayStopSearch
+                        - TryNextFlavor
+                      type: string
+                  type: object
+                  x-kubernetes-validations:
+                    - message: preference can only be set when both whenCanBorrow and whenCanPreempt are TryNextFlavor
+                      rule: '!has(self.preference) || (self.whenCanBorrow == ''TryNextFlavor'' && self.whenCanPreempt == ''TryNextFlavor'')'
+                namespaceSelector:
+                  properties:
+                    matchExpressions:
+                      items:
+                        properties:
+                          key:
+                            type: string
+                          operator:
+                            type: string
+                          values:
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                          - key
+                          - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                preemption:
+                  default: {}
+                  properties:
+                    borrowWithinCohort:
+                      default: {}
+                      properties:
+                        maxPriorityThreshold:
+                          format: int32
+                          type: integer
+                        policy:
+                          default: Never
+                          enum:
+                            - Never
+                            - LowerPriority
+                          type: string
+                      type: object
+                    reclaimWithinCohort:
+                      default: Never
+                      enum:
+                        - Never
+                        - LowerPriority
+                        - Any
+                      type: string
+                    withinClusterQueue:
+                      default: Never
+                      enum:
+                        - Never
+                        - LowerPriority
+                        - LowerOrNewerEqualPriority
+                      type: string
+                  type: object
+                  x-kubernetes-validations:
+                    - message: reclaimWithinCohort=Never and borrowWithinCohort.Policy!=Never
+                      rule: '!(self.reclaimWithinCohort == ''Never'' && has(self.borrowWithinCohort) &&  self.borrowWithinCohort.policy != ''Never'')'
+                queueingStrategy:
+                  default: BestEffortFIFO
+                  enum:
+                    - StrictFIFO
+                    - BestEffortFIFO
+                  type: string
+                resourceGroups:
+                  items:
+                    properties:
+                      coveredResources:
+                        items:
+                          type: string
+                        maxItems: 64
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      flavors:
+                        items:
+                          properties:
+                            name:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                            resources:
+                              items:
+                                properties:
+                                  borrowingLimit:
+                                    anyOf:
+                                      - type: integer
+                                      - type: string
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                  lendingLimit:
+                                    anyOf:
+                                      - type: integer
+                                      - type: string
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                  name:
+                                    type: string
+                                  nominalQuota:
+                                    anyOf:
+                                      - type: integer
+                                      - type: string
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                required:
+                                  - name
+                                  - nominalQuota
+                                type: object
+                              maxItems: 64
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-map-keys:
+                                - name
+                              x-kubernetes-list-type: map
+                          required:
+                            - name
+                            - resources
+                          type: object
+                        maxItems: 64
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                          - name
+                        x-kubernetes-list-type: map
+                    required:
+                      - coveredResources
+                      - flavors
+                    type: object
+                    x-kubernetes-validations:
+                      - message: flavors must have the same number of resources as the coveredResources
+                        rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-type: atomic
+                stopPolicy:
+                  default: None
+                  enum:
+                    - None
+                    - Hold
+                    - HoldAndDrain
+                  type: string
+              type: object
+              x-kubernetes-validations:
+                - message: borrowingLimit must be nil when cohort is empty
+                  rule: '!has(self.cohortName) && has(self.resourceGroups) ? self.resourceGroups.all(rg, rg.flavors.all(f, f.resources.all(r, !has(r.borrowingLimit)))) : true'
+            status:
+              properties:
+                admittedWorkloads:
+                  format: int32
+                  type: integer
+                conditions:
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                effectiveQuotas:
+                  properties:
+                    orchestratorRef:
+                      properties:
+                        apiGroup:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                        kind:
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        name:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - apiGroup
+                        - kind
+                        - name
+                      type: object
+                    resourceGroups:
+                      items:
+                        properties:
+                          coveredResources:
+                            items:
+                              type: string
+                            maxItems: 64
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          flavors:
                             items:
                               properties:
-                                borrowingLimit:
-                                  anyOf:
-                                  - type: integer
-                                  - type: string
-                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  x-kubernetes-int-or-string: true
-                                lendingLimit:
-                                  anyOf:
-                                  - type: integer
-                                  - type: string
-                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  x-kubernetes-int-or-string: true
                                 name:
+                                  maxLength: 253
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                                   type: string
-                                nominalQuota:
-                                  anyOf:
-                                  - type: integer
-                                  - type: string
-                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  x-kubernetes-int-or-string: true
+                                resources:
+                                  items:
+                                    properties:
+                                      borrowingLimit:
+                                        anyOf:
+                                          - type: integer
+                                          - type: string
+                                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                        x-kubernetes-int-or-string: true
+                                      lendingLimit:
+                                        anyOf:
+                                          - type: integer
+                                          - type: string
+                                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                        x-kubernetes-int-or-string: true
+                                      name:
+                                        type: string
+                                      nominalQuota:
+                                        anyOf:
+                                          - type: integer
+                                          - type: string
+                                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                        x-kubernetes-int-or-string: true
+                                    required:
+                                      - name
+                                      - nominalQuota
+                                    type: object
+                                  maxItems: 64
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-map-keys:
+                                    - name
+                                  x-kubernetes-list-type: map
                               required:
-                              - name
-                              - nominalQuota
+                                - name
+                                - resources
                               type: object
                             maxItems: 64
                             minItems: 1
                             type: array
                             x-kubernetes-list-map-keys:
-                            - name
+                              - name
                             x-kubernetes-list-type: map
                         required:
-                        - name
-                        - resources
+                          - coveredResources
+                          - flavors
                         type: object
-                      maxItems: 64
-                      minItems: 1
+                        x-kubernetes-validations:
+                          - message: flavors must have the same number of resources as the coveredResources
+                            rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
+                      maxItems: 16
                       type: array
-                      x-kubernetes-list-map-keys:
-                      - name
-                      x-kubernetes-list-type: map
+                      x-kubernetes-list-type: atomic
                   required:
-                  - coveredResources
-                  - flavors
+                    - orchestratorRef
+                    - resourceGroups
                   type: object
-                  x-kubernetes-validations:
-                  - message: flavors must have the same number of resources as the
-                      coveredResources
-                    rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
-                maxItems: 16
-                type: array
-                x-kubernetes-list-type: atomic
-              stopPolicy:
-                default: None
-                enum:
-                - None
-                - Hold
-                - HoldAndDrain
-                type: string
-            type: object
-            x-kubernetes-validations:
-            - message: borrowingLimit must be nil when cohort is empty
-              rule: '!has(self.cohortName) && has(self.resourceGroups) ? self.resourceGroups.all(rg,
-                rg.flavors.all(f, f.resources.all(r, !has(r.borrowingLimit)))) : true'
-          status:
-            properties:
-              admittedWorkloads:
-                format: int32
-                type: integer
-              conditions:
-                items:
+                fairSharing:
                   properties:
-                    lastTransitionTime:
-                      format: date-time
-                      type: string
-                    message:
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
+                    weightedShare:
                       format: int64
-                      minimum: 0
                       type: integer
-                    reason:
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      enum:
-                      - 'True'
-                      - 'False'
-                      - Unknown
-                      type: string
-                    type:
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
                   required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
+                    - weightedShare
                   type: object
-                maxItems: 16
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-              effectiveQuotas:
-                properties:
-                  orchestratorRef:
+                flavorsReservation:
+                  items:
                     properties:
-                      apiGroup:
-                        maxLength: 253
-                        minLength: 1
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                        type: string
-                      kind:
-                        maxLength: 63
-                        minLength: 1
-                        pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
-                        type: string
                       name:
                         maxLength: 253
-                        minLength: 1
                         pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                         type: string
-                    required:
-                    - apiGroup
-                    - kind
-                    - name
-                    type: object
-                  resourceGroups:
-                    items:
-                      properties:
-                        coveredResources:
-                          items:
-                            type: string
-                          maxItems: 64
-                          minItems: 1
-                          type: array
-                          x-kubernetes-list-type: atomic
-                        flavors:
-                          items:
-                            properties:
-                              name:
-                                maxLength: 253
-                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                                type: string
-                              resources:
-                                items:
-                                  properties:
-                                    borrowingLimit:
-                                      anyOf:
-                                      - type: integer
-                                      - type: string
-                                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                      x-kubernetes-int-or-string: true
-                                    lendingLimit:
-                                      anyOf:
-                                      - type: integer
-                                      - type: string
-                                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                      x-kubernetes-int-or-string: true
-                                    name:
-                                      type: string
-                                    nominalQuota:
-                                      anyOf:
-                                      - type: integer
-                                      - type: string
-                                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                      x-kubernetes-int-or-string: true
-                                  required:
-                                  - name
-                                  - nominalQuota
-                                  type: object
-                                maxItems: 64
-                                minItems: 1
-                                type: array
-                                x-kubernetes-list-map-keys:
-                                - name
-                                x-kubernetes-list-type: map
-                            required:
+                      resources:
+                        items:
+                          properties:
+                            borrowed:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            name:
+                              type: string
+                            total:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                          required:
                             - name
-                            - resources
-                            type: object
-                          maxItems: 64
-                          minItems: 1
-                          type: array
-                          x-kubernetes-list-map-keys:
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
                           - name
-                          x-kubernetes-list-type: map
-                      required:
-                      - coveredResources
-                      - flavors
-                      type: object
-                      x-kubernetes-validations:
-                      - message: flavors must have the same number of resources as
-                          the coveredResources
-                        rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
-                    maxItems: 16
-                    type: array
-                    x-kubernetes-list-type: atomic
-                required:
-                - orchestratorRef
-                - resourceGroups
-                type: object
-              fairSharing:
-                properties:
-                  weightedShare:
-                    format: int64
-                    type: integer
-                required:
-                - weightedShare
-                type: object
-              flavorsReservation:
-                items:
-                  properties:
-                    name:
-                      maxLength: 253
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                      type: string
-                    resources:
-                      items:
-                        properties:
-                          borrowed:
-                            anyOf:
-                            - type: integer
-                            - type: string
-                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                            x-kubernetes-int-or-string: true
-                          name:
-                            type: string
-                          total:
-                            anyOf:
-                            - type: integer
-                            - type: string
-                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                            x-kubernetes-int-or-string: true
-                        required:
-                        - name
-                        type: object
-                      maxItems: 64
-                      type: array
-                      x-kubernetes-list-map-keys:
+                        x-kubernetes-list-type: map
+                    required:
                       - name
-                      x-kubernetes-list-type: map
-                  required:
-                  - name
-                  - resources
-                  type: object
-                maxItems: 64
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
-              flavorsUsage:
-                items:
-                  properties:
-                    name:
-                      maxLength: 253
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                      type: string
-                    resources:
-                      items:
-                        properties:
-                          borrowed:
-                            anyOf:
-                            - type: integer
-                            - type: string
-                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                            x-kubernetes-int-or-string: true
-                          name:
-                            type: string
-                          total:
-                            anyOf:
-                            - type: integer
-                            - type: string
-                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                            x-kubernetes-int-or-string: true
-                        required:
-                        - name
-                        type: object
-                      maxItems: 64
-                      type: array
-                      x-kubernetes-list-map-keys:
+                      - resources
+                    type: object
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+                flavorsUsage:
+                  items:
+                    properties:
+                      name:
+                        maxLength: 253
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      resources:
+                        items:
+                          properties:
+                            borrowed:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            name:
+                              type: string
+                            total:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                          required:
+                            - name
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
+                          - name
+                        x-kubernetes-list-type: map
+                    required:
                       - name
-                      x-kubernetes-list-type: map
-                  required:
-                  - name
-                  - resources
-                  type: object
-                maxItems: 64
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
-              pendingWorkloads:
-                format: int32
-                type: integer
-              reservingWorkloads:
-                format: int32
-                type: integer
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
+                      - resources
+                    type: object
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+                pendingWorkloads:
+                  format: int32
+                  type: integer
+                reservingWorkloads:
+                  format: int32
+                  type: integer
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -691,60 +908,370 @@ spec:
     strategy: Webhook
     webhook:
       clientConfig:
+        caBundle: __KWOK_CA_BUNDLE__
         service:
           name: kueue-webhook-service
           namespace: kueue-system
           path: /convert
           port: 9443
-        caBundle: __KWOK_CA_BUNDLE__
       conversionReviewVersions:
-      - v1
+        - v1
   group: kueue.x-k8s.io
   names:
     kind: Cohort
     listKind: CohortList
     plural: cohorts
     shortNames:
-    - co
+      - co
     singular: cohort
   scope: Cluster
   versions:
-  - name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              fairSharing:
-                properties:
-                  weight:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    default: 1
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                type: object
-              parentName:
-                maxLength: 253
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
-              resourceGroups:
-                items:
+    - name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                fairSharing:
                   properties:
-                    coveredResources:
+                    weight:
+                      anyOf:
+                        - type: integer
+                        - type: string
+                      default: 1
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                  type: object
+                parentName:
+                  maxLength: 253
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                  type: string
+                resourceGroups:
+                  items:
+                    properties:
+                      coveredResources:
+                        items:
+                          type: string
+                        maxItems: 64
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      flavors:
+                        items:
+                          properties:
+                            name:
+                              maxLength: 253
+                              pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                              type: string
+                            resources:
+                              items:
+                                properties:
+                                  borrowingLimit:
+                                    anyOf:
+                                      - type: integer
+                                      - type: string
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                  lendingLimit:
+                                    anyOf:
+                                      - type: integer
+                                      - type: string
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                  name:
+                                    type: string
+                                  nominalQuota:
+                                    anyOf:
+                                      - type: integer
+                                      - type: string
+                                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                    x-kubernetes-int-or-string: true
+                                required:
+                                  - name
+                                  - nominalQuota
+                                type: object
+                              maxItems: 64
+                              minItems: 1
+                              type: array
+                              x-kubernetes-list-map-keys:
+                                - name
+                              x-kubernetes-list-type: map
+                          required:
+                            - name
+                            - resources
+                          type: object
+                        maxItems: 64
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-map-keys:
+                          - name
+                        x-kubernetes-list-type: map
+                    required:
+                      - coveredResources
+                      - flavors
+                    type: object
+                    x-kubernetes-validations:
+                      - message: flavors must have the same number of resources as the coveredResources
+                        rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-type: atomic
+              type: object
+            status:
+              properties:
+                effectiveQuotas:
+                  properties:
+                    orchestratorRef:
+                      properties:
+                        apiGroup:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                        kind:
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        name:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - apiGroup
+                        - kind
+                        - name
+                      type: object
+                    resourceGroups:
                       items:
-                        type: string
-                      maxItems: 64
-                      minItems: 1
+                        properties:
+                          coveredResources:
+                            items:
+                              type: string
+                            maxItems: 64
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          flavors:
+                            items:
+                              properties:
+                                name:
+                                  maxLength: 253
+                                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                  type: string
+                                resources:
+                                  items:
+                                    properties:
+                                      borrowingLimit:
+                                        anyOf:
+                                          - type: integer
+                                          - type: string
+                                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                        x-kubernetes-int-or-string: true
+                                      lendingLimit:
+                                        anyOf:
+                                          - type: integer
+                                          - type: string
+                                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                        x-kubernetes-int-or-string: true
+                                      name:
+                                        type: string
+                                      nominalQuota:
+                                        anyOf:
+                                          - type: integer
+                                          - type: string
+                                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                                        x-kubernetes-int-or-string: true
+                                    required:
+                                      - name
+                                      - nominalQuota
+                                    type: object
+                                  maxItems: 64
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-map-keys:
+                                    - name
+                                  x-kubernetes-list-type: map
+                              required:
+                                - name
+                                - resources
+                              type: object
+                            maxItems: 64
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-map-keys:
+                              - name
+                            x-kubernetes-list-type: map
+                        required:
+                          - coveredResources
+                          - flavors
+                        type: object
+                        x-kubernetes-validations:
+                          - message: flavors must have the same number of resources as the coveredResources
+                            rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
+                      maxItems: 16
                       type: array
                       x-kubernetes-list-type: atomic
+                  required:
+                    - orchestratorRef
+                    - resourceGroups
+                  type: object
+                fairSharing:
+                  properties:
+                    weightedShare:
+                      format: int64
+                      type: integer
+                  required:
+                    - weightedShare
+                  type: object
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: dynamicquotaorchestrators.kueue.x-k8s.io
+spec:
+  group: kueue.x-k8s.io
+  names:
+    kind: DynamicQuotaOrchestrator
+    listKind: DynamicQuotaOrchestratorList
+    plural: dynamicquotaorchestrators
+    shortNames:
+      - dqo
+    singular: dynamicquotaorchestrator
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                capacityDiscovery:
+                  properties:
+                    providers:
+                      items:
+                        properties:
+                          effectiveCapacityMultiplier:
+                            anyOf:
+                              - type: integer
+                              - type: string
+                            default: 1
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                            x-kubernetes-validations:
+                              - message: effectiveCapacityMultiplier must be non-negative
+                                rule: 'type(self) == int ? self >= 0 : sign(quantity(self)) >= 0'
+                          name:
+                            maxLength: 253
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                            type: string
+                        required:
+                          - name
+                        type: object
+                      maxItems: 8
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - name
+                      x-kubernetes-list-type: map
+                  required:
+                    - providers
+                  type: object
+                capacityDistribution:
+                  properties:
+                    effectiveQuotasTTLSeconds:
+                      format: int32
+                      maximum: 604800
+                      minimum: 60
+                      type: integer
+                    subtreeRootQuotaRef:
+                      properties:
+                        kind:
+                          enum:
+                            - ClusterQueue
+                            - Cohort
+                          type: string
+                        name:
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - kind
+                        - name
+                      type: object
+                  required:
+                    - subtreeRootQuotaRef
+                  type: object
+              required:
+                - capacityDiscovery
+              type: object
+            status:
+              properties:
+                conditions:
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                effectiveCapacity:
+                  properties:
                     flavors:
                       items:
                         properties:
@@ -753,175 +1280,35 @@ spec:
                             pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                             type: string
                           resources:
-                            items:
-                              properties:
-                                borrowingLimit:
-                                  anyOf:
-                                  - type: integer
-                                  - type: string
-                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  x-kubernetes-int-or-string: true
-                                lendingLimit:
-                                  anyOf:
-                                  - type: integer
-                                  - type: string
-                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  x-kubernetes-int-or-string: true
-                                name:
-                                  type: string
-                                nominalQuota:
-                                  anyOf:
-                                  - type: integer
-                                  - type: string
-                                  pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                  x-kubernetes-int-or-string: true
-                              required:
-                              - name
-                              - nominalQuota
-                              type: object
-                            maxItems: 64
-                            minItems: 1
-                            type: array
-                            x-kubernetes-list-map-keys:
-                            - name
-                            x-kubernetes-list-type: map
+                            additionalProperties:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            type: object
+                            x-kubernetes-validations:
+                              - message: resource capacity must have at most 64 entries
+                                rule: size(self) <= 64
                         required:
-                        - name
-                        - resources
+                          - name
+                          - resources
                         type: object
-                      maxItems: 64
+                      maxItems: 128
                       minItems: 1
                       type: array
                       x-kubernetes-list-map-keys:
-                      - name
+                        - name
                       x-kubernetes-list-type: map
                   required:
-                  - coveredResources
-                  - flavors
+                    - flavors
                   type: object
-                  x-kubernetes-validations:
-                  - message: flavors must have the same number of resources as the
-                      coveredResources
-                    rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
-                maxItems: 16
-                type: array
-                x-kubernetes-list-type: atomic
-            type: object
-          status:
-            properties:
-              effectiveQuotas:
-                properties:
-                  orchestratorRef:
-                    properties:
-                      apiGroup:
-                        maxLength: 253
-                        minLength: 1
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                        type: string
-                      kind:
-                        maxLength: 63
-                        minLength: 1
-                        pattern: ^(?i)[a-z]([-a-z0-9]*[a-z0-9])?$
-                        type: string
-                      name:
-                        maxLength: 253
-                        minLength: 1
-                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                        type: string
-                    required:
-                    - apiGroup
-                    - kind
-                    - name
-                    type: object
-                  resourceGroups:
-                    items:
-                      properties:
-                        coveredResources:
-                          items:
-                            type: string
-                          maxItems: 64
-                          minItems: 1
-                          type: array
-                          x-kubernetes-list-type: atomic
-                        flavors:
-                          items:
-                            properties:
-                              name:
-                                maxLength: 253
-                                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                                type: string
-                              resources:
-                                items:
-                                  properties:
-                                    borrowingLimit:
-                                      anyOf:
-                                      - type: integer
-                                      - type: string
-                                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                      x-kubernetes-int-or-string: true
-                                    lendingLimit:
-                                      anyOf:
-                                      - type: integer
-                                      - type: string
-                                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                      x-kubernetes-int-or-string: true
-                                    name:
-                                      type: string
-                                    nominalQuota:
-                                      anyOf:
-                                      - type: integer
-                                      - type: string
-                                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                                      x-kubernetes-int-or-string: true
-                                  required:
-                                  - name
-                                  - nominalQuota
-                                  type: object
-                                maxItems: 64
-                                minItems: 1
-                                type: array
-                                x-kubernetes-list-map-keys:
-                                - name
-                                x-kubernetes-list-type: map
-                            required:
-                            - name
-                            - resources
-                            type: object
-                          maxItems: 64
-                          minItems: 1
-                          type: array
-                          x-kubernetes-list-map-keys:
-                          - name
-                          x-kubernetes-list-type: map
-                      required:
-                      - coveredResources
-                      - flavors
-                      type: object
-                      x-kubernetes-validations:
-                      - message: flavors must have the same number of resources as
-                          the coveredResources
-                        rule: self.flavors.all(x, size(x.resources) == size(self.coveredResources))
-                    maxItems: 16
-                    type: array
-                    x-kubernetes-list-type: atomic
-                required:
-                - orchestratorRef
-                - resourceGroups
-                type: object
-              fairSharing:
-                properties:
-                  weightedShare:
-                    format: int64
-                    type: integer
-                required:
-                - weightedShare
-                type: object
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -937,233 +1324,293 @@ spec:
     strategy: Webhook
     webhook:
       clientConfig:
+        caBundle: __KWOK_CA_BUNDLE__
         service:
           name: kueue-webhook-service
           namespace: kueue-system
           path: /convert
           port: 9443
-        caBundle: __KWOK_CA_BUNDLE__
       conversionReviewVersions:
-      - v1
+        - v1
   group: kueue.x-k8s.io
   names:
     kind: LocalQueue
     listKind: LocalQueueList
     plural: localqueues
     shortNames:
-    - queue
-    - queues
-    - lq
+      - queue
+      - queues
+      - lq
     singular: localqueue
   scope: Namespaced
   versions:
-  - additionalPrinterColumns:
-    - jsonPath: .spec.clusterQueue
-      name: ClusterQueue
-      type: string
-    - jsonPath: .status.pendingWorkloads
-      name: Pending Workloads
-      type: integer
-    - jsonPath: .status.admittedWorkloads
-      name: Admitted Workloads
-      type: integer
-    - jsonPath: .status.conditions[?(@.type=='Active')].status
-      name: Active
-      priority: 1
-      type: string
-    - jsonPath: .status.conditions[?(@.type=='Active')].reason
-      name: Reason
-      priority: 1
-      type: string
-    name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              clusterQueue:
-                maxLength: 253
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
-                x-kubernetes-validations:
-                - message: field is immutable
-                  rule: self == oldSelf
-              fairSharing:
-                properties:
-                  weight:
-                    anyOf:
-                    - type: integer
-                    - type: string
-                    default: 1
-                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                    x-kubernetes-int-or-string: true
-                type: object
-              stopPolicy:
-                default: None
-                enum:
-                - None
-                - Hold
-                - HoldAndDrain
-                type: string
-            type: object
-          status:
-            properties:
-              admittedWorkloads:
-                format: int32
-                type: integer
-              conditions:
-                items:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.clusterQueue
+          name: ClusterQueue
+          type: string
+        - jsonPath: .status.pendingWorkloads
+          name: Pending Workloads
+          type: integer
+        - jsonPath: .status.admittedWorkloads
+          name: Admitted Workloads
+          type: integer
+        - jsonPath: .status.conditions[?(@.type=='Active')].status
+          name: Active
+          priority: 1
+          type: string
+        - jsonPath: .status.conditions[?(@.type=='Active')].reason
+          name: Reason
+          priority: 1
+          type: string
+      name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                clusterQueue:
+                  maxLength: 253
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                  type: string
+                  x-kubernetes-validations:
+                    - message: field is immutable
+                      rule: self == oldSelf
+                fairSharing:
                   properties:
-                    lastTransitionTime:
-                      format: date-time
-                      type: string
-                    message:
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      enum:
-                      - 'True'
-                      - 'False'
-                      - Unknown
-                      type: string
-                    type:
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
+                    weight:
+                      anyOf:
+                        - type: integer
+                        - type: string
+                      default: 1
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
                   type: object
-                maxItems: 16
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-              fairSharing:
-                properties:
-                  admissionFairSharingStatus:
+                stopPolicy:
+                  default: None
+                  enum:
+                    - None
+                    - Hold
+                    - HoldAndDrain
+                  type: string
+              type: object
+            status:
+              properties:
+                admittedWorkloads:
+                  format: int32
+                  type: integer
+                conditions:
+                  items:
                     properties:
-                      consumedResources:
-                        additionalProperties:
-                          anyOf:
-                          - type: integer
-                          - type: string
-                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                          x-kubernetes-int-or-string: true
-                        type: object
-                      lastUpdate:
+                      lastTransitionTime:
                         format: date-time
                         type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
                     required:
-                    - consumedResources
-                    - lastUpdate
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
                     type: object
-                  weightedShare:
-                    format: int64
-                    type: integer
-                required:
-                - weightedShare
-                type: object
-              flavorsReservation:
-                items:
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                fairSharing:
                   properties:
-                    name:
-                      maxLength: 253
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                      type: string
-                    resources:
-                      items:
-                        properties:
-                          name:
-                            type: string
-                          total:
+                    admissionFairSharingStatus:
+                      properties:
+                        consumedResources:
+                          additionalProperties:
                             anyOf:
-                            - type: integer
-                            - type: string
+                              - type: integer
+                              - type: string
                             pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                             x-kubernetes-int-or-string: true
-                        required:
-                        - name
-                        type: object
-                      maxItems: 64
-                      type: array
-                      x-kubernetes-list-map-keys:
-                      - name
-                      x-kubernetes-list-type: map
+                          type: object
+                        lastUpdate:
+                          format: date-time
+                          type: string
+                      required:
+                        - consumedResources
+                        - lastUpdate
+                      type: object
+                    weightedShare:
+                      format: int64
+                      type: integer
                   required:
-                  - name
-                  - resources
+                    - weightedShare
                   type: object
-                maxItems: 64
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
-              flavorsUsage:
-                items:
+                flavorsReservation:
+                  items:
+                    properties:
+                      name:
+                        maxLength: 253
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      resources:
+                        items:
+                          properties:
+                            name:
+                              type: string
+                            total:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                          required:
+                            - name
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
+                          - name
+                        x-kubernetes-list-type: map
+                    required:
+                      - name
+                      - resources
+                    type: object
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+                flavorsUsage:
+                  items:
+                    properties:
+                      name:
+                        maxLength: 253
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                      resources:
+                        items:
+                          properties:
+                            name:
+                              type: string
+                            total:
+                              anyOf:
+                                - type: integer
+                                - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                          required:
+                            - name
+                          type: object
+                        maxItems: 64
+                        type: array
+                        x-kubernetes-list-map-keys:
+                          - name
+                        x-kubernetes-list-type: map
+                    required:
+                      - name
+                      - resources
+                    type: object
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+                pendingWorkloads:
+                  format: int32
+                  type: integer
+                reservingWorkloads:
+                  format: int32
+                  type: integer
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: multikueuecapacityproviderconfigs.kueue.x-k8s.io
+spec:
+  group: kueue.x-k8s.io
+  names:
+    kind: MultiKueueCapacityProviderConfig
+    listKind: MultiKueueCapacityProviderConfigList
+    plural: multikueuecapacityproviderconfigs
+    singular: multikueuecapacityproviderconfig
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                managerSubtreeRootRef:
                   properties:
+                    kind:
+                      enum:
+                        - ClusterQueue
+                        - Cohort
+                      type: string
                     name:
                       maxLength: 253
+                      minLength: 1
                       pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                       type: string
-                    resources:
-                      items:
-                        properties:
-                          name:
-                            type: string
-                          total:
-                            anyOf:
-                            - type: integer
-                            - type: string
-                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
-                            x-kubernetes-int-or-string: true
-                        required:
-                        - name
-                        type: object
-                      maxItems: 64
-                      type: array
-                      x-kubernetes-list-map-keys:
-                      - name
-                      x-kubernetes-list-type: map
                   required:
-                  - name
-                  - resources
+                    - kind
+                    - name
                   type: object
-                maxItems: 64
-                type: array
-                x-kubernetes-list-map-keys:
-                - name
-                x-kubernetes-list-type: map
-              pendingWorkloads:
-                format: int32
-                type: integer
-              reservingWorkloads:
-                format: int32
-                type: integer
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
+                  x-kubernetes-validations:
+                    - message: only the ClusterQueue kind is allowed for managerSubtreeRootRef
+                      rule: self.kind == 'ClusterQueue'
+              required:
+                - managerSubtreeRootRef
+              type: object
+          required:
+            - spec
+          type: object
+          x-kubernetes-validations:
+            - message: name must be no more than 63 characters
+              rule: size(self.metadata.name) <= 63
+            - message: name must not contain dots
+              rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
+      served: true
+      storage: true
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1179,126 +1626,124 @@ spec:
     strategy: Webhook
     webhook:
       clientConfig:
+        caBundle: __KWOK_CA_BUNDLE__
         service:
           name: kueue-webhook-service
           namespace: kueue-system
           path: /convert
           port: 9443
-        caBundle: __KWOK_CA_BUNDLE__
       conversionReviewVersions:
-      - v1
+        - v1
   group: kueue.x-k8s.io
   names:
     kind: MultiKueueCluster
     listKind: MultiKueueClusterList
     plural: multikueueclusters
     shortNames:
-    - mkc
+      - mkc
     singular: multikueuecluster
   scope: Cluster
   versions:
-  - additionalPrinterColumns:
-    - jsonPath: .status.conditions[?(@.type=='Active')].status
-      name: Connected
-      type: string
-    - jsonPath: .metadata.creationTimestamp
-      name: Age
-      type: date
-    name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              clusterSource:
-                properties:
-                  clusterProfileRef:
-                    properties:
-                      name:
-                        maxLength: 256
-                        minLength: 1
-                        type: string
-                    required:
-                    - name
-                    type: object
-                  kubeConfig:
-                    properties:
-                      location:
-                        maxLength: 256
-                        minLength: 1
-                        type: string
-                      locationType:
-                        default: Secret
-                        enum:
-                        - Secret
-                        - Path
-                        type: string
-                    required:
-                    - location
-                    type: object
-                type: object
-                x-kubernetes-validations:
-                - message: exactly one of the fields in [kubeConfig clusterProfileRef]
-                    must be set
-                  rule: (has(self.kubeConfig)?1:0)+(has(self.clusterProfileRef)?1:0)
-                    == 1
-            required:
-            - clusterSource
-            type: object
-          status:
-            properties:
-              conditions:
-                items:
+    - additionalPrinterColumns:
+        - jsonPath: .status.conditions[?(@.type=='Active')].status
+          name: Connected
+          type: string
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                clusterSource:
                   properties:
-                    lastTransitionTime:
-                      format: date-time
-                      type: string
-                    message:
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      enum:
-                      - 'True'
-                      - 'False'
-                      - Unknown
-                      type: string
-                    type:
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
+                    clusterProfileRef:
+                      properties:
+                        name:
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                      required:
+                        - name
+                      type: object
+                    kubeConfig:
+                      properties:
+                        location:
+                          maxLength: 256
+                          minLength: 1
+                          type: string
+                        locationType:
+                          default: Secret
+                          enum:
+                            - Secret
+                            - Path
+                          type: string
+                      required:
+                        - location
+                      type: object
                   type: object
-                maxItems: 16
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
-            type: object
-        type: object
-    served: true
-    storage: true
-    subresources:
-      status: {}
+                  x-kubernetes-validations:
+                    - message: exactly one of the fields in [kubeConfig clusterProfileRef] must be set
+                      rule: (has(self.kubeConfig)?1:0)+(has(self.clusterProfileRef)?1:0) == 1
+              required:
+                - clusterSource
+              type: object
+            status:
+              properties:
+                conditions:
+                  items:
+                    properties:
+                      lastTransitionTime:
+                        format: date-time
+                        type: string
+                      message:
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 16
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1316,45 +1761,567 @@ spec:
     listKind: MultiKueueConfigList
     plural: multikueueconfigs
     shortNames:
-    - mkconf
+      - mkconf
     singular: multikueueconfig
   scope: Cluster
   versions:
-  - name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              clusters:
-                items:
-                  maxLength: 256
+    - name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                clusters:
+                  items:
+                    maxLength: 256
+                    type: string
+                  maxItems: 20
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - message: must be unique
+                      rule: size(self.filter(i, size(self.filter(j, j == i)) > 1)) == 0
+                quotaManagement:
+                  enum:
+                    - Manual
+                    - Automated
                   type: string
-                maxItems: 20
-                minItems: 1
-                type: array
-                x-kubernetes-list-type: atomic
-                x-kubernetes-validations:
-                - message: must be unique
-                  rule: size(self.filter(i, size(self.filter(j, j == i)) > 1)) ==
-                    0
-              quotaManagement:
-                enum:
-                - Manual
-                - Automated
-                type: string
-            required:
-            - clusters
-            type: object
-        type: object
-    served: true
-    storage: true
+              required:
+                - clusters
+              type: object
+          type: object
+      served: true
+      storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: preemptionconfigs.kueue.x-k8s.io
+spec:
+  group: kueue.x-k8s.io
+  names:
+    kind: PreemptionConfig
+    listKind: PreemptionConfigList
+    plural: preemptionconfigs
+    shortNames:
+      - preempcfg
+    singular: preemptionconfig
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                rules:
+                  items:
+                    properties:
+                      activationPolicy:
+                        properties:
+                          trigger:
+                            enum:
+                              - Always
+                              - InsufficientQuota
+                              - QuotaFeasibleAndInsufficientTopology
+                            type: string
+                        required:
+                          - trigger
+                        type: object
+                      candidateSelectors:
+                        items:
+                          properties:
+                            clusterQueueSelector:
+                              properties:
+                                matchExpressions:
+                                  items:
+                                    properties:
+                                      key:
+                                        type: string
+                                      operator:
+                                        type: string
+                                      values:
+                                        items:
+                                          type: string
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                    required:
+                                      - key
+                                      - operator
+                                    type: object
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                matchLabels:
+                                  additionalProperties:
+                                    type: string
+                                  type: object
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            labelSelector:
+                              properties:
+                                matchExpressions:
+                                  items:
+                                    properties:
+                                      key:
+                                        type: string
+                                      operator:
+                                        type: string
+                                      values:
+                                        items:
+                                          type: string
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                    required:
+                                      - key
+                                      - operator
+                                    type: object
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                matchLabels:
+                                  additionalProperties:
+                                    type: string
+                                  type: object
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            numericLabels:
+                              items:
+                                properties:
+                                  comparison:
+                                    enum:
+                                      - LessThan
+                                      - GreaterThan
+                                      - LessThanOrEqual
+                                      - GreaterThanOrEqual
+                                    type: string
+                                  fallbackValue:
+                                    format: int32
+                                    type: integer
+                                  key:
+                                    maxLength: 316
+                                    minLength: 1
+                                    type: string
+                                  maxValue:
+                                    format: int32
+                                    minimum: 0
+                                    type: integer
+                                  minValue:
+                                    format: int32
+                                    minimum: 0
+                                    type: integer
+                                required:
+                                  - key
+                                type: object
+                                x-kubernetes-validations:
+                                  - message: minValue must be less than or equal to maxValue
+                                    rule: '!has(self.minValue) || !has(self.maxValue) || self.minValue <= self.maxValue'
+                              maxItems: 32
+                              type: array
+                              x-kubernetes-list-type: atomic
+                            priority:
+                              properties:
+                                comparison:
+                                  enum:
+                                    - LessThan
+                                    - GreaterThan
+                                    - LessThanOrEqual
+                                    - GreaterThanOrEqual
+                                  type: string
+                                mode:
+                                  enum:
+                                    - Base
+                                    - Boosted
+                                  type: string
+                              required:
+                                - comparison
+                                - mode
+                              type: object
+                            priorityClassSelector:
+                              properties:
+                                nameExpressions:
+                                  items:
+                                    properties:
+                                      operator:
+                                        enum:
+                                          - In
+                                          - NotIn
+                                        type: string
+                                      values:
+                                        items:
+                                          maxLength: 253
+                                          minLength: 1
+                                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                          type: string
+                                        maxItems: 16
+                                        minItems: 1
+                                        type: array
+                                        x-kubernetes-list-type: set
+                                    required:
+                                      - operator
+                                      - values
+                                    type: object
+                                  maxItems: 16
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                sourceRef:
+                                  properties:
+                                    group:
+                                      enum:
+                                        - kueue.x-k8s.io
+                                        - scheduling.k8s.io
+                                      type: string
+                                    kind:
+                                      enum:
+                                        - WorkloadPriorityClass
+                                        - PriorityClass
+                                      type: string
+                                  required:
+                                    - group
+                                    - kind
+                                  type: object
+                                  x-kubernetes-validations:
+                                    - message: only the PriorityClass kind is allowed for the scheduling.k8s.io group
+                                      rule: '(self.group == ''scheduling.k8s.io'') ? self.kind == ''PriorityClass'' : true'
+                                    - message: only the WorkloadPriorityClass kind is allowed for the kueue.x-k8s.io group
+                                      rule: '(self.group == ''kueue.x-k8s.io'') ? self.kind == ''WorkloadPriorityClass'' : true'
+                              type: object
+                            scope:
+                              enum:
+                                - WithinLocalQueue
+                                - WithinClusterQueue
+                                - WithinParentCohort
+                                - WithinCohortTree
+                                - AnyClusterQueue
+                              type: string
+                            timeConstraints:
+                              minProperties: 1
+                              properties:
+                                execution:
+                                  properties:
+                                    comparison:
+                                      enum:
+                                        - LessThan
+                                        - GreaterThan
+                                        - LessThanOrEqual
+                                        - GreaterThanOrEqual
+                                      type: string
+                                    maxSeconds:
+                                      format: int32
+                                      minimum: 1
+                                      type: integer
+                                    minSeconds:
+                                      format: int32
+                                      minimum: 1
+                                      type: integer
+                                  type: object
+                                  x-kubernetes-validations:
+                                    - message: minSeconds must be less than or equal to maxSeconds
+                                      rule: '!has(self.minSeconds) || !has(self.maxSeconds) || self.minSeconds <= self.maxSeconds'
+                                    - message: at least one of the fields in [minSeconds maxSeconds comparison] must be set
+                                      rule: has(self.minSeconds)||has(self.maxSeconds)||has(self.comparison)
+                                sinceCreation:
+                                  properties:
+                                    comparison:
+                                      enum:
+                                        - LessThan
+                                        - GreaterThan
+                                        - LessThanOrEqual
+                                        - GreaterThanOrEqual
+                                      type: string
+                                    maxSeconds:
+                                      format: int32
+                                      minimum: 1
+                                      type: integer
+                                    minSeconds:
+                                      format: int32
+                                      minimum: 1
+                                      type: integer
+                                  type: object
+                                  x-kubernetes-validations:
+                                    - message: minSeconds must be less than or equal to maxSeconds
+                                      rule: '!has(self.minSeconds) || !has(self.maxSeconds) || self.minSeconds <= self.maxSeconds'
+                                    - message: at least one of the fields in [minSeconds maxSeconds comparison] must be set
+                                      rule: has(self.minSeconds)||has(self.maxSeconds)||has(self.comparison)
+                              type: object
+                          required:
+                            - scope
+                          type: object
+                        maxItems: 32
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      name:
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                      preemptorPriorityClassSelector:
+                        properties:
+                          nameExpressions:
+                            items:
+                              properties:
+                                operator:
+                                  enum:
+                                    - In
+                                    - NotIn
+                                  type: string
+                                values:
+                                  items:
+                                    maxLength: 253
+                                    minLength: 1
+                                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                                    type: string
+                                  maxItems: 16
+                                  minItems: 1
+                                  type: array
+                                  x-kubernetes-list-type: set
+                              required:
+                                - operator
+                                - values
+                              type: object
+                            maxItems: 16
+                            minItems: 1
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          sourceRef:
+                            properties:
+                              group:
+                                enum:
+                                  - kueue.x-k8s.io
+                                  - scheduling.k8s.io
+                                type: string
+                              kind:
+                                enum:
+                                  - WorkloadPriorityClass
+                                  - PriorityClass
+                                type: string
+                            required:
+                              - group
+                              - kind
+                            type: object
+                            x-kubernetes-validations:
+                              - message: only the PriorityClass kind is allowed for the scheduling.k8s.io group
+                                rule: '(self.group == ''scheduling.k8s.io'') ? self.kind == ''PriorityClass'' : true'
+                              - message: only the WorkloadPriorityClass kind is allowed for the kueue.x-k8s.io group
+                                rule: '(self.group == ''kueue.x-k8s.io'') ? self.kind == ''WorkloadPriorityClass'' : true'
+                        type: object
+                      preemptorSelector:
+                        properties:
+                          matchExpressions:
+                            items:
+                              properties:
+                                key:
+                                  type: string
+                                operator:
+                                  type: string
+                                values:
+                                  items:
+                                    type: string
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                              required:
+                                - key
+                                - operator
+                              type: object
+                            type: array
+                            x-kubernetes-list-type: atomic
+                          matchLabels:
+                            additionalProperties:
+                              type: string
+                            type: object
+                        type: object
+                        x-kubernetes-map-type: atomic
+                    required:
+                      - activationPolicy
+                      - name
+                    type: object
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+              type: object
+          type: object
+      served: true
+      storage: true
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: preemptionlimits.kueue.x-k8s.io
+spec:
+  group: kueue.x-k8s.io
+  names:
+    kind: PreemptionLimit
+    listKind: PreemptionLimitList
+    plural: preemptionlimits
+    shortNames:
+      - preemplim
+    singular: preemptionlimit
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                aggregation:
+                  enum:
+                    - Global
+                    - ByPreemptorClusterQueue
+                    - ByPreempteeClusterQueue
+                    - ByPreempteeWorkload
+                  type: string
+                configSelector:
+                  properties:
+                    matchExpressions:
+                      items:
+                        properties:
+                          key:
+                            type: string
+                          operator:
+                            type: string
+                          values:
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                          - key
+                          - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                limit:
+                  format: int32
+                  minimum: 0
+                  type: integer
+                preempteeClusterQueueSelector:
+                  properties:
+                    matchExpressions:
+                      items:
+                        properties:
+                          key:
+                            type: string
+                          operator:
+                            type: string
+                          values:
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                          - key
+                          - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                preemptorClusterQueueSelector:
+                  properties:
+                    matchExpressions:
+                      items:
+                        properties:
+                          key:
+                            type: string
+                          operator:
+                            type: string
+                          values:
+                            items:
+                              type: string
+                            type: array
+                            x-kubernetes-list-type: atomic
+                        required:
+                          - key
+                          - operator
+                        type: object
+                      type: array
+                      x-kubernetes-list-type: atomic
+                    matchLabels:
+                      additionalProperties:
+                        type: string
+                      type: object
+                  type: object
+                  x-kubernetes-map-type: atomic
+                windowSeconds:
+                  format: int32
+                  maximum: 604800
+                  minimum: 1
+                  type: integer
+              required:
+                - aggregation
+                - configSelector
+                - limit
+                - windowSeconds
+              type: object
+            status:
+              properties:
+                window:
+                  properties:
+                    lastUpdateTime:
+                      format: date-time
+                      type: string
+                    topAggregatedCounts:
+                      items:
+                        properties:
+                          key:
+                            maxLength: 317
+                            minLength: 1
+                            type: string
+                          value:
+                            format: int32
+                            minimum: 0
+                            type: integer
+                        required:
+                          - key
+                          - value
+                        type: object
+                      maxItems: 100
+                      type: array
+                      x-kubernetes-list-type: atomic
+                  required:
+                    - lastUpdateTime
+                  type: object
+              type: object
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1372,93 +2339,93 @@ spec:
     listKind: ProvisioningRequestConfigList
     plural: provisioningrequestconfigs
     shortNames:
-    - prc
+      - prc
     singular: provisioningrequestconfig
   scope: Cluster
   versions:
-  - name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              managedResources:
-                items:
+    - name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                managedResources:
+                  items:
+                    type: string
+                  maxItems: 100
+                  type: array
+                  x-kubernetes-list-type: set
+                parameters:
+                  additionalProperties:
+                    maxLength: 255
+                    type: string
+                  maxProperties: 100
+                  type: object
+                podSetMergePolicy:
+                  enum:
+                    - IdenticalPodTemplates
+                    - IdenticalWorkloadSchedulingRequirements
                   type: string
-                maxItems: 100
-                type: array
-                x-kubernetes-list-type: set
-              parameters:
-                additionalProperties:
-                  maxLength: 255
+                podSetUpdates:
+                  properties:
+                    nodeSelector:
+                      items:
+                        properties:
+                          key:
+                            maxLength: 317
+                            minLength: 1
+                            pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                            type: string
+                          valueFromProvisioningClassDetail:
+                            maxLength: 32768
+                            minLength: 1
+                            type: string
+                        required:
+                          - key
+                          - valueFromProvisioningClassDetail
+                        type: object
+                      maxItems: 8
+                      type: array
+                      x-kubernetes-list-map-keys:
+                        - key
+                      x-kubernetes-list-type: map
+                  type: object
+                provisioningClassName:
+                  maxLength: 253
+                  minLength: 1
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                   type: string
-                maxProperties: 100
-                type: object
-              podSetMergePolicy:
-                enum:
-                - IdenticalPodTemplates
-                - IdenticalWorkloadSchedulingRequirements
-                type: string
-              podSetUpdates:
-                properties:
-                  nodeSelector:
-                    items:
-                      properties:
-                        key:
-                          maxLength: 317
-                          minLength: 1
-                          pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                          type: string
-                        valueFromProvisioningClassDetail:
-                          maxLength: 32768
-                          minLength: 1
-                          type: string
-                      required:
-                      - key
-                      - valueFromProvisioningClassDetail
-                      type: object
-                    maxItems: 8
-                    type: array
-                    x-kubernetes-list-map-keys:
-                    - key
-                    x-kubernetes-list-type: map
-                type: object
-              provisioningClassName:
-                maxLength: 253
-                minLength: 1
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
-              retryStrategy:
-                default:
-                  backoffBaseSeconds: 60
-                  backoffLimitCount: 3
-                  backoffMaxSeconds: 1800
-                properties:
-                  backoffBaseSeconds:
-                    default: 60
-                    format: int32
-                    type: integer
-                  backoffLimitCount:
-                    default: 3
-                    format: int32
-                    type: integer
-                  backoffMaxSeconds:
-                    default: 1800
-                    format: int32
-                    type: integer
-                type: object
-            required:
-            - provisioningClassName
-            type: object
-        type: object
-    served: true
-    storage: true
+                retryStrategy:
+                  default:
+                    backoffBaseSeconds: 60
+                    backoffLimitCount: 3
+                    backoffMaxSeconds: 1800
+                  properties:
+                    backoffBaseSeconds:
+                      default: 60
+                      format: int32
+                      type: integer
+                    backoffLimitCount:
+                      default: 3
+                      format: int32
+                      type: integer
+                    backoffMaxSeconds:
+                      default: 1800
+                      format: int32
+                      type: integer
+                  type: object
+              required:
+                - provisioningClassName
+              type: object
+          type: object
+      served: true
+      storage: true
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1476,103 +2443,94 @@ spec:
     listKind: ResourceFlavorList
     plural: resourceflavors
     shortNames:
-    - flavor
-    - flavors
-    - rf
+      - flavor
+      - flavors
+      - rf
     singular: resourceflavor
   scope: Cluster
   versions:
-  - name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              nodeLabels:
-                additionalProperties:
+    - name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                nodeLabels:
+                  additionalProperties:
+                    type: string
+                  maxProperties: 8
+                  type: object
+                  x-kubernetes-map-type: atomic
+                nodeTaints:
+                  items:
+                    properties:
+                      effect:
+                        type: string
+                      key:
+                        type: string
+                      timeAdded:
+                        format: date-time
+                        type: string
+                      value:
+                        type: string
+                    required:
+                      - effect
+                      - key
+                    type: object
+                  maxItems: 8
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - message: 'supported taint effect values: ''NoSchedule'', ''PreferNoSchedule'', ''NoExecute'''
+                      rule: self.all(x, x.effect in ['NoSchedule', 'PreferNoSchedule', 'NoExecute'])
+                tolerations:
+                  items:
+                    properties:
+                      effect:
+                        type: string
+                      key:
+                        type: string
+                      operator:
+                        type: string
+                      tolerationSeconds:
+                        format: int64
+                        type: integer
+                      value:
+                        type: string
+                    type: object
+                  maxItems: 8
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - message: operator must be Exists when 'key' is empty, which means 'match all values and all keys'
+                      rule: 'self.all(x, !has(x.key) ? x.operator == ''Exists'' : true)'
+                    - message: effect must be 'NoExecute' when 'tolerationSeconds' is set
+                      rule: 'self.all(x, has(x.tolerationSeconds) ? x.effect == ''NoExecute'' : true)'
+                    - message: 'supported toleration values: ''Equal''(default), ''Exists'''
+                      rule: self.all(x, !has(x.operator) || x.operator in ['Equal', 'Exists'])
+                    - message: a value must be empty when 'operator' is 'Exists'
+                      rule: 'self.all(x, has(x.operator) && x.operator == ''Exists'' ? !has(x.value) : true)'
+                    - message: 'supported taint effect values: ''NoSchedule'', ''PreferNoSchedule'', ''NoExecute'''
+                      rule: self.all(x, !has(x.effect) || x.effect in ['NoSchedule', 'PreferNoSchedule', 'NoExecute'])
+                topologyName:
+                  maxLength: 253
+                  pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                   type: string
-                maxProperties: 8
-                type: object
-                x-kubernetes-map-type: atomic
-              nodeTaints:
-                items:
-                  properties:
-                    effect:
-                      type: string
-                    key:
-                      type: string
-                    timeAdded:
-                      format: date-time
-                      type: string
-                    value:
-                      type: string
-                  required:
-                  - effect
-                  - key
-                  type: object
-                maxItems: 8
-                type: array
-                x-kubernetes-list-type: atomic
-                x-kubernetes-validations:
-                - message: 'supported taint effect values: ''NoSchedule'', ''PreferNoSchedule'',
-                    ''NoExecute'''
-                  rule: self.all(x, x.effect in ['NoSchedule', 'PreferNoSchedule',
-                    'NoExecute'])
-              tolerations:
-                items:
-                  properties:
-                    effect:
-                      type: string
-                    key:
-                      type: string
-                    operator:
-                      type: string
-                    tolerationSeconds:
-                      format: int64
-                      type: integer
-                    value:
-                      type: string
-                  type: object
-                maxItems: 8
-                type: array
-                x-kubernetes-list-type: atomic
-                x-kubernetes-validations:
-                - message: operator must be Exists when 'key' is empty, which means
-                    'match all values and all keys'
-                  rule: 'self.all(x, !has(x.key) ? x.operator == ''Exists'' : true)'
-                - message: effect must be 'NoExecute' when 'tolerationSeconds' is
-                    set
-                  rule: 'self.all(x, has(x.tolerationSeconds) ? x.effect == ''NoExecute''
-                    : true)'
-                - message: 'supported toleration values: ''Equal''(default), ''Exists'''
-                  rule: self.all(x, !has(x.operator) || x.operator in ['Equal', 'Exists'])
-                - message: a value must be empty when 'operator' is 'Exists'
-                  rule: 'self.all(x, has(x.operator) && x.operator == ''Exists'' ?
-                    !has(x.value) : true)'
-                - message: 'supported taint effect values: ''NoSchedule'', ''PreferNoSchedule'',
-                    ''NoExecute'''
-                  rule: self.all(x, !has(x.effect) || x.effect in ['NoSchedule', 'PreferNoSchedule',
-                    'NoExecute'])
-              topologyName:
-                maxLength: 253
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                type: string
-            type: object
-            x-kubernetes-validations:
-            - message: at least one nodeLabel is required when topology is set
-              rule: '!has(self.topologyName) || self.nodeLabels.size() >= 1'
-            - message: topologyName is immutable when topologyName is set
-              rule: '!has(oldSelf.topologyName) || (has(self.topologyName) && self.topologyName
-                == oldSelf.topologyName)'
-        type: object
-    served: true
-    storage: true
+              type: object
+              x-kubernetes-validations:
+                - message: at least one nodeLabel is required when topology is set
+                  rule: '!has(self.topologyName) || self.nodeLabels.size() >= 1'
+                - message: topologyName is immutable when topologyName is set
+                  rule: '!has(oldSelf.topologyName) || (has(self.topologyName) && self.topologyName == oldSelf.topologyName)'
+          type: object
+      served: true
+      storage: true
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1590,55 +2548,50 @@ spec:
     listKind: TopologyList
     plural: topologies
     shortNames:
-    - topo
+      - topo
     singular: topology
   scope: Cluster
   versions:
-  - name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          spec:
-            properties:
-              levels:
-                items:
-                  properties:
-                    nodeLabel:
-                      maxLength: 316
-                      minLength: 1
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - nodeLabel
-                  type: object
-                maxItems: 16
-                minItems: 1
-                type: array
-                x-kubernetes-list-type: atomic
-                x-kubernetes-validations:
-                - message: levels are mutable only when kubernetes.io/hostname is
-                    the lowest level both before and after the change
-                  rule: self == oldSelf || (self[size(self) - 1].nodeLabel == 'kubernetes.io/hostname'
-                    && oldSelf[size(oldSelf) - 1].nodeLabel == 'kubernetes.io/hostname')
-                - message: must be unique
-                  rule: size(self.filter(i, size(self.filter(j, j == i)) > 1)) ==
-                    0
-                - message: the kubernetes.io/hostname label can only be used at the
-                    lowest level of topology
-                  rule: size(self.filter(i, i.nodeLabel == 'kubernetes.io/hostname'))
-                    == 0 || self[size(self) - 1].nodeLabel == 'kubernetes.io/hostname'
-            required:
-            - levels
-            type: object
-        type: object
-    served: true
-    storage: true
+    - name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              properties:
+                levels:
+                  items:
+                    properties:
+                      nodeLabel:
+                        maxLength: 316
+                        minLength: 1
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - nodeLabel
+                    type: object
+                  maxItems: 16
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  x-kubernetes-validations:
+                    - message: levels are mutable only when kubernetes.io/hostname is the lowest level both before and after the change
+                      rule: self == oldSelf || (self[size(self) - 1].nodeLabel == 'kubernetes.io/hostname' && oldSelf[size(oldSelf) - 1].nodeLabel == 'kubernetes.io/hostname')
+                    - message: must be unique
+                      rule: size(self.filter(i, size(self.filter(j, j == i)) > 1)) == 0
+                    - message: the kubernetes.io/hostname label can only be used at the lowest level of topology
+                      rule: size(self.filter(i, i.nodeLabel == 'kubernetes.io/hostname')) == 0 || self[size(self) - 1].nodeLabel == 'kubernetes.io/hostname'
+              required:
+                - levels
+              type: object
+          type: object
+      served: true
+      storage: true
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
@@ -1656,33 +2609,33 @@ spec:
     listKind: WorkloadPriorityClassList
     plural: workloadpriorityclasses
     shortNames:
-    - wpc
+      - wpc
     singular: workloadpriorityclass
   scope: Cluster
   versions:
-  - additionalPrinterColumns:
-    - jsonPath: .value
-      name: Value
-      type: integer
-    name: v1beta2
-    schema:
-      openAPIV3Schema:
-        properties:
-          apiVersion:
-            type: string
-          description:
-            maxLength: 2048
-            type: string
-          kind:
-            type: string
-          metadata:
-            type: object
-          value:
-            format: int32
-            type: integer
-        required:
-        - value
-        type: object
-    served: true
-    storage: true
-    subresources: {}
+    - additionalPrinterColumns:
+        - jsonPath: .value
+          name: Value
+          type: integer
+      name: v1beta2
+      schema:
+        openAPIV3Schema:
+          properties:
+            apiVersion:
+              type: string
+            description:
+              maxLength: 2048
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            value:
+              format: int32
+              type: integer
+          required:
+            - value
+          type: object
+      served: true
+      storage: true
+      subresources: {}
