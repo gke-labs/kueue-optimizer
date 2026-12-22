@@ -317,20 +317,7 @@ func (s *singleClusterReplayState) isCancelledSchedWLKey(wk [2]string) bool {
 	return false
 }
 
-func (s *singleClusterReplayState) recordSchedWLProgress(snap chamber.ClusterStatusSnapshot, countAbsence bool) {
-	presentMinusInit := make(map[[2]string]bool)
-	for wk := range snap.PresentWorkloadKeys {
-		if !s.initialWLKeys[wk] {
-			presentMinusInit[wk] = true
-		}
-	}
-	finishedMinusInit := make(map[[2]string]bool)
-	for wk := range snap.FinishedWorkloadKeys {
-		if !s.initialWLKeys[wk] {
-			finishedMinusInit[wk] = true
-		}
-	}
-
+func (s *singleClusterReplayState) applyScheduledWLPresence(presentMinusInit, finishedMinusInit map[[2]string]bool) {
 	presentSched := make(map[[2]string]bool)
 	for wk := range s.nonServingFinishedKeys(presentMinusInit) {
 		if !s.isCancelledSchedWLKey(wk) {
@@ -357,6 +344,23 @@ func (s *singleClusterReplayState) recordSchedWLProgress(snap chamber.ClusterSta
 			delete(s.vanishedAssumedFin, wk)
 		}
 	}
+}
+
+func (s *singleClusterReplayState) recordSchedWLProgress(snap chamber.ClusterStatusSnapshot, countAbsence bool) {
+	presentMinusInit := make(map[[2]string]bool)
+	for wk := range snap.PresentWorkloadKeys {
+		if !s.initialWLKeys[wk] {
+			presentMinusInit[wk] = true
+		}
+	}
+	finishedMinusInit := make(map[[2]string]bool)
+	for wk := range snap.FinishedWorkloadKeys {
+		if !s.initialWLKeys[wk] {
+			finishedMinusInit[wk] = true
+		}
+	}
+
+	s.applyScheduledWLPresence(presentMinusInit, finishedMinusInit)
 
 	if countAbsence && snap.WorkloadsQueryOK {
 		absentNow := make(map[[2]string]bool)

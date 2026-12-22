@@ -462,3 +462,100 @@ func TestPopDueDeletionBurstBatchesDistinctPodGroupMembers(t *testing.T) {
 		t.Fatalf("expected whole PodGroup deletion to remain in delHeap, got %+v", s.delHeap.Items())
 	}
 }
+
+func TestRecordNamespaceWLProgressClearsVanishedAssumedFinishedOnLiveWorkload(t *testing.T) {
+	mgr := newReplayTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/workloads"):
+			list := &kueuev1beta2.WorkloadList{
+				Items: []kueuev1beta2.Workload{
+					{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "job-live-wl",
+							Namespace: "ns1",
+							OwnerReferences: []metav1.OwnerReference{
+								{Kind: "Job", Name: "job-live"},
+							},
+						},
+						Status: kueuev1beta2.WorkloadStatus{
+							Conditions: []metav1.Condition{
+								{Type: kueuev1beta2.WorkloadAdmitted, Status: metav1.ConditionTrue},
+							},
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(list)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/pods"):
+			_, _ = w.Write([]byte(`{"kind":"PodList","items":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+	s := newSingleClusterReplayState(mgr, &ScenarioBundle{WorkloadNamespaces: []string{"ns1"}}, ReplayOptions{Speedup: 1})
+	wlKey := [2]string{"ns1", "job-live-wl"}
+	s.everSeenSchedWLKeys[wlKey] = true
+	s.everFinishedSchedWLs[wlKey] = true
+	s.vanishedAssumedFin[wlKey] = true
+
+	delEv := ScheduledWorkflowDeletion{
+		Seq:                1,
+		Namespace:          "ns1",
+		ObjectKind:         "Job",
+		ManifestKind:       "Job",
+		ManifestAPIVersion: "batch/v1",
+		Name:               "job-live",
+		AppliedName:        "job-live",
+		DeleteReason:       "cancelled",
+	}
+	if err := s.executeWorkflowDeletion(context.Background(), delEv, 1.0); err != nil {
+		t.Fatalf("executeWorkflowDeletion: %v", err)
+	}
+	if s.vanishedAssumedFin[wlKey] {
+		t.Errorf("expected vanishedAssumedFin cleared for live workload %v", wlKey)
+	}
+	if s.everFinishedSchedWLs[wlKey] {
+		t.Errorf("expected everFinishedSchedWLs cleared for live workload %v", wlKey)
+	}
+	if s.cancelledWorkflowCount != 1 {
+		t.Errorf("cancelledWorkflowCount = %d, want 1", s.cancelledWorkflowCount)
+	}
+	if !s.cancelledSchedWLKeys[wlKey] {
+		t.Errorf("expected cancelledSchedWLKeys[%v] = true", wlKey)
+	}
+}
+
+func TestPopDueDeletionBurstBatchesSyntheticT0DeletionsWithEmptyAppliedName(t *testing.T) {
+	mgr := newReplayTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	// Subcase 1: empty AppliedName and empty Name with distinct InitialWorkloadName -> batched together.
+	s1 := newSingleClusterReplayState(mgr, &ScenarioBundle{WorkloadNamespaces: []string{"ns1"}}, ReplayOptions{Speedup: 1})
+	s1.delHeap.PushItem(ScheduledWorkflowDeletion{Seq: 1, Namespace: "ns1", InitialWorkloadName: "t0-wl-a", TargetWallOffsetSec: -1.0})
+	s1.delHeap.PushItem(ScheduledWorkflowDeletion{Seq: 2, Namespace: "ns1", InitialWorkloadName: "t0-wl-b", TargetWallOffsetSec: -1.0})
+	batch1 := s1.popDueDeletionBurst(0, 0, true, -1, nil)
+	if len(batch1) != 2 {
+		t.Fatalf("empty Name/AppliedName: expected 2 batched t0 deletions, got %d: %+v", len(batch1), batch1)
+	}
+
+	// Subcase 2: empty AppliedName with distinct Name and distinct InitialWorkloadName -> batched together.
+	s2 := newSingleClusterReplayState(mgr, &ScenarioBundle{WorkloadNamespaces: []string{"ns1"}}, ReplayOptions{Speedup: 1})
+	s2.delHeap.PushItem(ScheduledWorkflowDeletion{Seq: 1, Namespace: "ns1", Name: "t0-a", InitialWorkloadName: "t0-wl-a", TargetWallOffsetSec: -1.0})
+	s2.delHeap.PushItem(ScheduledWorkflowDeletion{Seq: 2, Namespace: "ns1", Name: "t0-b", InitialWorkloadName: "t0-wl-b", TargetWallOffsetSec: -1.0})
+	batch2 := s2.popDueDeletionBurst(0, 0, true, -1, nil)
+	if len(batch2) != 2 {
+		t.Fatalf("distinct Name/empty AppliedName: expected 2 batched t0 deletions, got %d: %+v", len(batch2), batch2)
+	}
+
+	// Subcase 3: same InitialWorkloadName -> serialized.
+	s3 := newSingleClusterReplayState(mgr, &ScenarioBundle{WorkloadNamespaces: []string{"ns1"}}, ReplayOptions{Speedup: 1})
+	s3.delHeap.PushItem(ScheduledWorkflowDeletion{Seq: 1, Namespace: "ns1", InitialWorkloadName: "t0-wl-same", TargetWallOffsetSec: -1.0})
+	s3.delHeap.PushItem(ScheduledWorkflowDeletion{Seq: 2, Namespace: "ns1", InitialWorkloadName: "t0-wl-same", TargetWallOffsetSec: -1.0})
+	batch3 := s3.popDueDeletionBurst(0, 0, true, -1, nil)
+	if len(batch3) != 1 || s3.delHeap.Len() != 1 {
+		t.Fatalf("same InitialWorkloadName: expected 1 batched and 1 remaining, got batch=%d rem=%d", len(batch3), s3.delHeap.Len())
+	}
+}

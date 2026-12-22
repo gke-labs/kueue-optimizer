@@ -570,7 +570,13 @@ func prepareT0BootstrapPods(
 		if podName == "" {
 			podName = p.Name
 		}
-		ns := p.Namespace
+		ns := ""
+		if doc != nil {
+			ns = doc.Namespace
+		}
+		if ns == "" {
+			ns = p.Namespace
+		}
 		if ns == "" {
 			ns = schema.DefaultNamespace
 		}

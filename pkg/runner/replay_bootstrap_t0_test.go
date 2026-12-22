@@ -29,6 +29,7 @@ import (
 	kueuev1beta2 "sigs.k8s.io/kueue/apis/kueue/v1beta2"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/k8sclient"
+	"github.com/gke-labs/kueue-optimizer/pkg/schema"
 )
 
 func newT0OrderRecordingServer(t *testing.T, mu *sync.Mutex, ops *[]string, podLabelsAtApply map[string]map[string]string, patchedManaged *bool) *k8sclient.ChamberClient {
@@ -173,4 +174,102 @@ func TestBootstrapClusterLocalInitialStateOrder(t *testing.T) {
 		t.Fatalf("bootstrapClusterLocalInitialState: %v", err)
 	}
 	assertT0BootstrapOrder(t, ops, podLabelsAtApply, patchedManaged, iwl.Pods[0].Manifest)
+}
+
+func TestPrepareT0BootstrapPodsPrefersManifestNamespace(t *testing.T) {
+	wlPods := []InitialPodSpec{
+		{
+			Name:       "wl-from-manifest",
+			Namespace:  "",
+			IsInfinite: true,
+			Manifest: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "wl-from-manifest-doc",
+					Namespace: "manifest-ns",
+					Labels:    map[string]string{"kueue.x-k8s.io/managed": "true"},
+				},
+			},
+		},
+		{
+			Name:       "wl-override",
+			Namespace:  "spec-ns",
+			IsInfinite: true,
+			Manifest: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "wl-override",
+					Namespace: "doc-ns",
+					Labels:    map[string]string{"kueue.x-k8s.io/managed": "true"},
+				},
+			},
+		},
+		{
+			Name:       "wl-fallback-spec",
+			Namespace:  "spec-only-ns",
+			IsInfinite: true,
+			Manifest: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "wl-fallback-spec",
+					Labels: map[string]string{"kueue.x-k8s.io/managed": "true"},
+				},
+			},
+		},
+		{
+			Name:       "wl-fallback-default",
+			IsInfinite: true,
+			Manifest: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "wl-fallback-default",
+				},
+			},
+		},
+	}
+	infraPods := []InitialPodSpec{
+		{
+			Name:       "infra-manifest-ns",
+			Namespace:  "ignored-ns",
+			IsInfinite: true,
+			Manifest: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "infra-manifest-ns",
+					Namespace: "infra-doc-ns",
+				},
+			},
+		},
+	}
+
+	got := prepareT0BootstrapPods([]InitialWorkloadPodGroup{{Pods: wlPods}}, infraPods, false)
+
+	wantWL := [][2]string{
+		{"manifest-ns", "wl-from-manifest-doc"},
+		{"doc-ns", "wl-override"},
+		{"spec-only-ns", "wl-fallback-spec"},
+		{schema.DefaultNamespace, "wl-fallback-default"},
+	}
+	if len(got.WLPodKeys) != len(wantWL) {
+		t.Fatalf("len(WLPodKeys) = %d, want %d (%v)", len(got.WLPodKeys), len(wantWL), got.WLPodKeys)
+	}
+	for i := range wantWL {
+		if got.WLPodKeys[i] != wantWL[i] {
+			t.Errorf("WLPodKeys[%d] = %v, want %v", i, got.WLPodKeys[i], wantWL[i])
+		}
+	}
+
+	wantManaged := [][2]string{
+		{"manifest-ns", "wl-from-manifest-doc"},
+		{"doc-ns", "wl-override"},
+		{"spec-only-ns", "wl-fallback-spec"},
+	}
+	if len(got.ManagedPodKeys) != len(wantManaged) {
+		t.Fatalf("len(ManagedPodKeys) = %d, want %d (%v)", len(got.ManagedPodKeys), len(wantManaged), got.ManagedPodKeys)
+	}
+	for i := range wantManaged {
+		if got.ManagedPodKeys[i] != wantManaged[i] {
+			t.Errorf("ManagedPodKeys[%d] = %v, want %v", i, got.ManagedPodKeys[i], wantManaged[i])
+		}
+	}
+
+	wantInfra := [][2]string{{"infra-doc-ns", "infra-manifest-ns"}}
+	if len(got.InfraPodKeys) != 1 || got.InfraPodKeys[0] != wantInfra[0] {
+		t.Errorf("InfraPodKeys = %v, want %v", got.InfraPodKeys, wantInfra)
+	}
 }

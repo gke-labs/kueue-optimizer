@@ -295,6 +295,30 @@ func TestVerifySingleClusterPassFailAndShortChamberSlack(t *testing.T) {
 		t.Fatalf("expected st01 42.5%% to fail under --strict-long-chamber")
 	}
 
+	// 3b. st02 short-chamber slack: 87.48% passes with default slack (4.0pp) and fails under --strict-long-chamber.
+	st02SlackPath := filepath.Join(tmp, "st02-slack.json")
+	rep02Slack := makeSingleReport("90.00%", "100.00%", "87.48%", [][]string{{"ALL", "0.5s", "0.9s", "0.99s", "0.94s", "8"}}, 0, 0, 0, 0, nil,
+		"Qualifying Workloads: 8 (completed=8 [8 pods], active_at_end=0 [0 pods]) | Excluded (evicted/failed): 0 | Unadmitted: 0")
+	rep02Slack.ExactWaitTimes = &metrics.ExactWorkloadWaitSummary{
+		Overall: &metrics.WaitTimeDistribution{Count: 8, P50Sec: 0.2, P90Sec: 0.4, AvgSec: 0.25},
+	}
+	writeJSONFixture(t, st02SlackPath, rep02Slack)
+
+	res02Slack, err := VerifyScenarioByID("st02", VerifyInputOptions{MetricsJSONPath: st02SlackPath, StrictLongChamber: false})
+	if err != nil {
+		t.Fatalf("st02 slack: %v", err)
+	}
+	if !res02Slack.OK() {
+		t.Fatalf("expected st02 87.48%% to pass with short-chamber slack, got: %v", res02Slack.Failures)
+	}
+	res02Strict, err := VerifyScenarioByID("st02", VerifyInputOptions{MetricsJSONPath: st02SlackPath, StrictLongChamber: true})
+	if err != nil {
+		t.Fatalf("st02 strict: %v", err)
+	}
+	if res02Strict.OK() {
+		t.Fatalf("expected st02 87.48%% to fail under --strict-long-chamber")
+	}
+
 	// 4. Speedup scaling: st11 replayed at --speedup 2 has raw wait 10.5s -> 21.0s scenario seconds (passes).
 	st11Path := filepath.Join(tmp, "st11.json")
 	rep11 := makeSingleReport("78.00%", "100.00%", "78.00%", [][]string{{"p-high", "10.5s", "10.8s", "11.0s", "10.5s", "4"}}, 0, 0, 0, 0, nil,

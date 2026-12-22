@@ -440,7 +440,7 @@ func deleteT0WorkloadPods(ctx context.Context, client *k8sclient.ChamberClient, 
 		return fmt.Errorf("Delete t0 Pod in '%s': chamber client is nil", ns)
 	}
 	delOpts := metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}
-	return schema.RunBounded(ctx, pods, min(16, len(pods)), func(c context.Context, pSpec InitialPodSpec) error {
+	return schema.RunBounded(ctx, pods, min(8, len(pods)), func(c context.Context, pSpec InitialPodSpec) error {
 		pmName := ""
 		if pSpec.Manifest != nil {
 			pmName = pSpec.Manifest.Name

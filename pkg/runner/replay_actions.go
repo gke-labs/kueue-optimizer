@@ -84,20 +84,7 @@ func (s *singleClusterReplayState) recordNamespaceWLProgress(ns string, nsWLItem
 			finishedMinusInit[wk] = true
 		}
 	}
-	for wk := range s.nonServingFinishedKeys(presentMinusInit) {
-		if !s.isCancelledSchedWLKey(wk) {
-			s.everSeenSchedWLKeys[wk] = true
-		}
-	}
-	for wk := range s.nonServingFinishedKeys(finishedMinusInit) {
-		if !s.isCancelledSchedWLKey(wk) {
-			s.everFinishedSchedWLs[wk] = true
-			delete(s.vanishedAssumedFin, wk)
-		}
-	}
-	for wk := range s.cancelledSchedWLKeys {
-		delete(s.everFinishedSchedWLs, wk)
-	}
+	s.applyScheduledWLPresence(presentMinusInit, finishedMinusInit)
 }
 
 func (s *singleClusterReplayState) executeWorkflowDeletion(ctx context.Context, delEv ScheduledWorkflowDeletion, wallElapsed float64) error {
