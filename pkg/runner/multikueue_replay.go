@@ -204,6 +204,94 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 	}
 	nextPollAt := s.t0Start
 	nextStatusAt := s.t0Start
+	dispatchedSinceLastCheck := 0
+
+	computeActiveWork := func() (hasOnlineDefDel, allSubmitted, hasActiveWork bool) {
+		hasOnlineDefDel = s.hasOnlineDeferredDeletes()
+		allSubmitted = !s.hasPendingCreates() && s.deleteHeap.Len() == 0 && !hasOnlineDefDel
+		hasSubmittedAny := false
+		for _, prog := range s.progress {
+			if len(prog.Submitted) > 0 {
+				hasSubmittedAny = true
+				break
+			}
+		}
+		hasActiveWork = allSubmitted || s.anyFinite || hasOnlineDefDel || hasSubmittedAny
+		return hasOnlineDefDel, allSubmitted, hasActiveWork
+	}
+
+	runPeriodicObserve := func(now time.Time, allowCompletionExit bool) (bool, bool, error) {
+		dispatchedSinceLastCheck = 0
+		_, allSubmitted, hasActiveWork := computeActiveWork()
+		dueStatus := !now.Before(nextStatusAt)
+		duePoll := hasActiveWork && !now.Before(nextPollAt)
+		if !dueStatus && !duePoll {
+			return false, hasActiveWork, nil
+		}
+		pollStart := time.Now()
+		if err := s.observeProgress(ctx); err != nil {
+			return false, hasActiveWork, err
+		}
+		doneAt := time.Now()
+		pollDur := doneAt.Sub(pollStart)
+		if dueStatus {
+			s.printStatus(ctx, "")
+			statusStep := time.Duration(s.statusIntervalSec * float64(time.Second))
+			nextStatusAt = advanceScheduleDeadline(nextStatusAt, doneAt, statusStep)
+			if !allowCompletionExit {
+				minNextStatus := doneAt.Add(max(statusStep, pollDur))
+				if nextStatusAt.Before(minNextStatus) {
+					nextStatusAt = minNextStatus
+				}
+			}
+		}
+		pollStep := time.Duration(s.pollIntervalSec * float64(time.Second))
+		nextPollAt = advanceScheduleDeadline(nextPollAt, doneAt, pollStep)
+		if !allowCompletionExit {
+			minNextPoll := doneAt.Add(max(pollStep, pollDur))
+			if nextPollAt.Before(minNextPoll) {
+				nextPollAt = minNextPoll
+			}
+		}
+
+		if allowCompletionExit && allSubmitted && !s.hasInFlightOutages() && !s.hasOnlineDeferredDeletes() &&
+			(!s.waitForCompletion || (s.infraHeap.Len() == 0 && s.allWorkloadsFinished())) {
+			if !s.waitForCompletion {
+				if !dueStatus {
+					s.printStatus(ctx, "")
+				}
+				if s.out != nil {
+					fmt.Fprintln(s.out, "==> All MultiKueue scenario workflows submitted (--no-wait-for-completion).")
+				}
+				return true, hasActiveWork, nil
+			}
+			hasActiveSrv := s.hasActiveServingDeployments()
+			if hasActiveSrv && !s.hasWallCap() {
+				if now.Sub(s.t0Start).Seconds() >= s.defaultServingSettleWallSec {
+					if !dueStatus {
+						s.printStatus(ctx, "")
+					}
+					if s.out != nil {
+						fmt.Fprintf(s.out, "==> All MultiKueue scheduled events replayed and serving Deployments settled (%.1fs window reached).\n", s.defaultServingSettleWallSec)
+					}
+					return true, hasActiveWork, nil
+				}
+			} else if !hasActiveSrv {
+				if !dueStatus {
+					s.printStatus(ctx, "")
+				}
+				if s.out != nil {
+					finiteT0 := 0
+					for _, prog := range s.progress {
+						finiteT0 += len(prog.FiniteInit)
+					}
+					fmt.Fprintf(s.out, "==> All MultiKueue federation workloads completed (%d submitted, %d finite t0).\n", s.submittedCount, finiteT0)
+				}
+				return true, hasActiveWork, nil
+			}
+		}
+		return false, hasActiveWork, nil
+	}
 
 	for !checkSig() {
 		if oErr := s.popOutageError(); oErr != nil {
@@ -223,6 +311,21 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			s.printStatus(ctx, "run duration reached")
 			s.stopReason = StopReasonDurationReached
 			break
+		}
+
+		// Prevent sustained event backlogs from starving periodic status logs and observation polls.
+		if dispatchedSinceLastCheck > 0 {
+			nowChk := time.Now()
+			_, _, hasActiveChk := computeActiveWork()
+			if !nowChk.Before(nextStatusAt) || (hasActiveChk && !nowChk.Before(nextPollAt)) {
+				if _, _, err := runPeriodicObserve(nowChk, false); err != nil {
+					if isGracefulInterrupt(err) {
+						break
+					}
+					return failResult(err)
+				}
+				continue
+			}
 		}
 
 		if s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
@@ -252,6 +355,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				break
 			}
 			if ranAny {
+				dispatchedSinceLastCheck++
 				continue
 			}
 		}
@@ -264,6 +368,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			return failResult(err)
 		}
 		if drainedDef {
+			dispatchedSinceLastCheck++
 			continue
 		}
 
@@ -298,6 +403,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 				break
 			}
 			if ranDel {
+				dispatchedSinceLastCheck++
 				continue
 			}
 		}
@@ -354,71 +460,20 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			break
 		}
 		if ranCreate {
+			dispatchedSinceLastCheck++
 			continue
 		}
 
 		now := time.Now()
-		hasOnlineDefDel := s.hasOnlineDeferredDeletes()
-		allSubmitted := !s.hasPendingCreates() && s.deleteHeap.Len() == 0 && !hasOnlineDefDel
-		hasSubmittedAny := false
-		for _, prog := range s.progress {
-			if len(prog.Submitted) > 0 {
-				hasSubmittedAny = true
+		done, hasActiveWork, err := runPeriodicObserve(now, true)
+		if err != nil {
+			if isGracefulInterrupt(err) {
 				break
 			}
+			return failResult(err)
 		}
-		hasActiveWork := allSubmitted || s.anyFinite || hasOnlineDefDel || hasSubmittedAny
-		dueStatus := !now.Before(nextStatusAt)
-		duePoll := hasActiveWork && !now.Before(nextPollAt)
-		if dueStatus || duePoll {
-			if err := s.observeProgress(ctx); err != nil {
-				if isGracefulInterrupt(err) {
-					break
-				}
-				return failResult(err)
-			}
-			if dueStatus {
-				s.printStatus(ctx, "")
-				nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(s.statusIntervalSec*float64(time.Second)))
-			}
-			nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
-
-			if allSubmitted && !s.hasInFlightOutages() && !s.hasOnlineDeferredDeletes() &&
-				(!s.waitForCompletion || (s.infraHeap.Len() == 0 && s.allWorkloadsFinished())) {
-				if !s.waitForCompletion {
-					if !dueStatus {
-						s.printStatus(ctx, "")
-					}
-					if s.out != nil {
-						fmt.Fprintln(s.out, "==> All MultiKueue scenario workflows submitted (--no-wait-for-completion).")
-					}
-					break
-				}
-				hasActiveSrv := s.hasActiveServingDeployments()
-				if hasActiveSrv && !s.hasWallCap() {
-					if now.Sub(s.t0Start).Seconds() >= s.defaultServingSettleWallSec {
-						if !dueStatus {
-							s.printStatus(ctx, "")
-						}
-						if s.out != nil {
-							fmt.Fprintf(s.out, "==> All MultiKueue scheduled events replayed and serving Deployments settled (%.1fs window reached).\n", s.defaultServingSettleWallSec)
-						}
-						break
-					}
-				} else if !hasActiveSrv {
-					if !dueStatus {
-						s.printStatus(ctx, "")
-					}
-					if s.out != nil {
-						finiteT0 := 0
-						for _, prog := range s.progress {
-							finiteT0 += len(prog.FiniteInit)
-						}
-						fmt.Fprintf(s.out, "==> All MultiKueue federation workloads completed (%d submitted, %d finite t0).\n", s.submittedCount, finiteT0)
-					}
-					break
-				}
-			}
+		if done {
+			break
 		}
 		if s.hasOnlineDeferredDeletes() {
 			continue

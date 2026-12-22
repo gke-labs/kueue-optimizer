@@ -385,6 +385,164 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 	nextStatusAt := s.t0Start
 	nextPollAt := s.t0Start
 	nextHealthAt := s.t0Start.Add(time.Duration(effHealthInterval * float64(time.Second)))
+	dispatchedSinceLastCheck := 0
+
+	periodicDue := func(now time.Time) bool {
+		if opts.CheckControlPlaneHealth && !now.Before(nextHealthAt) {
+			return true
+		}
+		if !now.Before(nextStatusAt) {
+			return true
+		}
+		needFastPoll := (s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0
+		return needFastPoll && !now.Before(nextPollAt)
+	}
+
+	runPeriodicMaintenance := func(now time.Time, allowCompletionExit bool) (bool, error) {
+		dispatchedSinceLastCheck = 0
+		if opts.CheckControlPlaneHealth && !checkSignals() && !now.Before(nextHealthAt) {
+			okMid, midIssues, _ := chamber.VerifyChamberControlPlaneHealth(ctx, mgr, baselineHealth, nil, 0, 0)
+			nextHealthAt = time.Now().Add(time.Duration(effHealthInterval * float64(time.Second)))
+			if !okMid && !checkSignals() {
+				healthIssues = append([]string(nil), midIssues...)
+				stopReason = StopReasonControlPlaneUnhealthy
+				if out != nil {
+					fmt.Fprintf(out, "ERROR: Chamber control plane became unhealthy during replay: %s\n", strings.Join(midIssues, "; "))
+				}
+				return true, nil
+			}
+		}
+
+		dueStatus := !now.Before(nextStatusAt)
+		needFastPoll := (s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0
+		duePoll := needFastPoll && !now.Before(nextPollAt)
+		if !dueStatus && !duePoll {
+			return false, nil
+		}
+		pollStart := time.Now()
+		snap, err := s.pollCluster(ctx, now)
+		if err != nil {
+			return false, err
+		}
+		doneAt := time.Now()
+		pollDur := doneAt.Sub(pollStart)
+		statusPrinted := false
+		if dueStatus {
+			s.printStatusLine(snap, doneAt, "")
+			statusPrinted = true
+			statusStep := time.Duration(effStatusInterval * float64(time.Second))
+			nextStatusAt = advanceScheduleDeadline(nextStatusAt, doneAt, statusStep)
+			if !allowCompletionExit {
+				minNextStatus := doneAt.Add(max(statusStep, pollDur))
+				if nextStatusAt.Before(minNextStatus) {
+					nextStatusAt = minNextStatus
+				}
+			}
+		}
+		pollStep := time.Duration(s.pollIntervalSec * float64(time.Second))
+		nextPollAt = advanceScheduleDeadline(nextPollAt, doneAt, pollStep)
+		if !allowCompletionExit {
+			minNextPoll := doneAt.Add(max(pollStep, pollDur))
+			if nextPollAt.Before(minNextPoll) {
+				nextPollAt = minNextPoll
+			}
+		}
+
+		if !allowCompletionExit || s.evHeap.Len() != 0 || s.updHeap.Len() != 0 || s.delHeap.Len() != 0 {
+			return false, nil
+		}
+		if !opts.WaitForCompletion {
+			if !statusPrinted {
+				s.printStatusLine(snap, now, "")
+			}
+			if out != nil {
+				fmt.Fprintln(out, "==> All scenario workflows submitted (--no-wait-for-completion).")
+			}
+			if !stopRequested {
+				stopReason = StopReasonCompleted
+			}
+			return true, nil
+		}
+		s.reconcileVanishedUnseenWorkflows(ctx, snap, now)
+		doneCount := s.scheduledDoneCount(snap)
+		finNonCancel := 0
+		for wk := range s.everFinishedSchedWLs {
+			if !s.cancelledSchedWLKeys[wk] {
+				finNonCancel++
+			}
+		}
+		finiteBatchDone := finNonCancel + s.finiteBatchCancelled
+		expectedSubmittedWLs := s.submittedCount
+		if s.hasPostT0PodGroups {
+			expectedSubmittedWLs = len(s.submittedLogicalWLs)
+		}
+		initDone := s.finiteInitialWLsDone(snap)
+		activeHasServing := false
+		for _, r := range s.activeDeploymentReplicas {
+			if r > 0 {
+				activeHasServing = true
+				break
+			}
+		}
+		if activeHasServing {
+			s.scaleZeroDrainDeadline = nil
+		} else if len(s.liveServingWLs) > 0 && s.scaleZeroDrainDeadline == nil {
+			dl := now.Add(4 * time.Second)
+			s.scaleZeroDrainDeadline = &dl
+		}
+		servingDrained := len(s.liveServingWLs) == 0 || s.scaleZeroDrainDeadline == nil || !now.Before(*s.scaleZeroDrainDeadline)
+		if !activeHasServing && servingDrained {
+			allBatchDone := doneCount >= expectedSubmittedWLs
+			if len(s.knownDeployNamesByNS) > 0 {
+				allBatchDone = finiteBatchDone >= s.finiteBatchSubmitted
+			}
+			if s.submittedCount > 0 && allBatchDone && initDone {
+				if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
+					return false, err
+				}
+				if !statusPrinted {
+					s.printStatusLine(snap, now, "")
+				}
+				if out != nil {
+					fmt.Fprintf(out, "==> All %d submitted scenario workflows completed!\n", s.submittedCount)
+				}
+				if !stopRequested {
+					stopReason = StopReasonCompleted
+				}
+				return true, nil
+			}
+			if s.submittedCount == 0 && initDone && (len(s.finiteInitialWLKey) > 0 || (s.infHeap.Len() == 0 && snap.Reachable && snap.PodsRunning == 0 && snap.WorkloadsAdmitted == 0)) {
+				if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
+					return false, err
+				}
+				if !statusPrinted {
+					s.printStatusLine(snap, now, "")
+				}
+				if out != nil {
+					fmt.Fprintln(out, "==> No pending workflows or running finite initial workloads remaining.")
+				}
+				if !stopRequested {
+					stopReason = StopReasonCompleted
+				}
+				return true, nil
+			}
+		} else if !hasWallCap && s.infHeap.Len() == 0 && finiteBatchDone >= s.finiteBatchSubmitted && initDone && now.Sub(s.t0Start).Seconds() >= defaultServingSettleWallSec {
+			if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
+				return false, err
+			}
+			if !statusPrinted {
+				s.printStatusLine(snap, now, "")
+			}
+			if out != nil {
+				fmt.Fprintf(out, "==> All scheduled events replayed and serving Deployments settled (%.1fs window reached).\n", defaultServingSettleWallSec)
+			}
+			if !stopRequested {
+				stopReason = StopReasonCompleted
+			}
+			return true, nil
+		}
+		return false, nil
+	}
 
 	for !checkSignals() && stopReason != StopReasonControlPlaneUnhealthy {
 		now := time.Now()
@@ -408,6 +566,21 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			break
 		}
 
+		// Prevent sustained event backlogs from starving health checks, status logs, and polls.
+		if dispatchedSinceLastCheck > 0 && periodicDue(now) {
+			done, err := runPeriodicMaintenance(now, false)
+			if err != nil {
+				if isGracefulInterrupt(err) {
+					break
+				}
+				return ReplayResult{}, err
+			}
+			if done {
+				break
+			}
+			continue
+		}
+
 		ranInfra, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, false, &stopRequested)
 		if err != nil {
 			if isGracefulInterrupt(err) {
@@ -416,6 +589,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			return ReplayResult{}, err
 		}
 		if ranInfra {
+			dispatchedSinceLastCheck++
 			continue
 		}
 
@@ -470,6 +644,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 					}
 					return ReplayResult{}, err
 				}
+				dispatchedSinceLastCheck++
 				continue
 			case "update":
 				updEv := s.updHeap.RemoveAt(dueUpdIdx)
@@ -479,6 +654,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 					}
 					return ReplayResult{}, err
 				}
+				dispatchedSinceLastCheck++
 				continue
 			case "create":
 				nextSubTS := s.evHeap.Peek().TargetWallOffsetSec
@@ -506,6 +682,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 					}
 				}
 				if len(dueBatch) == 0 && poppedCancelled {
+					dispatchedSinceLastCheck++
 					continue
 				}
 			}
@@ -521,143 +698,19 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 				}
 				return ReplayResult{}, err
 			}
+			dispatchedSinceLastCheck++
 			continue
 		}
 
-		now = time.Now()
-		if opts.CheckControlPlaneHealth && !checkSignals() && !now.Before(nextHealthAt) {
-			okMid, midIssues, _ := chamber.VerifyChamberControlPlaneHealth(ctx, mgr, baselineHealth, nil, 0, 0)
-			nextHealthAt = time.Now().Add(time.Duration(effHealthInterval * float64(time.Second)))
-			if !okMid && !checkSignals() {
-				healthIssues = append([]string(nil), midIssues...)
-				stopReason = StopReasonControlPlaneUnhealthy
-				if out != nil {
-					fmt.Fprintf(out, "ERROR: Chamber control plane became unhealthy during replay: %s\n", strings.Join(midIssues, "; "))
-				}
+		done, err := runPeriodicMaintenance(time.Now(), true)
+		if err != nil {
+			if isGracefulInterrupt(err) {
 				break
 			}
+			return ReplayResult{}, err
 		}
-
-		dueStatus := !now.Before(nextStatusAt)
-		needFastPoll := (s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0) || len(s.initialWLKeys) > 0 || len(s.knownDeployNamesByNS) > 0
-		duePoll := needFastPoll && !now.Before(nextPollAt)
-		if dueStatus || duePoll {
-			snap, err := s.pollCluster(ctx, now)
-			if err != nil {
-				if isGracefulInterrupt(err) {
-					break
-				}
-				return ReplayResult{}, err
-			}
-			statusPrinted := false
-			if dueStatus {
-				s.printStatusLine(snap, now, "")
-				statusPrinted = true
-				nextStatusAt = advanceScheduleDeadline(nextStatusAt, now, time.Duration(effStatusInterval*float64(time.Second)))
-			}
-			nextPollAt = advanceScheduleDeadline(nextPollAt, now, time.Duration(s.pollIntervalSec*float64(time.Second)))
-
-			if s.evHeap.Len() == 0 && s.updHeap.Len() == 0 && s.delHeap.Len() == 0 {
-				if !opts.WaitForCompletion {
-					if !statusPrinted {
-						s.printStatusLine(snap, now, "")
-					}
-					if out != nil {
-						fmt.Fprintln(out, "==> All scenario workflows submitted (--no-wait-for-completion).")
-					}
-					if !stopRequested {
-						stopReason = StopReasonCompleted
-					}
-					break
-				}
-				s.reconcileVanishedUnseenWorkflows(ctx, snap, now)
-				doneCount := s.scheduledDoneCount(snap)
-				finNonCancel := 0
-				for wk := range s.everFinishedSchedWLs {
-					if !s.cancelledSchedWLKeys[wk] {
-						finNonCancel++
-					}
-				}
-				finiteBatchDone := finNonCancel + s.finiteBatchCancelled
-				expectedSubmittedWLs := s.submittedCount
-				if s.hasPostT0PodGroups {
-					expectedSubmittedWLs = len(s.submittedLogicalWLs)
-				}
-				initDone := s.finiteInitialWLsDone(snap)
-				activeHasServing := false
-				for _, r := range s.activeDeploymentReplicas {
-					if r > 0 {
-						activeHasServing = true
-						break
-					}
-				}
-				if activeHasServing {
-					s.scaleZeroDrainDeadline = nil
-				} else if len(s.liveServingWLs) > 0 && s.scaleZeroDrainDeadline == nil {
-					dl := now.Add(4 * time.Second)
-					s.scaleZeroDrainDeadline = &dl
-				}
-				servingDrained := len(s.liveServingWLs) == 0 || s.scaleZeroDrainDeadline == nil || !now.Before(*s.scaleZeroDrainDeadline)
-				if !activeHasServing && servingDrained {
-					allBatchDone := doneCount >= expectedSubmittedWLs
-					if len(s.knownDeployNamesByNS) > 0 {
-						allBatchDone = finiteBatchDone >= s.finiteBatchSubmitted
-					}
-					if s.submittedCount > 0 && allBatchDone && initDone {
-						if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
-							if isGracefulInterrupt(err) {
-								break
-							}
-							return ReplayResult{}, err
-						}
-						if !statusPrinted {
-							s.printStatusLine(snap, now, "")
-						}
-						if out != nil {
-							fmt.Fprintf(out, "==> All %d submitted scenario workflows completed!\n", s.submittedCount)
-						}
-						if !stopRequested {
-							stopReason = StopReasonCompleted
-						}
-						break
-					}
-					if s.submittedCount == 0 && initDone && (len(s.finiteInitialWLKey) > 0 || (s.infHeap.Len() == 0 && snap.Reachable && snap.PodsRunning == 0 && snap.WorkloadsAdmitted == 0)) {
-						if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
-							if isGracefulInterrupt(err) {
-								break
-							}
-							return ReplayResult{}, err
-						}
-						if !statusPrinted {
-							s.printStatusLine(snap, now, "")
-						}
-						if out != nil {
-							fmt.Fprintln(out, "==> No pending workflows or running finite initial workloads remaining.")
-						}
-						if !stopRequested {
-							stopReason = StopReasonCompleted
-						}
-						break
-					}
-				} else if !hasWallCap && s.infHeap.Len() == 0 && finiteBatchDone >= s.finiteBatchSubmitted && initDone && now.Sub(s.t0Start).Seconds() >= defaultServingSettleWallSec {
-					if _, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, true, &stopRequested); err != nil {
-						if isGracefulInterrupt(err) {
-							break
-						}
-						return ReplayResult{}, err
-					}
-					if !statusPrinted {
-						s.printStatusLine(snap, now, "")
-					}
-					if out != nil {
-						fmt.Fprintf(out, "==> All scheduled events replayed and serving Deployments settled (%.1fs window reached).\n", defaultServingSettleWallSec)
-					}
-					if !stopRequested {
-						stopReason = StopReasonCompleted
-					}
-					break
-				}
-			}
+		if done {
+			break
 		}
 
 		sleepDur := s.computeNextWake(time.Now(), nextStatusAt, nextPollAt, nextHealthAt, opts.CheckControlPlaneHealth, opts.MaxRunSeconds)
