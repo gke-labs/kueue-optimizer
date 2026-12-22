@@ -62,6 +62,12 @@ func (s *singleClusterReplayState) popDueDeletionBurst(
 	}
 
 	deleteCutoff := nowElEv
+	if s.infHeap.Len() > 0 && s.infHeap.Peek().TargetWallOffsetSec <= deleteCutoff {
+		deleteCutoff = math.Min(deleteCutoff, s.infHeap.Peek().TargetWallOffsetSec-1e-6)
+	}
+	if s.deferredQueueDeletes.Len() > 0 && s.deferredQueueDeletes.Peek().TargetWallOffsetSec <= deleteCutoff {
+		deleteCutoff = math.Min(deleteCutoff, s.deferredQueueDeletes.Peek().TargetWallOffsetSec-1e-6)
+	}
 	if fifoGateOpen && s.evHeap.Len() > 0 {
 		deleteCutoff = math.Min(deleteCutoff, s.evHeap.Peek().TargetWallOffsetSec)
 	}

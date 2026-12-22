@@ -437,7 +437,7 @@ replayLoop:
 			case "create":
 				earliestDelByCluster := make(map[string]float64)
 				for _, de := range s.deleteHeap.Items() {
-					if de.TargetWallOffsetSec <= wallElapsed+1e-9 {
+					if de.TargetWallOffsetSec <= wallElapsed+1e-9 && !deleteHeldBehindMKCreate(de.ClusterKey, de.Event, overdue) {
 						if prev, ok := earliestDelByCluster[de.ClusterKey]; !ok || de.TargetWallOffsetSec < prev {
 							earliestDelByCluster[de.ClusterKey] = de.TargetWallOffsetSec
 						}
@@ -477,16 +477,18 @@ replayLoop:
 							hasCutoff = true
 							cutoff = math.Min(cutoff, mgmtInfCutoff)
 						}
+					} else if hasDueInfra {
+						hasCutoff = true
+						cutoff = math.Min(cutoff, s.infraHeap.Peek().TargetWallOffsetSec)
 					}
 					cancelled := s.cancelledUnsubmitted[key]
 					var batch []ScheduledWorkflow
 					for h.Len() > 0 {
 						top := h.Peek().TargetWallOffsetSec
-						if hasCutoff {
-							if top >= cutoff-1e-9 {
-								break
-							}
-						} else if top > wallElapsed+1e-9 {
+						if top > wallElapsed+1e-9 {
+							break
+						}
+						if hasCutoff && roundTo(top, 6) >= roundTo(cutoff, 6) {
 							break
 						}
 						item := h.PopItem()

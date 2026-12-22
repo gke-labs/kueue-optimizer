@@ -496,3 +496,236 @@ func TestMultiKueueInfraBatchRefreshesOfflineAfterOutage(t *testing.T) {
 		t.Fatalf("expected 0 Node calls to worker1 after mid-batch outage, got %d", got)
 	}
 }
+
+func TestSingleClusterDeletionBurstStopsBeforeDueInfraEvent(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		switch {
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/jobs/"):
+			job := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			events = append(events, "del:"+job)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/nodes/"):
+			node := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			events = append(events, "node:"+node)
+		}
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Status","status":"Success"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/nodes/"):
+			node := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":%q}}`, node)
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	})
+
+	mgr, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "chamber-del-infra-cutoff",
+		ChamberClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager: %v", err)
+	}
+	defer mgr.Close()
+
+	makeDel := func(seq int, name string, ts float64) ScheduledWorkflowDeletion {
+		return ScheduledWorkflowDeletion{
+			Seq:                 seq,
+			Namespace:           "default",
+			ObjectKind:          "Job",
+			ManifestKind:        "Job",
+			ManifestAPIVersion:  "batch/v1",
+			Name:                name,
+			AppliedName:         name,
+			TargetWallOffsetSec: ts,
+			RawOffsetSec:        ts,
+			DeleteReason:        "cancelled",
+		}
+	}
+
+	_, err = RunScenarioReplay(context.Background(), mgr, &ScenarioBundle{
+		WorkloadNamespaces: []string{"default"},
+		ScheduledWorkflowDeletions: []ScheduledWorkflowDeletion{
+			makeDel(1, "job-1", -0.50),
+			makeDel(3, "job-eq", -0.30),
+			makeDel(4, "job-2", -0.10),
+		},
+		ScheduledInfraEvents: []ScheduledInfraEvent{
+			makeNodeUpdateInfraEvent(2, "node-mid", -0.30),
+		},
+	}, ReplayOptions{
+		Speedup:           1,
+		StatusIntervalSec: 60,
+		WaitForCompletion: false,
+	})
+	if err != nil {
+		t.Fatalf("RunScenarioReplay: %v", err)
+	}
+	if len(events) != 4 {
+		t.Fatalf("events = %v, want 4 events", events)
+	}
+	if events[0] != "del:job-1" || events[1] != "node:node-mid" {
+		t.Fatalf("events = %v, want [del:job-1 node:node-mid ...] before equal/later deletions", events)
+	}
+	tail := map[string]bool{events[2]: true, events[3]: true}
+	if !tail["del:job-eq"] || !tail["del:job-2"] {
+		t.Fatalf("events = %v, want del:job-eq and del:job-2 after node:node-mid", events)
+	}
+}
+
+func TestMultiKueueManagementCreateBatchStopsBeforeWorkerNodeEvent(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	mgrClient, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/jobs/") {
+			job := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			mu.Lock()
+			events = append(events, "create:"+job)
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+	workerClient, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/nodes/") {
+			node := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			mu.Lock()
+			events = append(events, "node:"+node)
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":%q}}`, node)
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	})
+
+	mgrCM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "mk-mgr-worker-cutoff",
+		ChamberClient:    mgrClient,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager(mgr): %v", err)
+	}
+	defer mgrCM.Close()
+	w1CM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "mk-w1-worker-cutoff",
+		ChamberClient:    workerClient,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager(worker1): %v", err)
+	}
+	defer w1CM.Close()
+
+	fed := &chamber.MultiKueueFederation{
+		Topology: &chamber.MultiKueueTopology{
+			WorkloadNamespace: "default",
+			Workers:           []chamber.WorkerChamberSpec{{ClusterName: "worker1", ChamberNamespace: "mk-w1-worker-cutoff"}},
+		},
+		Manager: mgrCM,
+		Workers: map[string]*chamber.ChamberManager{"worker1": w1CM},
+	}
+
+	_, _, err = RunMultiKueueScenarioReplay(context.Background(), fed, &MultiKueueScenarioBundle{
+		Management: &ScenarioBundle{
+			WorkloadNamespaces: []string{"default"},
+			ScheduledWorkflows: []ScheduledWorkflow{
+				makeJobWF(1, "mk-wf-early", -0.50),
+				makeJobWF(3, "mk-wf-late", -0.10),
+			},
+		},
+		Workers: map[string]*MultiKueueWorkerBundle{
+			"worker1": {
+				ClusterName: "worker1",
+				Bundle: &ScenarioBundle{
+					WorkloadNamespaces:   []string{"default"},
+					ScheduledInfraEvents: []ScheduledInfraEvent{makeNodeUpdateInfraEvent(2, "worker-node-mid", -0.30)},
+				},
+			},
+		},
+		WorkerOrder: []string{"worker1"},
+	}, MultiKueueReplayOptions{
+		Speedup:           1,
+		StatusIntervalSec: 60,
+		WaitForCompletion: false,
+	})
+	if err != nil {
+		t.Fatalf("RunMultiKueueScenarioReplay: %v", err)
+	}
+	want := []string{"create:mk-wf-early", "node:worker-node-mid", "create:mk-wf-late"}
+	if len(events) != len(want) || events[0] != want[0] || events[1] != want[1] || events[2] != want[2] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestMultiKueueCreateRoundingBoundaryDoesNotLivelock(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		switch {
+		case r.Method == http.MethodPatch && strings.HasSuffix(r.URL.Path, "/jobs/mk-wf-boundary"):
+			events = append(events, "create:mk-wf-boundary")
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/nodes/mk-node-boundary"):
+			events = append(events, "node:mk-node-boundary")
+		}
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/nodes/"):
+			node := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"Node","metadata":{"name":%q}}`, node)
+		default:
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		}
+	})
+
+	mgrCM, err := chamber.NewChamberManager(chamber.ChamberOptions{
+		ChamberNamespace: "mk-mgr-create-round",
+		ChamberClient:    client,
+	})
+	if err != nil {
+		t.Fatalf("NewChamberManager: %v", err)
+	}
+	defer mgrCM.Close()
+
+	fed := &chamber.MultiKueueFederation{
+		Topology: &chamber.MultiKueueTopology{WorkloadNamespace: "default"},
+		Manager:  mgrCM,
+		Workers:  map[string]*chamber.ChamberManager{},
+	}
+
+	createTS := -0.5000005001 // roundTo(..., 6) = -0.500001
+	infraTS := -0.5000004999  // roundTo(..., 6) = -0.500000
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, _, err = RunMultiKueueScenarioReplay(ctx, fed, &MultiKueueScenarioBundle{
+		Management: &ScenarioBundle{
+			WorkloadNamespaces:   []string{"default"},
+			ScheduledWorkflows:   []ScheduledWorkflow{makeJobWF(1, "mk-wf-boundary", createTS)},
+			ScheduledInfraEvents: []ScheduledInfraEvent{makeNodeUpdateInfraEvent(2, "mk-node-boundary", infraTS)},
+		},
+	}, MultiKueueReplayOptions{
+		Speedup:           1,
+		StatusIntervalSec: 60,
+		WaitForCompletion: false,
+	})
+	if err != nil {
+		t.Fatalf("RunMultiKueueScenarioReplay: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatalf("MultiKueue replay timed out / livelocked on create rounding boundary: %v", ctx.Err())
+	}
+	want := []string{"create:mk-wf-boundary", "node:mk-node-boundary"}
+	if len(events) != len(want) || events[0] != want[0] || events[1] != want[1] {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
