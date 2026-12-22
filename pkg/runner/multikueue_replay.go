@@ -324,6 +324,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 					}
 					return failResult(err)
 				}
+				continue
 			}
 		}
 

@@ -107,6 +107,9 @@ func TestReplayPeriodicHealthCheckRunsDuringSustainedBacklog(t *testing.T) {
 	client, _ := newMockChamberClient(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/jobs/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/jobs/"):
 			n := deleted.Add(1)
 			if n == 2 {
@@ -134,11 +137,13 @@ func TestReplayPeriodicHealthCheckRunsDuringSustainedBacklog(t *testing.T) {
 	}
 	defer mgr.Close()
 
-	// Deletions execute one per loop iteration, sustaining a backlog across early continues.
+	// Deletions execute one per loop iteration (before_recreate prevents burst batching), sustaining a backlog across early continues.
 	const totalDels = 12
 	dels := make([]ScheduledWorkflowDeletion, 0, totalDels)
 	for i := range totalDels {
-		dels = append(dels, makeJobScheduledDeletion(i+1, fmt.Sprintf("job-%d", i), -float64(totalDels-i)))
+		d := makeJobScheduledDeletion(i+1, fmt.Sprintf("job-%d", i), -float64(totalDels-i))
+		d.DeleteReason = "before_recreate"
+		dels = append(dels, d)
 	}
 
 	res, err := RunScenarioReplay(context.Background(), mgr, &ScenarioBundle{
@@ -173,6 +178,9 @@ func TestReplayPeriodicStatusAndT0ResubmitRunDuringBacklog(t *testing.T) {
 		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/jobs/resub-t0"):
 			resubmittedAt.Store(deletedJobs.Load())
 			_, _ = w.Write([]byte(`{"apiVersion":"batch/v1","kind":"Job"}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/jobs/"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","status":"Failure","reason":"NotFound","code":404}`))
 		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/jobs/"):
 			deletedJobs.Add(1)
 			time.Sleep(40 * time.Millisecond)
@@ -206,7 +214,9 @@ func TestReplayPeriodicStatusAndT0ResubmitRunDuringBacklog(t *testing.T) {
 	const totalDels = 10
 	dels := make([]ScheduledWorkflowDeletion, 0, totalDels)
 	for i := range totalDels {
-		dels = append(dels, makeJobScheduledDeletion(i+1, fmt.Sprintf("job-%d", i), -float64(totalDels-i)))
+		d := makeJobScheduledDeletion(i+1, fmt.Sprintf("job-%d", i), -float64(totalDels-i))
+		d.DeleteReason = "before_recreate"
+		dels = append(dels, d)
 	}
 	resubItem := makeJobScheduledWorkflow(999, "resub-t0", 0)
 	var outBuf bytes.Buffer
@@ -349,6 +359,7 @@ func TestReplaySlowPollDoesNotStarveBacklogDispatch(t *testing.T) {
 	for i := range totalDels {
 		d := makeJobScheduledDeletion(i+1, fmt.Sprintf("slow-wl-%d", i), -float64(totalDels-i))
 		d.InitialWorkloadName = fmt.Sprintf("init-wl-%d", i)
+		d.DeleteReason = "before_recreate"
 		dels = append(dels, d)
 	}
 	resubItem := makeJobScheduledWorkflow(999, "resub-t0", 0)
@@ -374,8 +385,8 @@ func TestReplaySlowPollDoesNotStarveBacklogDispatch(t *testing.T) {
 	if got := deletedWorkloads.Load(); got != totalDels {
 		t.Fatalf("deletedWorkloads = %d, want %d", got, totalDels)
 	}
-	if got := workloadListCount.Load(); got >= 8 {
-		t.Fatalf("expected slow poll cooldown to avoid polling every iteration (workloadListCount=%d, want < 8)", got)
+	if got := workloadListCount.Load(); got < 2 || got >= 8 {
+		t.Fatalf("expected slow poll cooldown to run during backlog without polling every iteration (workloadListCount=%d, want 2..7)", got)
 	}
 }
 

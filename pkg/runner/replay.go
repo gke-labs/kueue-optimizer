@@ -578,6 +578,7 @@ func RunScenarioReplay(ctx context.Context, mgr *chamber.ChamberManager, bundle 
 			if done {
 				break
 			}
+			continue
 		}
 
 		ranInfra, err := s.drainDueInfraEvents(ctx, time.Since(s.t0Start).Seconds(), true, false, &stopRequested)
