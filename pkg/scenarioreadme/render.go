@@ -17,8 +17,10 @@ package scenarioreadme
 import (
 	"fmt"
 	"maps"
+	"math"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -121,6 +123,116 @@ func formatWindowSatParts(a *ScenarioAnalysis, windowSec float64) []string {
 		}
 	}
 	return parts
+}
+
+var planFidelityNotes = map[string]string{
+	"decision-grade": "within the decision-grade limits",
+	"screening":      "screening only, use it for large A/B differences because wait times and evictions stay biased",
+	"smoke-only":     "smoke-only, it exceeds the screening limits and scheduling metrics are not representative",
+}
+
+var fidelityTierReplicates = []struct {
+	tier       string
+	replicates string
+}{
+	{"decision-grade", "3"},
+	{"screening", "3"},
+}
+
+func planFidelityTag(plan *TargetWindowPlan) string {
+	if plan == nil || plan.Fidelity == "" {
+		return ""
+	}
+	return fmt.Sprintf(" *(%s)*", plan.Fidelity)
+}
+
+func planFidelityNote(plan *TargetWindowPlan) string {
+	if plan == nil || plan.Fidelity == "" {
+		return ""
+	}
+	return fmt.Sprintf(" **Time-compression fidelity (`SPEEDUP.md`): %s.**", planFidelityNotes[plan.Fidelity])
+}
+
+func compressingPlanLimits(a *ScenarioAnalysis, plans ...*TargetWindowPlan) *TraceSpeedupFidelityLimits {
+	hasCompressing := false
+	for _, p := range plans {
+		if p != nil && p.Fidelity != "" {
+			hasCompressing = true
+			break
+		}
+	}
+	if !hasCompressing {
+		return nil
+	}
+	return a.SpeedupFidelityLimits()
+}
+
+func fidelityLimitsSummary(a *ScenarioAnalysis, plans ...*TargetWindowPlan) string {
+	limits := compressingPlanLimits(a, plans...)
+	if limits == nil {
+		return ""
+	}
+	parts := make([]string, 0, len(fidelityTierReplicates))
+	allSub1x := true
+	for _, tr := range fidelityTierReplicates {
+		c := limits.Tiers[tr.tier]
+		if c.MaxSpeedup < 1.0 {
+			parts = append(parts, fmt.Sprintf("%s: not reachable with time compression *(limited by %s)*", tr.tier, c.Binding))
+		} else {
+			allSub1x = false
+			parts = append(parts, fmt.Sprintf("%s: `--speedup <= %s` *(limited by %s)*", tr.tier, FormatSpeedupCap(c.MaxSpeedup), c.Binding))
+		}
+	}
+	if allSub1x {
+		return strings.Join(parts, " · ") + ". Any time-compressed replay is smoke-only."
+	}
+	return strings.Join(parts, " · ") + ". Faster replays are smoke-only."
+}
+
+func renderFidelityLimitsPart(a *ScenarioAnalysis, plans ...*TargetWindowPlan) []string {
+	limits := compressingPlanLimits(a, plans...)
+	if limits == nil {
+		return nil
+	}
+	var rateNote string
+	if limits.WorkloadsPerSec != nil && limits.PodsPerSec != nil {
+		rateNote = fmt.Sprintf("`%.3f` workloads/s and `%.3f` pods/s", *limits.WorkloadsPerSec, *limits.PodsPerSec)
+	} else {
+		rateNote = "not evaluated because the arrival window is shorter than `5m`"
+	}
+	md := []string{
+		"#### `SPEEDUP.md` Trace-Content Limits: Largest `--speedup` for This Trace",
+		"",
+		fmt.Sprintf(
+			"Part 3 only matches offered work to cluster capacity. The limits below apply rules 1 and 2 of `SPEEDUP.md` "+
+				"to this trace: harmonic-mean job duration `%s`, shortest job `%s`, and average arrival rates %s. "+
+				"They do not cover peak arrival bursts, host-cluster parallelism, or the post-run sanity checks. "+
+				"Replays are not deterministic, so run the listed number of replicates per arm.",
+			schema.FormatDurationShort(limits.HMDurationSec),
+			schema.FormatDurationShort(limits.MinDurationSec),
+			rateNote,
+		),
+		"",
+		"| Evaluation Goal | Largest `--speedup` | Limited By | `--duration` for the Full Arrival Window | Replicates per Arm |",
+		"| :--- | :---: | :--- | :---: | :---: |",
+	}
+	for _, tr := range fidelityTierReplicates {
+		c := limits.Tiers[tr.tier]
+		if c.MaxSpeedup < 1.0 {
+			md = append(md, fmt.Sprintf("| **%s** | not reachable with time compression | %s | n/a | %s |", tr.tier, c.Binding, tr.replicates))
+			continue
+		}
+		capStr := FormatSpeedupCap(c.MaxSpeedup)
+		durationCell := "n/a"
+		if a.TestLengthSec > 0.0 {
+			capFloat, _ := strconv.ParseFloat(capStr, 64)
+			durationSec := int(math.Ceil(a.TestLengthSec / capFloat))
+			durationCell = fmt.Sprintf("`--duration %ds` (`%.1fm`)", durationSec, float64(durationSec)/60.0)
+		}
+		md = append(md, fmt.Sprintf("| **%s** | `--speedup %s` | %s | %s | %s |", tr.tier, capStr, c.Binding, durationCell, tr.replicates))
+	}
+	md = append(md, "")
+	return md
 }
 
 func pluralS(n int) string {
@@ -379,25 +491,31 @@ func renderOverviewSection(a *ScenarioAnalysis, plan5m, plan10m *TargetWindowPla
 	switch {
 	case plan5m != nil && plan10m != nil:
 		md = append(md, fmt.Sprintf(
-			"| **3. Recommended `100%%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup %s --duration %s` · **10m (`600s`)**: `--speedup %s --duration %s` *(bottleneck: %s, $T_{100\\%%} = %s$)* |",
-			plan5m.SpeedupStr, plan5m.RecDurationFlag,
-			plan10m.SpeedupStr, plan10m.RecDurationFlag,
+			"| **3. `100%%`-Saturation Replay Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup %s --duration %s`%s · **10m (`600s`)**: `--speedup %s --duration %s`%s *(bottleneck: %s, $T_{100\\%%} = %s$)* |",
+			plan5m.SpeedupStr, plan5m.RecDurationFlag, planFidelityTag(plan5m),
+			plan10m.SpeedupStr, plan10m.RecDurationFlag, planFidelityTag(plan10m),
 			a.PrimarySatLabel, schema.FormatDurationHuman(plan5m.T100Sec),
 		))
+		if summary := fidelityLimitsSummary(a, plan5m, plan10m); summary != "" {
+			md = append(md, fmt.Sprintf("| **4. Time-Compression Fidelity Limits (`SPEEDUP.md`)** | %s |", summary))
+		}
 	case plan5m != nil:
 		md = append(md, fmt.Sprintf(
-			"| **3. Recommended `100%%` Saturation Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup %s --duration %s` · **10m (`600s`)**: n/a *(would require `--speedup < 1.0`)* *(bottleneck: %s, $T_{100\\%%} = %s$)* |",
-			plan5m.SpeedupStr, plan5m.RecDurationFlag,
+			"| **3. `100%%`-Saturation Replay Settings (`5m` & `10m`)** | **5m (`300s`)**: `--speedup %s --duration %s`%s · **10m (`600s`)**: n/a *(would require `--speedup < 1.0`)* *(bottleneck: %s, $T_{100\\%%} = %s$)* |",
+			plan5m.SpeedupStr, plan5m.RecDurationFlag, planFidelityTag(plan5m),
 			a.PrimarySatLabel, schema.FormatDurationHuman(plan5m.T100Sec),
 		))
+		if summary := fidelityLimitsSummary(a, plan5m); summary != "" {
+			md = append(md, fmt.Sprintf("| **4. Time-Compression Fidelity Limits (`SPEEDUP.md`)** | %s |", summary))
+		}
 	default:
 		if t100 := a.IdealFullCapacitySec(a.UnadmittedWFs, a.PrimarySatResource); t100 != nil && *t100 > 0 {
 			md = append(md, fmt.Sprintf(
-				"| **3. Recommended `100%%` Saturation Settings (`5m` & `10m`)** | n/a *($T_{100\\%%} = %s < 5\\text{m}$; run at `--speedup 1`)* |",
+				"| **3. `100%%`-Saturation Replay Settings (`5m` & `10m`)** | n/a *($T_{100\\%%} = %s < 5\\text{m}$; run at `--speedup 1`)* |",
 				schema.FormatDurationHuman(*t100),
 			))
 		} else {
-			md = append(md, "| **3. Recommended `100%` Saturation Settings (`5m` & `10m`)** | n/a |")
+			md = append(md, "| **3. `100%`-Saturation Replay Settings (`5m` & `10m`)** | n/a |")
 		}
 	}
 	md = append(md, "")

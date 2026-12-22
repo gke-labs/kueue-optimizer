@@ -73,6 +73,23 @@ func isNonDefaultRequeueTimestamp(raw string) bool {
 	return ts != "" && ts != "Eviction"
 }
 
+func scaledDefaultWaitForPodsReady(speedup float64, minWallTimeout any) (*chamber.WaitForPodsReadyConfig, error) {
+	enabled := true
+	capToDuration := false
+	cfg, err := chamber.ResolveWaitForPodsReadyConfig(chamber.ResolveWaitForPodsReadyOptions{
+		Enabled:        &enabled,
+		Speedup:        speedup,
+		MaxRunSeconds:  nil,
+		MinWallTimeout: minWallTimeout,
+		CapToDuration:  &capToDuration,
+	})
+	if err != nil {
+		return nil, err
+	}
+	cfg.ImplicitDefaultScaled = true
+	return cfg, nil
+}
+
 // HasCLIControllerOverride returns true when any controller-configuration flag/env override
 // other than `--fair-sharing` (or the FAIR_SHARING env var) is set.
 func HasCLIControllerOverride(opts TestrunnerOptions, includeMultiKueue bool) bool {
@@ -319,6 +336,12 @@ func ResolveChamberControllerConfig(
 	)
 	if err != nil {
 		return nil, err
+	}
+	if wfprCfg != nil && wfprCfg.Enabled && !wfprCfg.Configured && opts.Speedup > 1.0 && !opts.SkipChamberDeploy {
+		wfprCfg, err = scaledDefaultWaitForPodsReady(opts.Speedup, minWallTimeout)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var mkCfg *chamber.MultiKueueConfigSettings

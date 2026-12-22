@@ -255,6 +255,7 @@ func anyToFloat(v any) (float64, bool) {
 type WaitForPodsReadyConfig struct {
 	Enabled                      bool
 	Configured                   bool
+	ImplicitDefaultScaled        bool
 	RawTimeoutSec                float64
 	EffectiveTimeoutSec          float64
 	ClampedTimeoutToDuration     bool
@@ -325,7 +326,11 @@ func (c *WaitForPodsReadyConfig) SummaryString() string {
 	if c.BackoffLimitCount != nil {
 		notes = append(notes, fmt.Sprintf("backoffLimit=%d", *c.BackoffLimitCount))
 	}
-	return strings.Join(notes, ", ")
+	summary := strings.Join(notes, ", ")
+	if c.ImplicitDefaultScaled {
+		return "Kueue defaults scaled by 1/--speedup: " + summary
+	}
+	return summary
 }
 
 // ToKueueMap renders the waitForPodsReady Kueue Configuration mapping, or nil when inactive/default.
