@@ -230,6 +230,94 @@ func (s *multiKueueReplaySession) executeInfraEvent(ctx context.Context, key str
 	return nil, nil
 }
 
+func (s *multiKueueReplaySession) executeInfraBatch(
+	ctx context.Context,
+	entries []mkHeapEntry[ScheduledInfraEvent],
+	wallElapsed float64,
+	checkSig func() bool,
+) ([]mkHeapEntry[ScheduledInfraEvent], bool, error) {
+	var deferred []mkHeapEntry[ScheduledInfraEvent]
+	ranAny := false
+
+	for i := 0; i < len(entries); {
+		if checkSig != nil && checkSig() {
+			break
+		}
+		offline := s.offlineSnapshot()
+		cur := entries[i]
+		// Batch contiguous same-timestamp Node events targeting distinct (cluster, node) pairs in parallel.
+		if cur.Event.ObjectKind == "Node" && !offline[cur.ClusterKey] {
+			runEnd := i + 1
+			seen := map[[2]string]bool{{cur.ClusterKey, cur.Event.Name}: true}
+			for runEnd < len(entries) {
+				cand := entries[runEnd]
+				pk := [2]string{cand.ClusterKey, cand.Event.Name}
+				if cand.Event.ObjectKind != "Node" || offline[cand.ClusterKey] ||
+					math.Abs(cand.TargetWallOffsetSec-cur.TargetWallOffsetSec) > 1e-6 || seen[pk] {
+					break
+				}
+				seen[pk] = true
+				runEnd++
+			}
+			if runEnd-i > 1 {
+				run := entries[i:runEnd]
+				type mkNodeExecResult struct {
+					ent    mkHeapEntry[ScheduledInfraEvent]
+					reason string
+				}
+				results := make([]mkNodeExecResult, len(run))
+				syncOut := schema.NewSyncWriter(s.out)
+				idxs := make([]int, len(run))
+				for k := range run {
+					idxs[k] = k
+				}
+				if err := schema.RunBounded(ctx, idxs, min(16, len(idxs)), func(c context.Context, k int) error {
+					ent := run[k]
+					_, reason, err := ExecuteScheduledInfraEvent(c, s.chambers[ent.ClusterKey].ChamberClient(), s.bundles[ent.ClusterKey], ent.Event, wallElapsed, &InfraEventDeps{
+						Out: syncOut,
+					})
+					results[k] = mkNodeExecResult{ent: ent, reason: reason}
+					return err
+				}); err != nil {
+					return deferred, ranAny, err
+				}
+				changedClusters := make(map[string]bool)
+				for _, r := range results {
+					if applyNodeInfraCapacityUpdate(s.liveNodeAlloc[r.ent.ClusterKey], s.initialNodeAlloc[r.ent.ClusterKey], r.ent.Event, r.reason, false) {
+						changedClusters[r.ent.ClusterKey] = true
+					}
+				}
+				if len(changedClusters) > 0 {
+					epoch := float64(time.Now().UnixNano()) / 1e9
+					for ck := range changedClusters {
+						s.recordNodeCapacitySnapshot(ck, epoch)
+					}
+				}
+				ranAny = true
+				i = runEnd
+				continue
+			}
+		}
+
+		resched, err := s.executeInfraEvent(ctx, cur.ClusterKey, cur.Event, wallElapsed)
+		if err != nil {
+			return deferred, ranAny, err
+		}
+		if resched != nil {
+			deferred = append(deferred, mkHeapEntry[ScheduledInfraEvent]{
+				TargetWallOffsetSec: resched.TargetWallOffsetSec,
+				ClusterKey:          cur.ClusterKey,
+				Seq:                 cur.Seq,
+				Event:               *resched,
+			})
+		} else {
+			ranAny = true
+		}
+		i++
+	}
+	return deferred, ranAny, nil
+}
+
 func (s *multiKueueReplaySession) executeDelete(ctx context.Context, key string, delEv ScheduledWorkflowDeletion, wallElapsed float64, pendingCreateNames map[string]bool) error {
 	if !isInitialWorkloadDeletion(delEv) {
 		incKey := OwnerKey{Namespace: delEv.Namespace, Kind: delEv.ObjectKind, Name: delEv.Name, IncarnationIndex: delEv.IncarnationIndex}

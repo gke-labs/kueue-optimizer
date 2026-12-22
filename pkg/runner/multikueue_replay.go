@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/gke-labs/kueue-optimizer/pkg/chamber"
@@ -293,6 +294,7 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 		return false, hasActiveWork, nil
 	}
 
+replayLoop:
 	for !checkSig() {
 		if oErr := s.popOutageError(); oErr != nil {
 			if isGracefulInterrupt(oErr) {
@@ -328,38 +330,6 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			}
 		}
 
-		if s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
-			var deferredInfra []mkHeapEntry[ScheduledInfraEvent]
-			ranAny := false
-			interrupted := false
-			for !checkSig() && s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed {
-				ent := s.infraHeap.PopItem()
-				resched, err := s.executeInfraEvent(ctx, ent.ClusterKey, ent.Event, wallElapsed)
-				if err != nil {
-					if isGracefulInterrupt(err) {
-						interrupted = true
-						break
-					}
-					return failResult(err)
-				}
-				if resched != nil {
-					deferredInfra = append(deferredInfra, mkHeapEntry[ScheduledInfraEvent]{TargetWallOffsetSec: resched.TargetWallOffsetSec, ClusterKey: ent.ClusterKey, Seq: ent.Seq, Event: *resched})
-				} else {
-					ranAny = true
-				}
-			}
-			for _, d := range deferredInfra {
-				s.infraHeap.PushItem(d)
-			}
-			if interrupted {
-				break
-			}
-			if ranAny {
-				dispatchedSinceLastCheck++
-				continue
-			}
-		}
-
 		drainedDef, err := s.drainDeferredOfflineDeletes(ctx, wallElapsed, "", nil)
 		if err != nil {
 			if isGracefulInterrupt(err) {
@@ -372,96 +342,183 @@ func RunMultiKueueScenarioReplay(ctx context.Context, federation *chamber.MultiK
 			continue
 		}
 
-		if s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
-			var overdue map[mkIncKey]float64
-			if s.hasPendingCreates() {
-				overdue = s.overdueCreateTSByKey(wallElapsed)
-			}
-			var heldDels []mkHeapEntry[ScheduledWorkflowDeletion]
-			ranDel := false
-			interrupted := false
-			for !checkSig() && s.deleteHeap.Len() > 0 && s.deleteHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9 {
-				ent := s.deleteHeap.PopItem()
-				if deleteHeldBehindMKCreate(ent.ClusterKey, ent.Event, overdue) {
-					heldDels = append(heldDels, ent)
-					continue
-				}
-				if err := s.executeDelete(ctx, ent.ClusterKey, ent.Event, wallElapsed, nil); err != nil {
-					if isGracefulInterrupt(err) {
-						interrupted = true
-						break
-					}
-					return failResult(err)
-				}
-				ranDel = true
-				break
-			}
-			for _, hd := range heldDels {
-				s.deleteHeap.PushItem(hd)
-			}
-			if interrupted {
-				break
-			}
-			if ranDel {
-				dispatchedSinceLastCheck++
+		var overdue map[mkIncKey]float64
+		if s.deleteHeap.Len() > 0 && s.hasPendingCreates() {
+			overdue = s.overdueCreateTSByKey(wallElapsed)
+		}
+		hasDueInfra := s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= wallElapsed+1e-9
+		dueDelIdx := -1
+		bestDelTS := 0.0
+		bestDelSeq := 0
+		for idx, ent := range s.deleteHeap.Items() {
+			if ent.TargetWallOffsetSec > wallElapsed+1e-9 || deleteHeldBehindMKCreate(ent.ClusterKey, ent.Event, overdue) {
 				continue
 			}
-		}
-
-		earliestDelByCluster := make(map[string]float64)
-		for _, de := range s.deleteHeap.Items() {
-			if de.TargetWallOffsetSec <= wallElapsed+1e-9 {
-				if prev, ok := earliestDelByCluster[de.ClusterKey]; !ok || de.TargetWallOffsetSec < prev {
-					earliestDelByCluster[de.ClusterKey] = de.TargetWallOffsetSec
-				}
+			if dueDelIdx < 0 || ent.TargetWallOffsetSec < bestDelTS ||
+				(ent.TargetWallOffsetSec == bestDelTS && ent.Seq < bestDelSeq) {
+				dueDelIdx = idx
+				bestDelTS = ent.TargetWallOffsetSec
+				bestDelSeq = ent.Seq
 			}
 		}
-
-		ranCreate := false
-		interruptedCreate := false
+		hasDueCreate := false
+		bestCreateTS := 0.0
 		for _, key := range schema.SortedKeys(s.createHeaps) {
 			h := s.createHeaps[key]
 			if h.Len() == 0 || wallElapsed < s.fifoGateByCluster[key] {
 				continue
 			}
-			delCutoff, hasDelCutoff := earliestDelByCluster[key]
-			cancelled := s.cancelledUnsubmitted[key]
-			var batch []ScheduledWorkflow
-			for h.Len() > 0 {
-				top := h.Peek().TargetWallOffsetSec
-				if hasDelCutoff {
-					if top >= delCutoff-1e-9 {
-						break
-					}
-				} else if top > wallElapsed+1e-9 {
-					break
-				}
-				item := h.PopItem()
-				if cancelled[OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}] {
-					continue
-				}
-				batch = append(batch, item)
+			top := h.Peek().TargetWallOffsetSec
+			if top <= wallElapsed+1e-9 && (!hasDueCreate || top < bestCreateTS) {
+				hasDueCreate = true
+				bestCreateTS = top
 			}
-			if len(batch) > 0 {
-				if checkSig() {
-					break
+		}
+
+		type mkDueKind struct {
+			ts   float64
+			prio int
+			kind string
+		}
+		var dueKinds []mkDueKind
+		if hasDueInfra {
+			dueKinds = append(dueKinds, mkDueKind{ts: roundTo(s.infraHeap.Peek().TargetWallOffsetSec, 6), prio: 0, kind: "infra"})
+		}
+		if dueDelIdx >= 0 {
+			dueKinds = append(dueKinds, mkDueKind{ts: roundTo(bestDelTS, 6), prio: 1, kind: "delete"})
+		}
+		if hasDueCreate {
+			dueKinds = append(dueKinds, mkDueKind{ts: roundTo(bestCreateTS, 6), prio: 2, kind: "create"})
+		}
+
+		if len(dueKinds) > 0 {
+			sort.Slice(dueKinds, func(i, j int) bool {
+				if dueKinds[i].ts != dueKinds[j].ts {
+					return dueKinds[i].ts < dueKinds[j].ts
 				}
-				if err := s.createBatch(ctx, key, batch, wallElapsed); err != nil {
+				return dueKinds[i].prio < dueKinds[j].prio
+			})
+			switch dueKinds[0].kind {
+			case "infra":
+				infraTS := s.infraHeap.Peek().TargetWallOffsetSec
+				infraCutoff := wallElapsed
+				if len(dueKinds) > 1 {
+					infraCutoff = math.Min(infraCutoff, dueKinds[1].ts)
+				}
+				infraCutoff = math.Max(infraCutoff, infraTS)
+				var dueInfraEntries []mkHeapEntry[ScheduledInfraEvent]
+				for s.infraHeap.Len() > 0 && s.infraHeap.Peek().TargetWallOffsetSec <= infraCutoff+1e-9 {
+					dueInfraEntries = append(dueInfraEntries, s.infraHeap.PopItem())
+				}
+				deferredInfra, ranAny, err := s.executeInfraBatch(ctx, dueInfraEntries, wallElapsed, checkSig)
+				for _, d := range deferredInfra {
+					s.infraHeap.PushItem(d)
+				}
+				if err != nil {
 					if isGracefulInterrupt(err) {
-						interruptedCreate = true
-						break
+						break replayLoop
 					}
 					return failResult(err)
 				}
-				ranCreate = true
+				if ranAny {
+					dispatchedSinceLastCheck++
+					continue
+				}
+			case "delete":
+				ent := s.deleteHeap.RemoveAt(dueDelIdx)
+				if err := s.executeDelete(ctx, ent.ClusterKey, ent.Event, wallElapsed, nil); err != nil {
+					if isGracefulInterrupt(err) {
+						break replayLoop
+					}
+					return failResult(err)
+				}
+				dispatchedSinceLastCheck++
+				continue
+			case "create":
+				earliestDelByCluster := make(map[string]float64)
+				for _, de := range s.deleteHeap.Items() {
+					if de.TargetWallOffsetSec <= wallElapsed+1e-9 && !deleteHeldBehindMKCreate(de.ClusterKey, de.Event, overdue) {
+						if prev, ok := earliestDelByCluster[de.ClusterKey]; !ok || de.TargetWallOffsetSec < prev {
+							earliestDelByCluster[de.ClusterKey] = de.TargetWallOffsetSec
+						}
+					}
+				}
+				earliestInfraByCluster := make(map[string]float64)
+				for _, ie := range s.infraHeap.Items() {
+					if ie.TargetWallOffsetSec <= wallElapsed+1e-9 {
+						if prev, ok := earliestInfraByCluster[ie.ClusterKey]; !ok || ie.TargetWallOffsetSec < prev {
+							earliestInfraByCluster[ie.ClusterKey] = ie.TargetWallOffsetSec
+						}
+					}
+				}
+
+				ranCreate := false
+				interruptedCreate := false
+				for _, key := range schema.SortedKeys(s.createHeaps) {
+					h := s.createHeaps[key]
+					if h.Len() == 0 || wallElapsed < s.fifoGateByCluster[key] {
+						continue
+					}
+					if h.Peek().TargetWallOffsetSec > wallElapsed+1e-9 {
+						continue
+					}
+					hasCutoff := false
+					cutoff := wallElapsed
+					if delCutoff, ok := earliestDelByCluster[key]; ok {
+						hasCutoff = true
+						cutoff = math.Min(cutoff, delCutoff)
+					}
+					if infCutoff, ok := earliestInfraByCluster[key]; ok {
+						hasCutoff = true
+						cutoff = math.Min(cutoff, infCutoff)
+					}
+					if key != ManagementClusterKey {
+						if mgmtInfCutoff, ok := earliestInfraByCluster[ManagementClusterKey]; ok {
+							hasCutoff = true
+							cutoff = math.Min(cutoff, mgmtInfCutoff)
+						}
+					} else if hasDueInfra {
+						hasCutoff = true
+						cutoff = math.Min(cutoff, s.infraHeap.Peek().TargetWallOffsetSec)
+					}
+					cancelled := s.cancelledUnsubmitted[key]
+					var batch []ScheduledWorkflow
+					for h.Len() > 0 {
+						top := h.Peek().TargetWallOffsetSec
+						if top > wallElapsed+1e-9 {
+							break
+						}
+						if hasCutoff && roundTo(top, 6) >= roundTo(cutoff, 6) {
+							break
+						}
+						item := h.PopItem()
+						if cancelled[OwnerKey{Namespace: item.Namespace, Kind: item.ObjectKind, Name: item.Name, IncarnationIndex: item.IncarnationIndex}] {
+							continue
+						}
+						batch = append(batch, item)
+					}
+					if len(batch) > 0 {
+						if checkSig() {
+							break
+						}
+						if err := s.createBatch(ctx, key, batch, wallElapsed); err != nil {
+							if isGracefulInterrupt(err) {
+								interruptedCreate = true
+								break
+							}
+							return failResult(err)
+						}
+						ranCreate = true
+					}
+				}
+				if interruptedCreate {
+					break replayLoop
+				}
+				if ranCreate {
+					dispatchedSinceLastCheck++
+					continue
+				}
 			}
-		}
-		if interruptedCreate {
-			break
-		}
-		if ranCreate {
-			dispatchedSinceLastCheck++
-			continue
 		}
 
 		now := time.Now()
