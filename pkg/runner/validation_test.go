@@ -335,6 +335,13 @@ func TestTranslateUnsupportedWorkflowToJobSetStripsPodIntegrationMetadata(t *tes
 			"app.kubernetes.io/name":             "serving",
 		}
 	}
+	toStringMap := func(src map[string]any) map[string]string {
+		out := make(map[string]string, len(src))
+		for k, v := range src {
+			out[k] = schema.FormatScalar(v)
+		}
+		return out
+	}
 
 	cases := []struct {
 		name string
@@ -348,6 +355,19 @@ func TestTranslateUnsupportedWorkflowToJobSetStripsPodIntegrationMetadata(t *tes
 					"metadata": map[string]any{
 						"annotations": fullPodIntegrationAnns(nil),
 						"labels":      fullPodIntegrationLabels(),
+					},
+					"spec": map[string]any{"containers": []any{map[string]any{"name": "c"}}},
+				},
+			},
+		},
+		{
+			name: "worker-only Go map[string]string metadata",
+			lwt: map[string]any{
+				"size": int64(4),
+				"workerTemplate": map[string]any{
+					"metadata": map[string]any{
+						"annotations": toStringMap(fullPodIntegrationAnns(nil)),
+						"labels":      toStringMap(fullPodIntegrationLabels()),
 					},
 					"spec": map[string]any{"containers": []any{map[string]any{"name": "c"}}},
 				},

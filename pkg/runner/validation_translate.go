@@ -219,6 +219,7 @@ func TranslateUnsupportedWorkflowToJobSet(
 			tpl = schema.DeepCopyMap(tpl)
 		}
 		if tMeta := schema.AsMap(tpl["metadata"]); tMeta != nil {
+			normalizeMetadataStringMaps(tMeta)
 			tAnn := schema.AsMap(tMeta["annotations"])
 			tLabels := schema.AsMap(tMeta["labels"])
 			stripPodIntegrationTemplateMetadata(tAnn, tLabels, true)
