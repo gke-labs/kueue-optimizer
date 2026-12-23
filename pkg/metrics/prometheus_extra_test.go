@@ -15,12 +15,15 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,5 +309,82 @@ func TestPrometheusClientDirectToProxyFallbackTimeoutRecoveryAndConnErr(t *testi
 	var strTS SamplePair
 	if err := json.Unmarshal([]byte(`["456.25", 99]`), &strTS); err != nil || strTS.Timestamp != 456.25 || strTS.Value != "99" {
 		t.Fatalf("SamplePair string ts / numeric value mismatch: %+v err=%v", strTS, err)
+	}
+}
+
+func TestPrometheusClientRangeResponseSlowerThanTimeout(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/-/ready":
+			w.WriteHeader(http.StatusOK)
+		case "/api/v1/query_range":
+			stepVal, _ := strconv.ParseFloat(r.URL.Query().Get("step"), 64)
+			if stepVal < 5.0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"status":"success","data":{"result":[`))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "success",
+				"data": map[string]any{
+					"result": []any{
+						map[string]any{
+							"metric": map[string]string{"__name__": "up"},
+							"values": [][]any{{100.0, "1"}},
+						},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	probeFalse := false
+	conn := &fakeHostConnector{
+		proxyBody: bytes.Repeat([]byte("x"), 1<<20),
+		proxyErr:  fmt.Errorf("proxy timeout: %w", context.DeadlineExceeded),
+	}
+	client := NewPrometheusClient(context.Background(), PrometheusClientOptions{
+		PrometheusURL:     srv.URL,
+		Namespace:         "chamber-slow",
+		ProbeDefaultPorts: &probeFalse,
+		RequestTimeout:    300 * time.Millisecond,
+		HostConnector:     conn,
+	})
+	defer client.Close()
+
+	_, err := client.QueryRange(context.Background(), "up", 0, 300, 1.0)
+	if err == nil {
+		t.Fatalf("expected timeout error from QueryRange(step=1)")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected errors.Is(err, context.DeadlineExceeded), got: %v", err)
+	}
+	if len(err.Error()) >= 2048 {
+		t.Errorf("error message not truncated: len=%d (>= 2048)", len(err.Error()))
+	}
+	if !strings.Contains(err.Error(), "initial connection error") {
+		t.Errorf("expected error to include 'initial connection error', got: %q", err.Error())
+	}
+
+	series, effStep, note, err := QueryRangeWithBackoff(context.Background(), client, "up", 0, 300, 1.0, nil)
+	if err != nil {
+		t.Fatalf("QueryRangeWithBackoff failed: %v", err)
+	}
+	if effStep != 5.0 {
+		t.Errorf("effStep = %g, want 5", effStep)
+	}
+	if len(series) != 1 {
+		t.Errorf("expected 1 series, got %d", len(series))
+	}
+	if !strings.Contains(note, "request timeout") {
+		t.Errorf("note = %q, want substring 'request timeout'", note)
 	}
 }
