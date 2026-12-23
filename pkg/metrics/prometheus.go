@@ -15,6 +15,7 @@
 package metrics
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,12 +37,15 @@ const (
 	DefaultMaxQueryRangePoints = 10000
 
 	// DefaultQueryRangeSampleBackoffRetries and DefaultQueryRangeSampleBackoffFactor control
-	// automatic step backoff when Prometheus returns HTTP 422 (too many samples).
+	// automatic step backoff when Prometheus returns HTTP 422 (too many samples) or hits the
+	// per-request timeout.
 	DefaultQueryRangeSampleBackoffRetries = 4
 	DefaultQueryRangeSampleBackoffFactor  = 5.0
 
 	defaultDirectRequestTimeout = 15 * time.Second
 	defaultProxyRequestTimeout  = 20 * time.Second
+
+	maxPromErrorBodyBytes = 512
 )
 
 // PromHTTPError represents a non-2xx HTTP response returned by Prometheus.
@@ -80,9 +84,32 @@ func IsPromTooManySamplesError(err error) bool {
 		strings.Contains(lower, "unprocessable entity")
 }
 
+// rangeBackoffReason returns why a failed query_range is worth a retry with a larger step, or "" if
+// it is not. It does not retry when the context of the caller is done.
+func rangeBackoffReason(ctx context.Context, err error) string {
+	switch {
+	case IsPromTooManySamplesError(err):
+		return "HTTP 422 sample cap"
+	case ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded):
+		return "request timeout"
+	}
+	return ""
+}
+
+// promErrorBodySnippet returns the start of a response body for error messages. A range query that
+// times out can leave hundreds of MB of partial response.
+func promErrorBodySnippet(body []byte) string {
+	body = bytes.TrimSpace(body)
+	if len(body) <= maxPromErrorBodyBytes {
+		return string(body)
+	}
+	return fmt.Sprintf("%s... (%d bytes)", bytes.ToValidUTF8(body[:maxPromErrorBodyBytes], nil), len(body))
+}
+
 // QueryRangeWithBackoff executes client.QueryRange and automatically retries with
 // step *= DefaultQueryRangeSampleBackoffFactor (up to DefaultQueryRangeSampleBackoffRetries
-// additional attempts) whenever Prometheus rejects the query with HTTP 422 / too-many-samples.
+// additional attempts) whenever Prometheus rejects the query with HTTP 422 / too-many-samples
+// or hits the per-request timeout while ctx is still live.
 // Returns the series, the effective step that succeeded, and any diagnostic note.
 func QueryRangeWithBackoff(
 	ctx context.Context,
@@ -95,15 +122,18 @@ func QueryRangeWithBackoff(
 		step = 1.0
 	}
 	curStep := step
-	var lastErr error
+	var (
+		lastErr     error
+		firstReason string
+	)
 	for attempt := 0; attempt <= DefaultQueryRangeSampleBackoffRetries; attempt++ {
 		series, err := client.QueryRange(ctx, expr, start, end, curStep)
 		if err == nil {
 			note := ""
 			if attempt > 0 {
 				note = fmt.Sprintf(
-					"Prometheus query_range hit HTTP 422 sample cap at step=%gs; succeeded after %d backoff step(s) at step=%gs.",
-					step, attempt, curStep,
+					"Prometheus query_range hit %s at step=%gs; succeeded after %d backoff step(s) at step=%gs.",
+					firstReason, step, attempt, curStep,
 				)
 				if warnOut != nil {
 					_, _ = fmt.Fprintf(warnOut, "  Note: %s\n", note)
@@ -112,15 +142,19 @@ func QueryRangeWithBackoff(
 			return series, curStep, note, nil
 		}
 		lastErr = err
-		if !IsPromTooManySamplesError(err) || attempt == DefaultQueryRangeSampleBackoffRetries {
+		reason := rangeBackoffReason(ctx, err)
+		if reason == "" || attempt == DefaultQueryRangeSampleBackoffRetries {
 			break
+		}
+		if firstReason == "" {
+			firstReason = reason
 		}
 		nextStep := curStep * DefaultQueryRangeSampleBackoffFactor
 		if warnOut != nil {
 			_, _ = fmt.Fprintf(
 				warnOut,
-				"  Note: Prometheus sample-cap error on query_range (step=%gs, attempt %d/%d); retrying with step=%gs...\n",
-				curStep, attempt+1, DefaultQueryRangeSampleBackoffRetries+1, nextStep,
+				"  Note: Prometheus %s on query_range (step=%gs, attempt %d/%d); retrying with step=%gs...\n",
+				reason, curStep, attempt+1, DefaultQueryRangeSampleBackoffRetries+1, nextStep,
 			)
 		}
 		curStep = nextStep
@@ -768,7 +802,7 @@ func (c *PrometheusClient) getJSON(ctx context.Context, path string, params map[
 					return nil, &PromHTTPError{
 						StatusCode: resp.StatusCode,
 						Path:       fullPath,
-						ErrorMsg:   strings.TrimSpace(string(body)),
+						ErrorMsg:   promErrorBodySnippet(body),
 					}
 				}
 				var parsed promAPIResponse
@@ -813,8 +847,8 @@ func (c *PrometheusClient) getJSON(ctx context.Context, path string, params map[
 		if errType, errMsg, ok := parsePromErrorBody(raw); ok {
 			return nil, fmt.Errorf("Prometheus proxy query failed on %s (%s): %s: %w", fullPath, errType, errMsg, err)
 		}
-		if snippet := strings.TrimSpace(string(raw)); snippet != "" {
-			return nil, fmt.Errorf("failed to query Prometheus (%s): %s: %w", fullPath, snippet, err)
+		if snippet := promErrorBodySnippet(raw); snippet != "" {
+			err = fmt.Errorf("%s: %w", snippet, err)
 		}
 		if connErr != nil {
 			return nil, fmt.Errorf("failed to query Prometheus (%s): %w (initial connection error: %v)", fullPath, err, connErr)

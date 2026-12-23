@@ -19,8 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,5 +160,88 @@ func TestQueryCatalogRangeWithFallbackChunksOnPersistent422(t *testing.T) {
 	}
 	if IsPromTooManySamplesError(errors.New("Prometheus HTTP 500 on /api/v1/query_range: internal error")) {
 		t.Errorf("did not expect IsPromTooManySamplesError to match generic HTTP 500")
+	}
+}
+
+type stepRecordingProm struct {
+	steps []float64
+	err   error
+}
+
+func (m *stepRecordingProm) QueryInstant(_ context.Context, _ string, _ float64) ([]Series, error) {
+	return nil, nil
+}
+
+func (m *stepRecordingProm) QueryRange(_ context.Context, _ string, _, _, step float64) ([]Series, error) {
+	m.steps = append(m.steps, step)
+	if step < 5.0 {
+		return nil, m.err
+	}
+	return []Series{
+		{
+			Metric: map[string]string{"__name__": "kueue_pending_workloads"},
+			Values: []SamplePair{{Timestamp: 100, Value: "1"}},
+		},
+	}, nil
+}
+
+func (m *stepRecordingProm) Close() {}
+
+func TestQueryRangeWithBackoffRetryableErrors(t *testing.T) {
+	cases := []struct {
+		name      string
+		err       error
+		cancelCtx bool
+		wantSteps []float64
+		wantErr   bool
+		wantNote  string
+	}{
+		{
+			name:      "wrapped deadline exceeded with live ctx retries",
+			err:       fmt.Errorf("query_range failed: %w", context.DeadlineExceeded),
+			cancelCtx: false,
+			wantSteps: []float64{1, 5},
+			wantErr:   false,
+			wantNote:  "request timeout",
+		},
+		{
+			name:      "wrapped deadline exceeded with expired caller ctx does not retry",
+			err:       fmt.Errorf("query_range failed: %w", context.DeadlineExceeded),
+			cancelCtx: true,
+			wantSteps: []float64{1},
+			wantErr:   true,
+		},
+		{
+			name:      "non-timeout transport error does not retry",
+			err:       errors.New("connection refused"),
+			cancelCtx: false,
+			wantSteps: []float64{1},
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.cancelCtx {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			mock := &stepRecordingProm{err: tc.err}
+			_, _, note, err := QueryRangeWithBackoff(ctx, mock, "up", 0, 300, 1.0, nil)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(mock.steps, tc.wantSteps) {
+				t.Errorf("steps = %v, want %v", mock.steps, tc.wantSteps)
+			}
+			if tc.wantNote != "" && !strings.Contains(note, tc.wantNote) {
+				t.Errorf("note = %q, want substring %q", note, tc.wantNote)
+			}
+		})
 	}
 }
