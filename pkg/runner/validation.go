@@ -124,6 +124,33 @@ var (
 		"kueue.x-k8s.io/podset-topology-spreading": true,
 	}
 
+	// PodIntegrationTemplateAnnotations lists Kueue pod-integration annotations stamped onto
+	// pod templates by parent-framework webhooks (such as LeaderWorkerSet). Retaining them on
+	// Job or JobSet pod templates causes Kueue's Pod webhook to bypass ancestor ownership checks
+	// and inject permanent scheduling gates onto child Pods.
+	PodIntegrationTemplateAnnotations = map[string]bool{
+		"kueue.x-k8s.io/pod-suspending-parent":         true,
+		"kueue.x-k8s.io/pod-group-serving":             true,
+		"kueue.x-k8s.io/pod-group-name":                true,
+		"kueue.x-k8s.io/pod-group-total-count":         true,
+		"kueue.x-k8s.io/pod-group-fast-admission":      true,
+		"kueue.x-k8s.io/pod-group-max-not-ready-count": true,
+		"kueue.x-k8s.io/pod-group-pod-index-label":     true,
+		"kueue.x-k8s.io/role-hash":                     true,
+		"kueue.x-k8s.io/retriable-in-group":            true,
+		"kueue.x-k8s.io/is-group-workload":             true,
+	}
+
+	// PodIntegrationTemplateLabels lists Kueue labels that belong on the top-level Job/JobSet
+	// rather than on child pod templates.
+	PodIntegrationTemplateLabels = map[string]bool{
+		"kueue.x-k8s.io/managed":             true,
+		"kueue.x-k8s.io/pod-group-name":      true,
+		"kueue.x-k8s.io/pod-group-pod-index": true,
+		"kueue.x-k8s.io/queue-name":          true,
+		"kueue.x-k8s.io/priority-class":      true,
+	}
+
 	MultiKueueWorkloadMetaKeys = []string{
 		"kueue.x-k8s.io/prebuilt-workload-name",
 		"kueue.x-k8s.io/multikueue-origin",
@@ -135,6 +162,25 @@ var (
 		"kueue.x-k8s.io/priority-class": true,
 	}
 )
+
+// stripPodIntegrationTemplateMetadata removes pod-group / parent-suspending annotations and
+// labels from a template's annotation and label maps so child Pods of a Job or JobSet are not
+// treated as standalone PodGroup members by Kueue's Pod webhook.
+func stripPodIntegrationTemplateMetadata(tAnn, tLabels map[string]any, stripPodIndexOffset bool) {
+	if tAnn != nil {
+		for k := range PodIntegrationTemplateAnnotations {
+			delete(tAnn, k)
+		}
+		if stripPodIndexOffset {
+			delete(tAnn, "kueue.x-k8s.io/pod-index-offset")
+		}
+	}
+	if tLabels != nil {
+		for k := range PodIntegrationTemplateLabels {
+			delete(tLabels, k)
+		}
+	}
+}
 
 func overheadRuntimeClassName(overhead map[string]any) string {
 	norm := make(map[string]string, len(overhead))

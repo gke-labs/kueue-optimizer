@@ -320,6 +320,9 @@ func InjectPodExecutionTimeAndSanitizeWorkflow(
 		for rLbl := range schema.ReservedPodLabels {
 			delete(tLabels, rLbl)
 		}
+		if !isDeployment && (kind == "Job" || kind == "JobSet") {
+			stripPodIntegrationTemplateMetadata(tAnn, tLabels, false)
+		}
 		delete(tLabels, "kueue-optimizer.gke.io/initial-pod")
 		if isDeployment {
 			delete(tAnn, "kueue-optimizer.gke.io/pod-execution-time-seconds")

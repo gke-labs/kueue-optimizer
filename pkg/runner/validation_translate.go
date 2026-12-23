@@ -218,6 +218,18 @@ func TranslateUnsupportedWorkflowToJobSet(
 		} else if !alreadyCopied {
 			tpl = schema.DeepCopyMap(tpl)
 		}
+		if tMeta := schema.AsMap(tpl["metadata"]); tMeta != nil {
+			normalizeMetadataStringMaps(tMeta)
+			tAnn := schema.AsMap(tMeta["annotations"])
+			tLabels := schema.AsMap(tMeta["labels"])
+			stripPodIntegrationTemplateMetadata(tAnn, tLabels, true)
+			if tAnn != nil && len(tAnn) == 0 {
+				delete(tMeta, "annotations")
+			}
+			if tLabels != nil && len(tLabels) == 0 {
+				delete(tMeta, "labels")
+			}
+		}
 		pSpec := schema.EnsureMap(tpl, "spec")
 		pSpec["restartPolicy"] = "Never"
 		if len(schema.AsSlice(pSpec["containers"])) == 0 {
