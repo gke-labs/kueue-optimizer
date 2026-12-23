@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -645,5 +646,68 @@ func TestResolveT0PodEndEpochPreservesInfiniteAnnotationAndMK09(t *testing.T) {
 				t.Fatalf("mk09 management t0 %q pod template missing infinite-duration=true: %+v", iwl.OwnerName, schema.MetaAnnotations(tpl.Template))
 			}
 		}
+	}
+}
+
+// creationTimestamp is truncated to one second, so a workflow that is recreated right after its
+// deletion can have a creationTimestamp before that deletion.
+func TestRecreatedWorkflowIsCreatedAfterPriorDeletion(t *testing.T) {
+	infra := []any{
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"v1","kind":"Node","metadata":{"name":"node-0"},"status":{"allocatable":{"cpu":"16","memory":"64Gi","pods":"110"}}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ResourceFlavor","metadata":{"name":"default"}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"ClusterQueue","metadata":{"name":"cq"},"spec":{"resourceGroups":[{"coveredResources":["cpu"],"flavors":[{"name":"default","resources":[{"name":"cpu","nominalQuota":"16"}]}]}]}}}`,
+		`{"timestamp":"2026-01-01T00:00:00Z","eventType":"New","payload":{"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"LocalQueue","metadata":{"name":"lq","namespace":"default"},"spec":{"clusterQueue":"cq"}}}`,
+	}
+	newJobSetEvent := func(ts, state, created, replicatedJob string) string {
+		return fmt.Sprintf(`{"timestamp":%q,"eventType":"New","workloadState":%q,"payload":{"objectKind":"JobSet","name":"js","namespace":"default","localQueueName":"lq","object":{"apiVersion":"jobset.x-k8s.io/v1alpha2","kind":"JobSet","metadata":{"name":"js","namespace":"default","creationTimestamp":%q,"labels":{"kueue.x-k8s.io/queue-name":"lq"}},"spec":{"replicatedJobs":[{"name":%q,"template":{"spec":{"template":{"spec":{"containers":[{"name":"c","resources":{"requests":{"cpu":"1"}}}]}}}}}]}}}}`,
+			ts, state, created, replicatedJob)
+	}
+
+	cases := []struct {
+		name       string
+		deletedTS  string // empty if the trace has no Deleted event
+		wantDelete float64
+		wantCreate float64
+	}{
+		{name: "deleted and recreated within one second", deletedTS: "2026-01-01T00:00:20.060Z", wantDelete: 20.060, wantCreate: 20.293},
+		{name: "trace has no Deleted event", wantDelete: 20.243, wantCreate: 20.293},
+		{name: "creationTimestamp after the deletion is kept", deletedTS: "2026-01-01T00:00:18.500Z", wantDelete: 18.5, wantCreate: 20},
+	}
+	skipInitialOffset := false
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			workflows := []any{newJobSetEvent("2026-01-01T00:00:05.100Z", "NotAdmitted", "2026-01-01T00:00:05Z", "r1")}
+			if tc.deletedTS != "" {
+				workflows = append(workflows, fmt.Sprintf(`{"timestamp":%q,"eventType":"Deleted","payload":{"objectKind":"JobSet","name":"js","namespace":"default"}}`, tc.deletedTS))
+			}
+			workflows = append(workflows, newJobSetEvent("2026-01-01T00:00:20.293Z", "AdmissionInProgress", "2026-01-01T00:00:20Z", "r2"))
+
+			dir := t.TempDir()
+			writeJSONLFile(t, filepath.Join(dir, "infra.json"), infra)
+			writeJSONLFile(t, filepath.Join(dir, "workflows.json"), workflows)
+			writeJSONLFile(t, filepath.Join(dir, "execution-time.json"), nil)
+			bundle, err := LoadScenarioBundle(LoadScenarioOptions{ScenarioDir: dir, Speedup: 1, SkipInitialOffset: &skipInitialOffset})
+			if err != nil {
+				t.Fatalf("LoadScenarioBundle: %v", err)
+			}
+
+			gotDelete, gotCreate := -1.0, -1.0
+			for _, d := range bundle.ScheduledWorkflowDeletions {
+				if d.IncarnationIndex == 0 {
+					gotDelete = d.RawOffsetFromT0Sec
+				}
+			}
+			for _, w := range bundle.ScheduledWorkflows {
+				if w.IncarnationIndex == 1 {
+					gotCreate = w.RawOffsetFromT0Sec
+				}
+			}
+			if math.Abs(gotDelete-tc.wantDelete) > 1e-3 {
+				t.Errorf("first incarnation deleted at %.3fs, want %.3fs", gotDelete, tc.wantDelete)
+			}
+			if math.Abs(gotCreate-tc.wantCreate) > 1e-3 {
+				t.Errorf("second incarnation created at %.3fs, want %.3fs", gotCreate, tc.wantCreate)
+			}
+		})
 	}
 }
