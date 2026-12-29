@@ -240,6 +240,11 @@ func partitionAdmittedCandidates(
 				if cand.CreationEpoch != nil && *cand.CreationEpoch >= opts.T0Epoch {
 					arrEp = *cand.CreationEpoch
 				}
+				// creationTimestamp has a resolution of one second, so a workflow recreated right after its
+				// previous incarnation was deleted would otherwise be created before that deletion.
+				if cand.PriorDeletedEpoch != nil && arrEp < *cand.PriorDeletedEpoch {
+					arrEp = max(cand.FirstSeenEpoch, *cand.PriorDeletedEpoch)
+				}
 				rawDurLate, foundLate, hasExplicitAnn, err := resolveWorkflowExecDuration(
 					cand.RawObj, execIndex, cand.OrigNamespace, cand.Kind, cand.Name,
 					opts.DefaultExecSec, opts.InterruptedDurationMultiplier, opts.InterruptedDurationOverride,

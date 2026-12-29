@@ -52,6 +52,7 @@ func finalizeWorkflowIncarnations(
 
 	for _, key := range incarnationKeyOrder {
 		incs := incarnationsByKey[key]
+		var priorDelEpoch *float64
 		for _, inc := range incs {
 			if inc.DeletedEpoch != nil && *inc.DeletedEpoch <= localT0Anchor+1e-6 {
 				continue
@@ -250,8 +251,10 @@ func finalizeWorkflowIncarnations(
 					cand.DeletedEpoch = effDelEpoch
 					cand.DeletedTSStr = effDelTSStr
 				}
+				cand.PriorDeletedEpoch = priorDelEpoch
 				admittedCandidates = append(admittedCandidates, cand)
 			}
+			priorDelEpoch = effDelEpoch
 
 			if effDelEpoch != nil && *effDelEpoch > localT0Anchor+1e-6 {
 				hasDeletedReason := false

@@ -89,6 +89,7 @@ type admittedInitialCandidate struct {
 	CreationEpoch            *float64
 	DeletedEpoch             *float64
 	DeletedTSStr             string
+	PriorDeletedEpoch        *float64 // when the previous incarnation of the same workflow is deleted
 	IncarnationIndex         int
 	ReadyReplicas            *int
 	AssignedClusterName      string
